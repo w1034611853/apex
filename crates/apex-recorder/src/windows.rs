@@ -1,9 +1,6 @@
-//! Call open on a COM-initialized capture thread. The host resolves the
-//! selected process's window title and PID and supplies a GPU thumbnail copier.
-//! Pump on the capture clock, drain the muxer on a dedicated writer thread,
-//! and run Session::poll on the scene consumer.
+//! WGC, WASAPI and MFT run on the owning capture thread.
 use crate::*;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use apex_events::cv::Image;
 use replayed_capture::{
     AudioBackend, CaptureBackend as Video, GpuTexture, platform, target::CaptureTarget,
@@ -31,6 +28,8 @@ pub struct LiveCapture {
     samples: SyncSender<(u64, GpuTexture)>,
     origin: Option<Duration>,
     next: Duration,
+    interval: Duration,
+    slot: Duration,
 }
 pub struct Samples<F>(Receiver<(u64, GpuTexture)>, F);
 impl<F: FnMut(&GpuTexture) -> Result<Image<u8>>> CaptureBackend for Samples<F> {
@@ -45,21 +44,22 @@ impl<F: FnMut(&GpuTexture) -> Result<Image<u8>>> CaptureBackend for Samples<F> {
 impl LiveCapture {
     pub fn open<F: FnMut(&GpuTexture) -> Result<Image<u8>>>(
         c: &RecorderConfig,
-        vendor: Vendor,
-        window_title: &str,
-        mut find_pid: impl FnMut(&str) -> Option<u32> + Send + 'static,
+        target: CaptureTarget,
+        pid: Option<u32>,
         thumbnail: F,
     ) -> Result<(Self, Samples<F>, ChildStdout)> {
-        ensure!(!window_title.trim().is_empty(), "select a game window");
-        let process = c.target_process.clone();
-        let mut audio = platform::isolated_audio_backend(Box::new(move || find_pid(&process)))?;
-        let mut video = WgcCapture::new(&CaptureTarget::from_config(0, window_title))?;
+        let mut video = WgcCapture::for_pid(&target, pid)?;
+        let mut audio = if pid.is_some() {
+            platform::isolated_audio_backend(Box::new(move || pid))?
+        } else {
+            platform::default_audio_backend(Default::default())?
+        };
         video.deliver_textures(true);
         let size = video.size();
-        ensure!(
-            size == c.resolution,
-            "zero-copy requires native capture size {size:?}"
-        );
+        let vendor = [Vendor::Nvenc, Vendor::Qsv, Vendor::Amf]
+            .into_iter()
+            .find(|v| mft::can_encode_with_textures(*v, VideoCodec::H264, size, 12000, c.fps))
+            .context("no compatible hardware H.264 MFT for native capture size")?;
         let mut cfg = EncodeConfig::hardware(
             VideoCodec::H264,
             vendor,
@@ -87,6 +87,8 @@ impl LiveCapture {
                 samples,
                 origin: None,
                 next: Duration::ZERO,
+                interval: Duration::from_secs_f64(1. / c.fps as f64),
+                slot: Duration::ZERO,
             },
             Samples(rx, thumbnail),
             stream,
@@ -107,7 +109,10 @@ impl LiveCapture {
                 }
                 self.next = frame.pts + Duration::from_secs(1);
             }
-            self.encoder.submit_video(frame)?;
+            if elapsed >= self.slot {
+                self.slot = (self.slot + self.interval).max(elapsed + self.interval / 2);
+                self.encoder.submit_video(frame)?;
+            }
         }
         while let Some(audio) = self.audio.next_buffer(Duration::ZERO)? {
             self.encoder.submit_audio(audio)?

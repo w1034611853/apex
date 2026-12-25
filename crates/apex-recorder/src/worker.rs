@@ -6,7 +6,7 @@ use std::{
     fs,
     io::Read,
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         Arc, Condvar, Mutex,
         mpsc::{self, Receiver, Sender},
@@ -35,6 +35,7 @@ impl Gate {
     }
 }
 pub struct Queue {
+    enabled: bool,
     jobs: Sender<CompletedRecording>,
     events: Sender<Status>,
     gate: Arc<Gate>,
@@ -45,6 +46,7 @@ impl Queue {
         let (jobs, rx) = mpsc::channel();
         let (events, status) = mpsc::channel();
         let queue = Self {
+            enabled: !config.map_pack.as_os_str().is_empty(),
             jobs,
             events: events.clone(),
             gate: Arc::default(),
@@ -75,6 +77,9 @@ impl Queue {
         }
     }
     pub fn enqueue(&self, job: CompletedRecording) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
         let _ = self.events.send(Status::Queued);
         self.jobs
             .send(job)
@@ -90,7 +95,13 @@ impl Drop for Queue {
 // A bounded OS pipe backpressures ffmpeg when analysis is parked. Split PNG
 // chunks by length, since arbitrary compressed bytes may contain an IEND tag.
 fn decode(input: &Path, out: &Path, gate: &Gate) -> Result<()> {
-    let mut child = Command::new("ffmpeg")
+    #[cfg(windows)]
+    let mut cmd = replayed_media::binaries::sidecar_command(
+        replayed_media::binaries::FfmpegBinaries::discover(None)?.ffmpeg,
+    );
+    #[cfg(not(windows))]
+    let mut cmd = std::process::Command::new("ffmpeg");
+    let mut child = cmd
         .args(["-nostdin", "-v", "error", "-i"])
         .arg(input)
         .args([

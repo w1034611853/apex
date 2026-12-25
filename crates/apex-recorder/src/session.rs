@@ -8,6 +8,45 @@ use apex_events::{
 };
 use std::path::PathBuf;
 
+// The default scene directory in apex-events points into the build checkout.
+// Materialize the small template set only while the PNG loader needs paths.
+fn bundled_matcher() -> Result<SceneMatcher> {
+    let dir = tempfile::tempdir()?;
+    macro_rules! load {
+        ($($name:literal),+ $(,)?) => {
+            $(
+                std::fs::write(
+                    dir.path().join(concat!($name, ".png")),
+                    include_bytes!(concat!("../../../templates/apex/scene/", $name, ".png")),
+                )?;
+                std::fs::write(
+                    dir.path().join(concat!($name, "_mask.png")),
+                    include_bytes!(concat!("../../../templates/apex/scene/", $name, "_mask.png")),
+                )?;
+            )+
+        };
+    }
+    load!(
+        "control_objectives",
+        "control_objectives_compact",
+        "control_objectives_ja",
+        "health_border",
+        "loading_footer",
+        "minimap_border",
+        "mode_border",
+        "mode_chevron",
+        "ranked_chevron",
+        "ranked_health",
+        "ranked_minimap",
+        "ready_border",
+        "spectator_health",
+        "spectator_minimap",
+        "summary_tabs",
+        "wildcard_footer"
+    );
+    SceneMatcher::new(Some(dir.path()))
+}
+
 pub trait CaptureBackend {
     /// Return a downscaled BGR or grayscale sample. Drop stale samples under load.
     fn sample(&mut self) -> Result<Option<(u64, Image<u8>)>>;
@@ -43,7 +82,7 @@ impl RecordingSink for FileSink {
 pub struct Session<S> {
     sink: S,
     tracker: MatchTracker,
-    matcher: SceneMatcher,
+    matcher: Option<SceneMatcher>,
     state: State,
     last: Option<u64>,
     epoch: i64,
@@ -57,7 +96,7 @@ impl<S: RecordingSink> Session<S> {
         Ok(Self {
             sink,
             tracker: MatchTracker::new(1.)?,
-            matcher: SceneMatcher::new(None)?,
+            matcher: Some(bundled_matcher()?),
             state: State::Idle,
             last: None,
             epoch: epoch_ms,
@@ -66,6 +105,14 @@ impl<S: RecordingSink> Session<S> {
             summary: None,
             queue,
         })
+    }
+    #[cfg(windows)]
+    pub(crate) fn take_matcher(&mut self) -> SceneMatcher {
+        self.matcher.take().expect("fresh session")
+    }
+    #[cfg(windows)]
+    pub(crate) fn start_ms(&self) -> u64 {
+        self.start
     }
     pub fn state(&self) -> State {
         self.state
@@ -88,11 +135,15 @@ impl<S: RecordingSink> Session<S> {
         if !self.due(t) {
             return Ok(None);
         }
-        let scene = self.matcher.classify_frame(
-            &frame,
-            Layout::from_ratio(frame.width as f64 / frame.height as f64),
-            false,
-        )?;
+        let scene = self
+            .matcher
+            .as_ref()
+            .context("scene matcher moved to worker")?
+            .classify_frame(
+                &frame,
+                Layout::from_ratio(frame.width as f64 / frame.height as f64),
+                false,
+            )?;
         self.feed(t, &scene, None)
     }
     fn due(&self, t: u64) -> bool {

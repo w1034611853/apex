@@ -192,9 +192,62 @@ async fn analyze_match(app: AppHandle, req: Request) -> Result<String> {
     .await
     .map_err(|e| e.to_string())?
 }
+use apex_recorder::{RecorderConfig, RecorderController, RecorderStatus};
+type Recorder<'a> = tauri::State<'a, RecorderController>;
+#[tauri::command]
+fn get_recorder_status(recorder: Recorder<'_>) -> RecorderStatus {
+    recorder.status()
+}
+fn config(app: &AppHandle, mut config: RecorderConfig) -> Result<RecorderConfig> {
+    let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+    config.db_path = dir.join("review.sqlite");
+    if config.output_dir.as_os_str().is_empty() {
+        config.output_dir = dir.join("recordings")
+    }
+    if !config.map_pack.as_os_str().is_empty() && config.reference_map.as_os_str().is_empty() {
+        return Err("请填写参考地图路径".into());
+    }
+    Ok(config)
+}
+#[tauri::command]
+fn start_auto_watch(
+    app: AppHandle,
+    recorder: Recorder<'_>,
+    settings: RecorderConfig,
+) -> Result<()> {
+    recorder
+        .start_auto_watch(config(&app, settings)?)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn start_manual_recording(
+    app: AppHandle,
+    recorder: Recorder<'_>,
+    settings: RecorderConfig,
+) -> Result<()> {
+    recorder
+        .start_manual_recording(config(&app, settings)?)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn stop_recording(recorder: Recorder<'_>, run_analysis: bool) -> Result<()> {
+    recorder
+        .stop_manual_recording(run_analysis)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn add_bookmark(recorder: Recorder<'_>, label: String) -> Result<()> {
+    recorder.add_bookmark(label).map_err(|e| e.to_string())
+}
 fn main() {
     tauri::Builder::default()
+        .manage(RecorderController::default())
         .invoke_handler(tauri::generate_handler![
+            get_recorder_status,
+            start_auto_watch,
+            start_manual_recording,
+            stop_recording,
+            add_bookmark,
             list_matches,
             get_stats_overview,
             get_match_review,

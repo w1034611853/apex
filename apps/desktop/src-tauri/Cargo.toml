@@ -14,3 +14,4 @@ apex-store={path="../../../crates/apex-store"}
 apex-pipeline={path="../../../crates/apex-pipeline"}
 apex-vision={path="../../../crates/apex-vision"}
 image={version="0.25",default-features=false}
+apex-recorder={path="../../../crates/apex-recorder"}
