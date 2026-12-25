@@ -116,6 +116,7 @@ name = "apex-vision"
 version = "0.1.0"
 dependencies = [
  "image",
+ "regex",
  "serde",
  "serde_json",
  "windows",

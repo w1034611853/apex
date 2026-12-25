@@ -134,7 +134,7 @@ fn fit(data: &[u8], pitch: usize, (sw, sh): (u32, u32), (w, h): (u32, u32)) -> R
     Ok(out)
 }
 
-fn readback(frame: &GpuTexture, size: (u32, u32)) -> Result<Vec<u8>> {
+pub(crate) fn readback(frame: &GpuTexture, size: (u32, u32)) -> Result<Vec<u8>> {
     use ::windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM};
     let src = frame.as_raw();
     let mut desc = D3D11_TEXTURE2D_DESC::default();

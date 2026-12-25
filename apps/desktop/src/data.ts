@@ -8,7 +8,12 @@ export type Row = {
     video_path: string | null;
     ended_at: number | null;
   };
-  stats: { [K in keyof Demo["stats"]]: number | null } | null;
+  stats:
+    | ({ [K in keyof Demo["stats"]]: number | null } & {
+        rank_tier?: string | null;
+        rank_points?: number | null;
+      })
+    | null;
   deaths: number;
 };
 export type Point = { map_x: number; map_y: number };

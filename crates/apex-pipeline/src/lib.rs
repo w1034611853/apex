@@ -70,7 +70,7 @@ pub fn frames(input: &Path, fps: f64, tmp: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn hud(img: &RgbImage, [x, y, w, h]: [i32; 4]) -> Result<Image<u8>> {
+pub fn hud(img: &RgbImage, [x, y, w, h]: [i32; 4]) -> Result<Image<u8>> {
     let roi = [
         x as f64 / 1920.,
         y as f64 / 1080.,
@@ -106,6 +106,7 @@ fn stats(path: &Path, opts: &Analysis, partial: bool) -> Result<Stats> {
         damage: required("damage")?,
         survival_secs: required("survival_time")?,
         rp_delta: get("rp_delta"),
+        ..Default::default()
     })
 }
 pub fn analyze(store: &mut Store, game: Match, opts: &Analysis) -> Result<Review> {
@@ -339,7 +340,7 @@ fn analyze_inner(
     Ok(review)
 }
 
-fn zone(r: &ring::Ring, scale: f64, t: i64, i: usize) -> RingZone {
+pub fn zone(r: &ring::Ring, scale: f64, t: i64, i: usize) -> RingZone {
     RingZone {
         round: i as i64 + 1,
         timestamp_ms: t,

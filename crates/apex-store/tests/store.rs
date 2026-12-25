@@ -12,6 +12,8 @@ fn sample(id: &str, map: &str) -> Review {
         stats: Some(Stats {
             kills: Some(3),
             rp_delta: Some(-5),
+            rank_tier: Some("铂金 II".into()),
+            rank_points: Some(12450),
             ..Default::default()
         }),
         combat_events: ["combat", "death", "drop"]
@@ -119,8 +121,32 @@ fn upgrade_keeps_existing_stats() -> rusqlite::Result<()> {
             participations: Some(1),
             damage: Some(1024),
             survival_secs: Some(60),
-            rp_delta: Some(-5)
+            rp_delta: Some(-5),
+            ..Default::default()
         })
     );
+    Ok(())
+}
+
+#[test]
+fn upgrade_v2_rank_columns() -> rusqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v2.sqlite");
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute_batch(include_str!("../src/001.sql"))?;
+    db.execute_batch(include_str!("../src/002.sql"))?;
+    db.execute_batch("INSERT INTO matches(id,started_at,status,map_name,mode,legend) VALUES('old',0,'complete','map','ranked','Ash');
+        INSERT INTO match_stats(match_id, kills) VALUES('old', 2);")?;
+    drop(db);
+    let mut db = Store::open(&path)?;
+    let stats = db.stats("old")?.unwrap();
+    assert_eq!(
+        (stats.kills, stats.rank_tier, stats.rank_points),
+        (Some(2), None, None)
+    );
+    let game = sample("ranked", "Olympus");
+    db.save(&game)?;
+    drop(db);
+    assert_eq!(Store::open(&path)?.review("ranked")?, Some(game));
     Ok(())
 }

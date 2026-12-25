@@ -17,3 +17,6 @@ pub use controller::*;
 
 #[cfg(windows)]
 mod mf_writer;
+
+#[cfg(any(windows, test))]
+mod live_analyzer;

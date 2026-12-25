@@ -38,6 +38,8 @@ pub struct Stats {
     pub damage: Option<i64>,
     pub survival_secs: Option<i64>,
     pub rp_delta: Option<i64>,
+    pub rank_tier: Option<String>,
+    pub rank_points: Option<i64>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CombatEvent {
@@ -94,18 +96,22 @@ impl Store {
         let mut db = Connection::open(path)?;
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        match tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? {
+        let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
+        match version {
             0 => {
                 tx.execute_batch(include_str!("001.sql"))?;
                 tx.execute_batch(include_str!("002.sql"))?
             }
             1 => tx.execute_batch(include_str!("002.sql"))?,
-            2 => (),
+            2 | 3 => (),
             v => {
                 return Err(rusqlite::Error::InvalidParameterName(format!(
                     "unsupported schema version {v}"
                 )));
             }
+        }
+        if version < 3 {
+            tx.execute_batch(include_str!("003.sql"))?;
         }
         tx.commit()?;
         Ok(Self(db))
@@ -133,8 +139,8 @@ impl Store {
         )?;
         {
             let mut stmt=tx.prepare("INSERT INTO match_stats
-                (match_id, placement, kills, assists, participations, damage, survival_secs, rp_delta)
-                VALUES (?,?,?,?,?,?,?,?)")?;
+                (match_id, placement, kills, assists, participations, damage, survival_secs, rp_delta, rank_tier, rank_points)
+                VALUES (?,?,?,?,?,?,?,?,?,?)")?;
             for v in bundle.stats.iter() {
                 stmt.execute(params![
                     m.id,
@@ -144,7 +150,9 @@ impl Store {
                     v.participations,
                     v.damage,
                     v.survival_secs,
-                    v.rp_delta
+                    v.rp_delta,
+                    v.rank_tier,
+                    v.rank_points
                 ])?;
             }
         }
@@ -319,7 +327,7 @@ impl Store {
 
 fn read_stats(db: &Connection, id: &str) -> Result<Option<Stats>> {
     db.query_row(
-        "SELECT placement, kills, assists, participations, damage, survival_secs, rp_delta
+        "SELECT placement, kills, assists, participations, damage, survival_secs, rp_delta, rank_tier, rank_points
              FROM match_stats WHERE match_id=?",
         [id],
         |row| {
@@ -331,6 +339,8 @@ fn read_stats(db: &Connection, id: &str) -> Result<Option<Stats>> {
                 damage: row.get(4)?,
                 survival_secs: row.get(5)?,
                 rp_delta: row.get(6)?,
+                rank_tier: row.get(7)?,
+                rank_points: row.get(8)?,
             })
         },
     )

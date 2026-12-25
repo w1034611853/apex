@@ -2,8 +2,11 @@ import { createRoot } from "react-dom/client";
 import { listen } from "@tauri-apps/api/event";
 type Status = {
   state: string;
+  live_kills: number;
+  live_knocks: number;
+  live_assists: number;
   actual_fps: number;
-  last_event?: { seq: number; kind: string; title: string };
+  last_event?: { seq: number; kind: string; title: string; detail?: string };
 };
 const titles: Record<string, string> = {
   apex_detected: "Apex 已检测",
@@ -30,6 +33,9 @@ listen<[Status & { auto: boolean }, boolean]>(
         {s.state === "recording" && (
           <span>
             <b>●</b> REC · {Math.round(s.actual_fps) || "–"}fps
+            <br />
+            本局实时：击杀 {s.live_kills} · 击倒 {s.live_knocks} · 助攻{" "}
+            {s.live_assists}
           </span>
         )}
         {toast && e && (
@@ -42,7 +48,9 @@ listen<[Status & { auto: boolean }, boolean]>(
           >
             {e.kind === "match_started" && !s.auto
               ? "手动录制中"
-              : (titles[e.kind] ?? e.title)}
+              : ["analysis_ready", "kill", "knock"].includes(e.kind) && e.detail
+                ? e.detail
+                : (titles[e.kind] ?? e.title)}
           </span>
         )}
       </div>,

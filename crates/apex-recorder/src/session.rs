@@ -54,12 +54,19 @@ pub struct Session<S> {
     start: u64,
     markers: Vec<u64>,
     summary: Option<PathBuf>,
-    queue: Queue,
+    queue: Option<Queue>,
     pub(crate) auto_analyze: bool,
     pub(crate) before_enqueue: Option<Box<dyn Fn(&CompletedRecording) -> Result<()> + Send>>,
 }
 impl<S: RecordingSink> Session<S> {
     pub fn new(sink: S, epoch_ms: i64, queue: Queue) -> Result<Self> {
+        Self::build(sink, epoch_ms, Some(queue))
+    }
+    #[cfg(windows)]
+    pub(crate) fn live(sink: S, epoch_ms: i64) -> Result<Self> {
+        Self::build(sink, epoch_ms, None)
+    }
+    fn build(sink: S, epoch_ms: i64, queue: Option<Queue>) -> Result<Self> {
         Ok(Self {
             sink,
             tracker: MatchTracker::new(1.)?,
@@ -157,7 +164,9 @@ impl<S: RecordingSink> Session<S> {
             let t = (e.t * 1000.).round() as u64;
             match e.r#type.as_str() {
                 "match_pending" => {
-                    self.queue.busy(true);
+                    if let Some(q) = &self.queue {
+                        q.busy(true)
+                    }
                     self.sink.arm(t)?;
                     self.state = State::Countdown
                 }
@@ -166,7 +175,9 @@ impl<S: RecordingSink> Session<S> {
                     self.state = State::Idle
                 }
                 "match_start" => {
-                    self.queue.busy(true);
+                    if let Some(q) = &self.queue {
+                        q.busy(true)
+                    }
                     self.sink.start(t)?;
                     self.start = t;
                     self.state = State::InMatch
@@ -190,16 +201,22 @@ impl<S: RecordingSink> Session<S> {
             if let Some(f) = &self.before_enqueue {
                 f(job)?;
             }
-            if self.auto_analyze {
-                self.queue.enqueue(job.clone())?
+            if self.auto_analyze
+                && let Some(q) = &self.queue
+            {
+                q.enqueue(job.clone())?
             }
         }
-        self.queue.busy(self.state != State::Idle);
+        if let Some(q) = &self.queue {
+            q.busy(self.state != State::Idle)
+        }
         Ok(done)
     }
 }
 impl<S> Drop for Session<S> {
     fn drop(&mut self) {
-        self.queue.busy(false)
+        if let Some(q) = &self.queue {
+            q.busy(false)
+        }
     }
 }

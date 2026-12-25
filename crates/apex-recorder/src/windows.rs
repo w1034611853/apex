@@ -1,4 +1,5 @@
 //! WGC, WASAPI and MFT run on the owning capture thread.
+use crate::live_analyzer::{Counts, LiveMatchAnalyzer};
 use crate::mf_writer::Recording;
 use crate::*;
 use anyhow::{Context, Result};
@@ -9,13 +10,28 @@ use replayed_capture::{
 };
 use replayed_encoder::{Vendor, VideoCodec, mft};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
+#[derive(Default)]
+struct AnalysisSlot {
+    active: Option<LiveMatchAnalyzer>,
+    completed: Option<LiveMatchAnalyzer>,
+    origin: Option<Duration>,
+    next: i64,
+    post: bool,
+}
 #[derive(Clone, Default)]
 pub struct NativeSink {
     pub dir: PathBuf,
     pub epoch: i64,
+    analysis: Rc<RefCell<AnalysisSlot>>,
     active: Rc<RefCell<Option<(PathBuf, Recording)>>>,
 }
 impl NativeSink {
+    pub(crate) fn post_match(&self, post: bool) {
+        self.analysis.borrow_mut().post = post;
+    }
+    pub(crate) fn completed(&self) -> Option<LiveMatchAnalyzer> {
+        self.analysis.borrow_mut().completed.take()
+    }
     pub fn new(dir: PathBuf, epoch: i64) -> Self {
         Self {
             dir,
@@ -35,10 +51,16 @@ impl RecordingSink for NativeSink {
             anyhow::ensure!(*p == path, "overlapping recordings");
         } else {
             *active = Some((path, Recording::default()));
+            let mut a = self.analysis.borrow_mut();
+            a.active = Some(LiveMatchAnalyzer::new(self.epoch + t as i64));
+            a.origin = None;
+            a.next = 0;
+            a.post = false;
         }
         Ok(())
     }
     fn cancel(&mut self) -> Result<()> {
+        self.analysis.borrow_mut().active = None;
         if let Some((path, w)) = self.active.borrow_mut().take() {
             if !w.started() {
                 return Ok(());
@@ -51,6 +73,8 @@ impl RecordingSink for NativeSink {
     fn finish(&mut self, _: u64) -> Result<PathBuf> {
         let (path, w) = self.active.borrow_mut().take().context("no recording")?;
         w.finish()?;
+        let mut a = self.analysis.borrow_mut();
+        a.completed = a.active.take();
         Ok(path)
     }
 }
@@ -169,6 +193,32 @@ impl LiveCapture {
                         self.audio.is_some() || self.mic.is_some(),
                     )?;
                     self.submitted += 1;
+                    let mut a = self.sink.analysis.borrow_mut();
+                    let ms = frame
+                        .pts
+                        .saturating_sub(*a.origin.get_or_insert(frame.pts))
+                        .as_millis() as i64;
+                    if ms >= a.next
+                        && let Some(gpu) = frame.texture.clone()
+                    {
+                        let t = ms / 250 * 250;
+                        a.next = t + 250;
+                        let (w, h) = (frame.width, frame.height);
+                        if let Some(engine) = &a.active {
+                            engine.submit(
+                                t,
+                                Box::new(move || {
+                                    let bgra = crate::mf_writer::readback(&gpu, (w, h))?;
+                                    let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
+                                    for px in bgra.chunks_exact(4) {
+                                        rgb.extend_from_slice(&[px[2], px[1], px[0]])
+                                    }
+                                    image::RgbImage::from_raw(w, h, rgb).context("invalid readback")
+                                }),
+                                a.post,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -211,6 +261,9 @@ impl LiveCapture {
             }
         }
         Ok(())
+    }
+    pub(crate) fn counts(&self) -> Option<Counts> {
+        self.sink.analysis.borrow().active.as_ref()?.counts()
     }
     pub fn metrics(&mut self) -> Option<(f32, u64)> {
         let elapsed = self.measured.elapsed();

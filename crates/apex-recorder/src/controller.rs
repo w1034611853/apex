@@ -65,6 +65,13 @@ pub struct QueueStatus {
 }
 #[derive(Clone, Default, Serialize)]
 pub struct RecorderStatus {
+    pub rank_tier: Option<String>,
+    pub rank_points: Option<i64>,
+    pub live_kills: i64,
+    pub live_knocks: i64,
+    pub live_assists: i64,
+    pub live_deaths: i64,
+    pub live_summary_detected: bool,
     pub queue_status: QueueStatus,
     pub scene_kind: String,
     pub match_state: String,
@@ -233,6 +240,7 @@ impl RecorderController {
         Ok(())
     }
 }
+#[cfg(test)]
 fn queue(c: &RecorderConfig, s: &Shared) -> Queue {
     let (q, events) = Queue::spawn(c.clone());
     let s = s.clone();
@@ -277,6 +285,14 @@ fn begin(s: &Shared, path: PathBuf, start: Instant) {
     let mut i = s.lock().unwrap();
     i.status
         .toast("match_started", "开始录制", path.display().to_string());
+    i.status.rank_tier = None;
+    i.status.rank_points = None;
+    i.status.live_kills = 0;
+    i.status.live_knocks = 0;
+    i.status.live_assists = 0;
+    i.status.live_deaths = 0;
+    i.status.live_summary_detected = false;
+    i.status.analysis = "实时识别中".into();
     i.start = Some(start);
     i.status.output = Some(path);
     i.status.bookmark_count = 0;
@@ -288,6 +304,7 @@ fn begin(s: &Shared, path: PathBuf, start: Instant) {
 fn markers(s: &Shared, path: &std::path::Path, duration: u64) -> Result<Vec<u64>> {
     let mut i = s.lock().unwrap();
     i.start = None;
+    i.status.analysis.clear();
     if i.stop.is_none() {
         i.status.state = "watching"
     }
@@ -311,6 +328,7 @@ fn epoch() -> i64 {
         .unwrap_or_default()
         .as_millis() as i64
 }
+#[cfg(not(windows))]
 fn manual_done(
     c: &RecorderConfig,
     s: &Shared,
@@ -319,15 +337,28 @@ fn manual_done(
     start: Instant,
 ) -> Result<()> {
     let duration = start.elapsed().as_millis() as u64;
-    let bookmarks = markers(s, &path, duration)?;
+    markers(s, &path, duration)?;
+    // The non-Windows fixture generates a test pattern, never gameplay.
     if s.lock().unwrap().stop == Some(true) {
-        queue(c, s).enqueue(CompletedRecording {
-            path,
-            started_at,
-            ended_at: started_at + duration as i64,
-            bookmarks,
-            summary: None,
-        })?
+        let id = format!("apex-{started_at}");
+        apex_store::Store::open(&c.db_path)?.save(&apex_store::Review {
+            game: apex_store::Match {
+                id: id.clone(),
+                started_at,
+                ended_at: Some(started_at + duration as i64),
+                video_path: Some(path.display().to_string()),
+                status: "complete".into(),
+                map_name: "测试画面".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })?;
+        let mut guard = s.lock().unwrap();
+        guard.status.queue_status.last_analyzed_match_id = Some(id);
+        guard.status.analysis = "已完成".into();
+        guard
+            .status
+            .toast("analysis_ready", "测试录像已保存", String::new());
     }
     Ok(())
 }
@@ -448,7 +479,12 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         let stopped = live.stop();
         let finished = sink.finish(0);
         crate::mf_writer::after_cleanup(result, stopped.and(finished).map(|_| ()))?;
-        return manual_done(c, s, path, ts, start);
+        let duration = start.elapsed().as_millis() as u64;
+        let saved = markers(s, &path, duration);
+        if s.lock().unwrap().stop == Some(true) {
+            persist(&sink, c, s, &path, ts + duration as i64);
+        }
+        return saved.map(|_| ());
     }
     {
         let mut i = s.lock().unwrap();
@@ -457,7 +493,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         }
     }
 
-    let mut session = Session::new(sink.clone(), ts, queue(c, s))?;
+    let mut session = Session::live(sink.clone(), ts)?;
     session.auto_analyze = c.auto_analyze;
     let status = s.clone();
     session.before_enqueue = Some(Box::new(move |job| {
@@ -478,8 +514,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
                         Layout::from_ratio(img.width as f64 / img.height as f64),
                         false,
                     )?;
-                    let summary = scene.match_context.then_some(img);
-                    if tx.send((t, scene, summary)).is_err() {
+                    if tx.send((t, scene)).is_err() {
                         break;
                     }
                 }
@@ -494,31 +529,13 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         }
         Ok(())
     });
-    let mut feed = |t, scene: apex_events::SceneFrame, summary: Option<Image<u8>>| -> Result<()> {
-        let snapshot = summary.and_then(|mut img| {
-            if !matches!(session.state(), State::InMatch | State::TentativeEnd) {
-                return None;
-            }
-            let path = c.output_dir.join(format!(
-                "apex-{}.summary.png",
-                ts + session.start_ms() as i64
-            ));
-            for pixel in img.data.chunks_exact_mut(3) {
-                pixel.swap(0, 2)
-            }
-            if let Err(e) = image::save_buffer(
-                &path,
-                &img.data,
-                img.width as u32,
-                img.height as u32,
-                image::ColorType::Rgb8,
-            ) {
-                s.lock().unwrap().status.last_error = Some(format!("结算截图失败: {e}"));
-                return None;
-            }
-            Some(path)
-        });
-        session.feed(t, &scene, snapshot)?;
+    let mut feed = |t, scene: apex_events::SceneFrame| -> Result<()> {
+        if let Some(job) = session.feed(t, &scene, None)?
+            && c.auto_analyze
+        {
+            persist(&sink, c, s, &job.path, job.ended_at);
+        }
+        sink.post_match(scene.match_context || session.state() == State::TentativeEnd);
         if matches!(session.state(), State::InMatch | State::TentativeEnd)
             && s.lock().unwrap().start.is_none()
         {
@@ -557,8 +574,8 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
                 }
             }
             pump(&mut live, s)?;
-            for (t, scene, summary) in rx.try_iter() {
-                feed(t, scene, summary)?;
+            for (t, scene) in rx.try_iter() {
+                feed(t, scene)?;
             }
             ensure!(!consumer.is_finished(), "scene worker stopped");
         }
@@ -573,17 +590,80 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         // Salvage any accepted samples without enqueueing a failed recording.
         return crate::mf_writer::after_cleanup(Err(error), sink.finish(0).map(|_| ()));
     }
-    for (t, scene, summary) in rx {
-        feed(t, scene, summary)?;
+    for (t, scene) in rx {
+        feed(t, scene)?;
     }
-    session.finish(start.elapsed().as_millis() as u64)?;
+    if let Some(job) = session.finish(start.elapsed().as_millis() as u64)?
+        && c.auto_analyze
+    {
+        persist(&sink, c, s, &job.path, job.ended_at);
+    }
 
     stopped
 }
 
 #[cfg(windows)]
+fn persist(
+    sink: &windows::NativeSink,
+    c: &RecorderConfig,
+    s: &Shared,
+    path: &std::path::Path,
+    end: i64,
+) {
+    let Some(engine) = sink.completed() else {
+        return;
+    };
+    let result = engine.finish(path, &c.db_path, end);
+    let mut guard = s.lock().unwrap();
+    let status = &mut guard.status;
+    match result {
+        Ok(review) => {
+            let mut parts = vec![];
+            if let Some(stats) = review.stats {
+                if let Some(v) = stats.placement {
+                    parts.push(format!("第 {v} 名"))
+                }
+                if let Some(v) = stats.kills {
+                    parts.push(format!("{v} 杀"))
+                }
+                if let Some(v) = stats.damage {
+                    parts.push(format!("{v} 伤害"))
+                }
+                if let Some(v) = stats.rp_delta {
+                    parts.push(format!("{v:+} RP"))
+                }
+            }
+            status.queue_status.last_analyzed_match_id = Some(review.game.id);
+            status.queue_status.last_analysis_error = None;
+            status.analysis = "复盘已就绪".into();
+            status.toast("analysis_ready", "复盘已就绪", parts.join(" · "));
+        }
+        Err(e) => {
+            status.queue_status.last_analysis_error = Some(format!("{e:#}"));
+            status.analysis = "保存失败".into();
+            status.toast("error", "复盘保存失败", e.to_string());
+        }
+    }
+}
+#[cfg(windows)]
 fn pump(live: &mut windows::LiveCapture, s: &Shared) -> Result<()> {
     live.pump(Duration::from_millis(15))?;
+    if let Some(c) = live.counts() {
+        let mut guard = s.lock().unwrap();
+        let status = &mut guard.status;
+        if c.kills > status.live_kills {
+            status.toast("kill", "击杀", format!("本局 {} 杀", c.kills))
+        } else if c.knocks > status.live_knocks {
+            status.toast("knock", "击倒", format!("本局 {} 次", c.knocks))
+        }
+        status.rank_tier = c.rank_tier;
+        status.rank_points = c.rank_points;
+        status.live_kills = c.kills;
+        status.live_knocks = c.knocks;
+        status.live_assists = c.assists;
+        status.live_deaths = c.deaths;
+        status.live_summary_detected = c.summary;
+    }
     if let Some((fps, drops)) = live.metrics() {
         let mut i = s.lock().unwrap();
         i.status.actual_fps = fps;

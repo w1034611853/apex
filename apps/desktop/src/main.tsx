@@ -38,6 +38,7 @@ import {
   ShieldCheck,
   ChevronsUp,
 } from "lucide-react";
+import { listen } from "@tauri-apps/api/event";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import {
   aggregate,
@@ -221,7 +222,12 @@ function Overview({
             },
             { title: "伤害", render: (_, r) => r.stats?.damage ?? "—" },
             {
-              title: "RP",
+              title: "段位",
+              render: (_, r) => r.stats?.rank_tier ?? "—",
+            },
+            { title: "总 RP", render: (_, r) => r.stats?.rank_points ?? "—" },
+            {
+              title: "排位分变化",
               render: (_, r) =>
                 r.stats?.rp_delta == null ? (
                   "—"
@@ -283,7 +289,11 @@ const label: Record<string, string> = {
   knock: "击倒",
   elim: "淘汰",
   kill: "淘汰",
+  squad_wipe: "团灭",
+  self_downed: "倒地",
   assist: "助攻",
+  assist_elim: "助攻淘汰",
+  assist_knock: "助攻击倒",
   death: "阵亡",
 };
 function Replay({ r }: { r: Review }) {
@@ -567,6 +577,13 @@ type Preferences = {
 };
 type LiveStatus = {
   actual_fps?: number;
+  rank_tier?: string | null;
+  rank_points?: number | null;
+  live_kills?: number;
+  live_knocks?: number;
+  live_assists?: number;
+  live_deaths?: number;
+  live_summary_detected?: boolean;
   dropped_frames?: number;
   templates_loaded?: boolean;
   bundled_packs_count?: number;
@@ -642,6 +659,9 @@ function RecorderPanel({
   useEffect(() => {
     if (!desktop) return;
     let live = true;
+    const unlisten = listen<LiveStatus>("analysis_ready", ({ payload }) => {
+      if (live) set(payload);
+    }).catch(fail);
     const poll = () =>
       invoke<LiveStatus>("get_recorder_status", { passive: !visible })
         .then((v) => {
@@ -649,10 +669,13 @@ function RecorderPanel({
         })
         .catch(fail);
     poll();
-    const id = setInterval(poll, visible || active || pending ? 1500 : 4000);
+    const id = setInterval(poll, visible || active || pending ? 500 : 1500);
     return () => {
       live = false;
       clearInterval(id);
+      void unlisten.then((stop) => {
+        if (typeof stop === "function") stop();
+      });
     };
   }, [visible, active, pending]);
   useEffect(() => {
@@ -662,21 +685,6 @@ function RecorderPanel({
     s.queue_status?.last_analyzed_match_id,
     s.queue_status?.last_analysis_error,
   ]);
-  async function retry() {
-    lock(true);
-    try {
-      refresh(
-        await invoke<string>("analyze_match_auto", {
-          videoPath: s.output,
-          recorded: true,
-        }),
-      );
-    } catch (e) {
-      fail(e);
-    } finally {
-      lock(false);
-    }
-  }
   async function act(command: string) {
     lock(true);
     try {
@@ -770,8 +778,14 @@ function RecorderPanel({
             场景 · {s.scene_kind || "等待"} / 对局 · {s.match_state || "空闲"}
           </Tag>
           <span>
-            书签 {s.bookmark_count}　分析队列 · {s.analysis || "空闲"} · 等待{" "}
-            {s.queue_status?.queued_count ?? 0} {s.queue_status?.active_video}
+            书签 {s.bookmark_count} · {s.analysis || "空闲"}
+          </span>
+          <span>
+            本局实时：击杀 {s.live_kills ?? 0} · 击倒 {s.live_knocks ?? 0} ·
+            助攻 {s.live_assists ?? 0} · 死亡 {s.live_deaths ?? 0}
+            {s.live_summary_detected ? " · 已识别结算" : ""}
+            {s.rank_tier && " · " + s.rank_tier}
+            {s.rank_points != null && " · " + s.rank_points + " RP"}
           </span>
         </Space>
         <Alert
@@ -782,7 +796,7 @@ function RecorderPanel({
               ? "浏览器预览仅模拟操作，不会写入文件。"
               : s.os && s.os !== "windows"
                 ? "离线测试模式 · 手动录制生成测试画面，自动监控仅等待。"
-                : "未找到 Apex 窗口时，手动录屏将录制主屏幕及系统声音。自动监控仅捕获游戏，按局保存录像。"
+                : "录制中实时识别战斗、轨迹与结算，结束即保存，无需导入。未找到 Apex 窗口时，手动录屏将录制主屏幕及系统声音。自动监控仅捕获游戏，按局保存录像。"
           }
         />
         <Space wrap>
@@ -854,7 +868,7 @@ function RecorderPanel({
               checked={settings.auto_analyze}
               onChange={(auto_analyze) => save({ ...settings, auto_analyze })}
             />
-            停止后自动分析
+            结束时自动保存实时复盘
           </Space>
           {s.native_media_foundation && (
             <Space>
@@ -901,18 +915,6 @@ function RecorderPanel({
         {s.output && (
           <Space>
             <Typography.Text copyable>{s.output}</Typography.Text>
-            <Button
-              disabled={
-                !desktop ||
-                busy ||
-                recording ||
-                pending ||
-                s.state === "stopping"
-              }
-              onClick={retry}
-            >
-              分析此录像
-            </Button>
           </Space>
         )}
         {s.queue_status?.last_analysis_error &&
@@ -952,7 +954,7 @@ function ImportView({ reload }: { reload: (id?: string) => void }) {
   }
   return (
     <div className="split">
-      <Card title="分析本地对局">
+      <Card title="导入历史旧录像（可选）">
         <Form layout="vertical" disabled={!desktop || busy} onFinish={run}>
           <Space direction="vertical" size="middle" style={{ width: "100%" }}>
             <Space.Compact block>
@@ -1118,7 +1120,7 @@ function App() {
             loadRows()
               .then((data) => {
                 set(data);
-                choose((current) => current || ready || data[0]?.game.id || "");
+                choose((current) => ready || current || data[0]?.game.id || "");
               })
               .catch(fail);
           }}
@@ -1150,6 +1152,13 @@ function App() {
                 ].join(" · "),
               }))}
             />
+            {r?.stats && (
+              <Tag color="cyan">
+                段位 {r.stats.rank_tier ?? "—"} · 排位分{" "}
+                {r.stats.rp_delta == null ? "—" : signed(r.stats.rp_delta)} / 总
+                RP {r.stats.rank_points ?? "—"}
+              </Tag>
+            )}
             {r && <Replay key={r.game.id} r={r} />}
           </>
         )}

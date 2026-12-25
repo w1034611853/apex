@@ -14,6 +14,7 @@ fn family(kind: Option<&str>) -> Option<char> {
         _ => None,
     }
 }
+#[derive(Clone)]
 struct Run {
     threshold: f64,
     suppressed: bool,
@@ -207,6 +208,7 @@ impl Run {
         !scores.is_empty() && pend.1.score.min(r.score) < scores[scores.len() / 2] - 0.12
     }
 }
+#[derive(Clone)]
 pub struct EventTracker {
     threshold: f64,
     resume_start: Option<f64>,

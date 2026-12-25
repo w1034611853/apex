@@ -1,0 +1,440 @@
+//! A completed snapshot never waits for inference, GPU readback or video decoding.
+use anyhow::Result;
+use apex_events::{
+    derive::derive, detect::Detector, events::EventTracker, models::FrameResult, profile::Profile,
+};
+use apex_pipeline::{align, hud, zone};
+use apex_store::{CombatEvent, Match, Review, Stats, Store, TrackPoint};
+use apex_vision::{
+    layout::{self, Pack},
+    minimap, ring,
+    summary_ocr::{self, SummaryStats},
+};
+use image::{
+    RgbImage,
+    imageops::{self, Triangle},
+};
+use std::{
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        mpsc::{SyncSender, sync_channel},
+    },
+    thread,
+};
+
+#[derive(Default)]
+struct Snapshot {
+    summary: SummaryStats,
+    events: Vec<CombatEvent>,
+    extra: Vec<CombatEvent>,
+    path: Vec<(i64, Option<minimap::Fix>)>,
+    map: Option<(String, String, u32)>,
+    rings: Vec<apex_store::RingZone>,
+}
+type Shared = Arc<Mutex<Snapshot>>;
+#[derive(Default, Clone)]
+pub(crate) struct Counts {
+    pub kills: i64,
+    pub knocks: i64,
+    pub assists: i64,
+    pub deaths: i64,
+    pub summary: bool,
+    pub rank_tier: Option<String>,
+    pub rank_points: Option<i64>,
+}
+impl Snapshot {
+    fn counts(&self) -> Counts {
+        let mut c = Counts {
+            rank_tier: self.summary.rank_tier.clone(),
+            rank_points: self.summary.rank_points,
+            summary: self.summary != SummaryStats::default(),
+            ..Default::default()
+        };
+        for e in self.events.iter().chain(&self.extra).filter(|e| e.counted) {
+            match e.kind.as_str() {
+                "kill" | "elim" => c.kills += 1,
+                "knock" => c.knocks += 1,
+                "assist_elim" | "assist" => c.assists += 1,
+                "death" => c.deaths += 1,
+                _ => (),
+            }
+        }
+        c
+    }
+    fn extra(&mut self, t: i64, kind: &str) {
+        self.extra.push(CombatEvent {
+            id: format!("{kind}-{t}"),
+            timestamp_ms: t,
+            kind: kind.into(),
+            counted: true,
+            confidence: 0.75,
+            ..Default::default()
+        })
+    }
+    fn review(self, start: i64, end: i64, video: &Path) -> Review {
+        let counts = self.counts();
+        let s = self.summary;
+        let (name, pack, side) = self
+            .map
+            .unwrap_or_else(|| ("未知地图".into(), String::new(), 0));
+        let (times, mut fixes): (Vec<_>, Vec<_>) = self.path.into_iter().unzip();
+        minimap::smooth(&mut fixes, side as f32 / 2.);
+        let track_points: Vec<_> = times
+            .into_iter()
+            .zip(fixes)
+            .filter_map(|(timestamp_ms, f)| {
+                f.map(|p| TrackPoint {
+                    timestamp_ms,
+                    map_x: p.x as f64 * 1000. / 512.,
+                    map_y: p.y as f64 * 1000. / 512.,
+                    confidence: p.confidence.clamp(0., 1.).into(),
+                })
+            })
+            .collect();
+        let mut combat_events = self.events;
+        combat_events.extend(self.extra);
+        combat_events.sort_by_key(|e| e.timestamp_ms);
+        for e in &mut combat_events {
+            (e.map_x, e.map_y) = align::position(&track_points, e.timestamp_ms, 2000).unzip();
+        }
+        Review {
+            game: Match {
+                id: format!("apex-{start}"),
+                started_at: start,
+                ended_at: Some(end),
+                map_name: name,
+                legend: s.legend.unwrap_or_else(|| "未知传奇".into()),
+                mode: if s.rank_tier.is_some() || s.rp_delta.is_some() {
+                    "Ranked"
+                } else {
+                    "未知"
+                }
+                .into(),
+                status: "complete".into(),
+                pack_id: (!pack.is_empty()).then_some(pack),
+                video_path: Some(video.display().to_string()),
+            },
+            stats: Some(Stats {
+                placement: s.placement,
+                kills: s.kills.or(Some(counts.kills)),
+                assists: s.assists.or(Some(counts.assists)),
+                damage: s.damage,
+                participations: s.participations,
+                survival_secs: s.survival_secs,
+                rp_delta: s.rp_delta,
+                rank_tier: s.rank_tier,
+                rank_points: s.rank_points,
+            }),
+            track_points,
+            combat_events,
+            ring_zones: self.rings,
+        }
+    }
+}
+
+struct MapTracker {
+    pack: Pack,
+    tracker: minimap::Tracker,
+    side: u32,
+    score: f32,
+}
+impl MapTracker {
+    #[cfg(windows)]
+    fn load(path: &Path) -> Option<Self> {
+        let pack: Pack = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        let file = path.with_file_name("maps").join(path.file_stem()?);
+        let img = image::open(file.with_extension("jpg"))
+            .or_else(|_| image::open(file.with_extension("png")))
+            .ok()?
+            .thumbnail(512, 512)
+            .to_luma8();
+        Some(Self {
+            side: (img.width() as f64 * pack.map_width_fraction).round() as u32,
+            tracker: minimap::Tracker::new(&img),
+            pack,
+            score: 0.,
+        })
+    }
+    fn locate(&mut self, img: &image::GrayImage) -> Option<minimap::Fix> {
+        let tile = layout::crop(img, self.pack.minimap)?;
+        let fix = self
+            .tracker
+            .locate(&imageops::resize(&tile, self.side, self.side, Triangle))?;
+        self.score += fix.confidence;
+        Some(fix)
+    }
+}
+fn scan_map(maps: &mut [MapTracker], state: &Shared, t: i64, img: &RgbImage, locate: bool) {
+    let Some(first) = maps.first() else { return };
+    let pack = &first.pack;
+    if ring::is_big_map_frame(img, pack) {
+        if let Some((x, y, w, h)) = layout::bounds(img.width(), img.height(), pack.big_map)
+            && let Some(r) = ring::detect(&imageops::crop_imm(img, x, y, w, h).to_image())
+        {
+            let scale = 1000. / w as f64;
+            let mut s = state.lock().unwrap();
+            let n = s.rings.len();
+            if r.confidence >= 0.25
+                && s.rings
+                    .last()
+                    .is_none_or(|p| r.radius * scale < p.radius * 0.9)
+            {
+                s.rings.push(zone(&r, scale, t, n))
+            }
+        }
+    } else if locate {
+        let gray = imageops::grayscale(img);
+        let mut best = None;
+        for m in maps {
+            let fix = m.locate(&gray);
+            if m.score > 0. && best.as_ref().is_none_or(|(score, _, _)| m.score > *score) {
+                best = Some((m.score, (&m.pack, m.side), fix))
+            }
+        }
+        if let Some((_, (pack, side), fix)) = best {
+            let mut s = state.lock().unwrap();
+            if s.map.as_ref().is_some_and(|(_, id, _)| id != &pack.season) {
+                s.path.clear()
+            }
+            s.map = Some((pack.name_zh.clone(), pack.season.clone(), side));
+            s.path.push((t, fix));
+        }
+    }
+}
+fn low_priority() {
+    #[cfg(windows)]
+    replayed_capture::platform::lower_analysis_priority();
+}
+fn track(state: &Shared, profile: &Profile, events: &mut EventTracker, t: i64, frame: FrameResult) {
+    events.feed(t as f64 / 1000., frame);
+    let (raw, spec) = events.clone().finish();
+    let detected = align::align(&derive(&raw, &spec, profile), &[], 0);
+    state.lock().unwrap().events = detected;
+}
+type ReadFrame = Box<dyn FnOnce() -> Result<RgbImage> + Send>;
+pub(crate) struct LiveMatchAnalyzer {
+    tx: SyncSender<(i64, ReadFrame, bool)>,
+    state: Shared,
+    start: i64,
+}
+impl LiveMatchAnalyzer {
+    #[cfg(windows)]
+    pub fn new(start: i64) -> Self {
+        Self::spawn(start, summary_ocr::default_ocr_backend(), || {
+            apex_pipeline::bundled_packs()
+                .iter()
+                .filter_map(|p| MapTracker::load(p))
+                .collect()
+        })
+    }
+    fn spawn(
+        start: i64,
+        ocr: impl summary_ocr::OcrBackend + Send + 'static,
+        load: impl FnOnce() -> Vec<MapTracker> + Send + 'static,
+    ) -> Self {
+        let state = Shared::default();
+        let (tx, rx) = sync_channel::<(i64, ReadFrame, bool)>(1);
+        let (map_tx, map_rx) = sync_channel::<(i64, Arc<RgbImage>, bool)>(1);
+        let (ocr_tx, ocr_rx) = sync_channel::<(Arc<RgbImage>, bool)>(1);
+        let data = state.clone();
+        thread::spawn(move || {
+            low_priority();
+            let mut maps = load();
+            for (t, img, locate) in map_rx {
+                scan_map(&mut maps, &data, t, &img, locate)
+            }
+        });
+        let data = state.clone();
+        thread::spawn(move || {
+            low_priority();
+            #[cfg(windows)]
+            let _runtime = apex_pipeline::decode::Runtime::start().ok();
+            let matcher = crate::session::bundled_matcher().ok();
+            for (img, post) in ocr_rx {
+                let gray = imageops::grayscale(&*img);
+                if !post && let Some(m) = &matcher {
+                    let thumb = imageops::resize(&gray, 640, 360, Triangle);
+                    let layout = apex_events::layout::Layout::from_ratio(
+                        img.width() as f64 / img.height() as f64,
+                    );
+                    if let Ok(frame) = apex_events::cv::Image::new(640, 360, 1, thumb.into_raw())
+                        && let Ok(scene) = m.classify_frame(&frame, layout, false)
+                        && matches!(scene.kind, "in_match_hud" | "pre_match" | "lobby")
+                    {
+                        continue;
+                    }
+                }
+                if let Ok(s) = summary_ocr::parse_summary_from_full_frame(&gray, &ocr)
+                    && (post
+                        || s.placement.is_some()
+                        || s.rp_delta.is_some()
+                        || s.rank_tier.is_some()
+                        || s.damage.is_some() && s.kills.is_some())
+                {
+                    data.lock().unwrap().summary.merge_from(&s);
+                }
+            }
+        });
+        let data = state.clone();
+        thread::spawn(move || {
+            low_priority();
+            let Ok(profile) = apex_events::load_default_profile() else {
+                return;
+            };
+            let Ok(detector) = Detector::new(&profile, 1., None, None) else {
+                return;
+            };
+            let mut events = EventTracker::new(&profile, None);
+            let mut down = apex_vision::death::Detector::default();
+            let mut death = apex_vision::death::Detector::default();
+            let mut next = 0;
+            let mut next_map = 0;
+            let mut wipe = -5000;
+            for (t, read, post) in rx {
+                let Ok(img) = read() else { continue };
+                let img = Arc::new(img);
+                let mut spec = false;
+                if let (Ok(b), Ok(sp)) =
+                    (hud(&img, profile.banner_roi), hud(&img, profile.spec_roi))
+                    && let Ok((prepared, icon)) = detector.prepare(&b, &sp)
+                    && let Ok(mut frame) = detector.resolve(&prepared)
+                {
+                    spec = frame.spectating;
+                    if !spec && icon.kind.as_deref() == Some("elim") {
+                        frame.kind = Some("kill".into());
+                        frame.score = icon.skull;
+                    }
+                    if !spec && icon.kind.as_deref() == Some("squad_wipe") && t - wipe >= 4000 {
+                        data.lock().unwrap().extra(t, "squad_wipe");
+                        wipe = t
+                    }
+                    track(&data, &profile, &mut events, t, frame);
+                }
+                if t >= next {
+                    next = (t / 1000 + 1) * 1000;
+                    use apex_vision::death::{Signal, signal};
+                    let cue = signal(&img);
+                    if let Some(at) = down.confirm(t, !spec && cue == Some(Signal::Downed)) {
+                        data.lock().unwrap().extra(at, "self_downed")
+                    }
+                    if let Some(at) = death.confirm(t, spec || cue == Some(Signal::Recap)) {
+                        data.lock().unwrap().extra(at, "death")
+                    }
+                    if map_tx.try_send((t, img.clone(), t >= next_map)).is_ok() && t >= next_map {
+                        next_map = (t / 2000 + 1) * 2000;
+                    }
+                    let _ = ocr_tx.try_send((img, post));
+                }
+            }
+        });
+        Self { tx, state, start }
+    }
+    pub fn submit(&self, t: i64, read: ReadFrame, post: bool) {
+        let _ = self.tx.try_send((t, read, post));
+    }
+    pub fn counts(&self) -> Option<Counts> {
+        self.state.try_lock().ok().map(|s| s.counts())
+    }
+    pub fn finish(self, video: &Path, db: &Path, end: i64) -> Result<Review> {
+        let snapshot = std::mem::take(&mut *self.state.lock().unwrap());
+        let review = snapshot.review(self.start, end, video);
+        Store::open(db)?.save(&review)?;
+        Ok(review)
+    }
+}
+
+#[test]
+fn live_without_media() -> Result<()> {
+    struct Screens;
+    impl summary_ocr::OcrBackend for Screens {
+        fn read(&self, img: &image::GrayImage) -> std::io::Result<String> {
+            Ok(match img.get_pixel(0, 0)[0] {
+                100 => "#3 DAMAGE 1620 ASSISTS 2",
+                200 => "Platinum II +128 RP Total RP 12450",
+                _ => "",
+            }
+            .into())
+        }
+    }
+    let map = image::GrayImage::from_fn(128, 128, |x, y| {
+        image::Luma([((x * 317 + y * 53 + x * y * 27) % 251) as u8])
+    });
+    let tracker = minimap::Tracker::new(&map);
+    let engine = LiveMatchAnalyzer::spawn(10000, Screens, move || {
+        vec![MapTracker {
+            pack: serde_json::from_str(include_str!(
+                "../../../packs/s2026-ranked/storm_point.json"
+            ))
+            .unwrap(),
+            tracker,
+            side: 80,
+            score: 0.,
+        }]
+    });
+    let wait = |ready: &dyn Fn(&Snapshot) -> bool| {
+        let start = std::time::Instant::now();
+        while !ready(&engine.state.lock().unwrap()) {
+            assert!(start.elapsed().as_secs() < 15, "live sample timed out");
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    let skull = image::load_from_memory(include_bytes!("../../../templates/apex/icons/skull.png"))?
+        .to_rgb8();
+    for t in [0, 250, 2000, 3000, 4000] {
+        let mut img = RgbImage::new(1920, 1080);
+        if t < 1000 {
+            imageops::replace(&mut img, &skull, 800, 760);
+        }
+        let tile = imageops::crop_imm(&map, if t == 0 { 12 } else { 22 }, 18, 80, 80).to_image();
+        let tile =
+            image::DynamicImage::ImageLuma8(imageops::resize(&tile, 240, 240, imageops::Nearest))
+                .to_rgb8();
+        imageops::replace(&mut img, &tile, 51, 51);
+        img.put_pixel(
+            0,
+            0,
+            image::Rgb(
+                [match t {
+                    3000 => 100,
+                    4000 => 200,
+                    _ => 0,
+                }; 3],
+            ),
+        );
+        engine.submit(t, Box::new(move || Ok(img)), true);
+        match t {
+            0 => wait(&|s| !s.path.is_empty()),
+            250 => wait(&|s| s.counts().kills == 1),
+            2000 => wait(&|s| s.path.len() == 2),
+            3000 => wait(&|s| s.summary.damage.is_some()),
+            _ => wait(&|s| s.summary.rp_delta.is_some()),
+        }
+    }
+    assert_eq!(engine.counts().unwrap().kills, 1);
+    assert!(engine.counts().unwrap().summary);
+    assert_eq!(
+        engine.counts().unwrap().rank_tier.as_deref(),
+        Some("Platinum II")
+    );
+    assert_eq!(engine.counts().unwrap().rank_points, Some(12450));
+    let tmp = tempfile::tempdir()?;
+    let db = tmp.path().join("review.sqlite");
+    let video = tmp.path().join("does-not-exist.mp4");
+    let started = std::time::Instant::now();
+    let review = engine.finish(&video, &db, 15000)?;
+    eprintln!("live finish {:?}", started.elapsed());
+    assert_eq!(
+        Store::open(&db)?.review("apex-10000")?,
+        Some(review.clone())
+    );
+    assert!(!video.exists());
+    assert!(review.combat_events[0].map_x.is_some());
+    assert_ne!(review.track_points[0].map_x, review.track_points[1].map_x);
+    let stats = review.stats.unwrap();
+    assert_eq!(
+        (stats.kills, stats.damage, stats.rp_delta, stats.rank_points),
+        (Some(1), Some(1620), Some(128), Some(12450))
+    );
+    Ok(())
+}

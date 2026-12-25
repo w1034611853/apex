@@ -2,12 +2,20 @@
 use image::RgbImage;
 
 pub fn visible(img: &RgbImage) -> bool {
+    signal(img).is_some()
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Signal {
+    Downed,
+    Recap,
+}
+pub fn signal(img: &RgbImage) -> Option<Signal> {
     let Some((x, y, w, h)) = crate::layout::bounds(
         img.width(),
         img.height(),
         [560. / 1920., 700. / 1080., 800. / 1920., 190. / 1080.],
     ) else {
-        return false;
+        return None;
     };
     let (mut dark, mut white, mut red, mut count, mut line) = (0, 0, 0, 0, 0);
     let mut header = 0;
@@ -32,11 +40,16 @@ pub fn visible(img: &RgbImage) -> bool {
     }
     // A thin red bar below a bright prompt, or sparse white and red
     // damage entries against the nearly black recap panel.
-    white * 200 > count
-        && white * 10 < count
-        && red * 10 < count
-        && (line * 3 * h as i32 > count
-            || (header * 400 > count && dark * 100 > count * 83 && red * 200 > count))
+    if white * 200 <= count || white * 10 >= count || red * 10 >= count {
+        return None;
+    }
+    if line * 3 * h as i32 > count {
+        Some(Signal::Downed)
+    } else if header * 400 > count && dark * 100 > count * 83 && red * 200 > count {
+        Some(Signal::Recap)
+    } else {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -47,7 +60,10 @@ pub struct Detector {
 impl Detector {
     /// Confirm on a second sample, backdate to onset and rearm after quiet time.
     pub fn feed(&mut self, ms: i64, img: &RgbImage, spectating: bool) -> Option<i64> {
-        if !spectating && !visible(img) {
+        self.confirm(ms, spectating || visible(img))
+    }
+    pub fn confirm(&mut self, ms: i64, active: bool) -> Option<i64> {
+        if !active {
             self.pending = None;
             return None;
         }

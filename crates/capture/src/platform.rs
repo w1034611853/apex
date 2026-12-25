@@ -338,3 +338,15 @@ mod tests {
         assert_eq!(kind, APTTYPE_MTA);
     }
 }
+
+/// Deprioritize the calling recognition worker without changing capture or encoder priority.
+#[cfg(windows)]
+pub fn lower_analysis_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    // SAFETY: the current-thread pseudo-handle is valid for this call and needs no close.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}

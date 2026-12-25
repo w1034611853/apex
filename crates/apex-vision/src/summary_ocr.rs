@@ -7,36 +7,42 @@ use std::{
 };
 pub trait OcrBackend {
     fn read(&self, img: &GrayImage) -> io::Result<String>;
+    fn full_frame(&self, img: &GrayImage) -> io::Result<String> {
+        self.read(img)
+    }
 }
 pub struct Tesseract;
 impl OcrBackend for Tesseract {
     fn read(&self, img: &GrayImage) -> io::Result<String> {
-        let mut buf = Cursor::new(vec![]);
-        img.write_to(&mut buf, ImageFormat::Png)
-            .map_err(io::Error::other)?;
-        let mut child = Command::new("tesseract")
-            .args([
-                "stdin",
-                "stdout",
-                "--psm",
-                "7",
-                "-c",
-                "tessedit_char_whitelist=0123456789:+-",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let sent = child.stdin.take().unwrap().write_all(buf.get_ref());
-        let out = child.wait_with_output()?;
-        if !out.status.success() {
-            return Err(io::Error::other(
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            ));
-        }
-        sent?;
-        Ok(String::from_utf8_lossy(&out.stdout).trim().into())
+        tesseract(
+            img,
+            &["--psm", "7", "-c", "tessedit_char_whitelist=0123456789:+-"],
+        )
     }
+    fn full_frame(&self, img: &GrayImage) -> io::Result<String> {
+        tesseract(img, &["--psm", "6", "-l", "eng+chi_sim+chi_tra"])
+    }
+}
+fn tesseract(img: &GrayImage, args: &[&str]) -> io::Result<String> {
+    let mut buf = Cursor::new(vec![]);
+    img.write_to(&mut buf, ImageFormat::Png)
+        .map_err(io::Error::other)?;
+    let mut child = Command::new("tesseract")
+        .args(["stdin", "stdout"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let sent = child.stdin.take().unwrap().write_all(buf.get_ref());
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ));
+    }
+    sent?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().into())
 }
 pub struct Templates;
 pub const DIGITS: [[u8; 5]; 10] = [
@@ -189,6 +195,15 @@ pub fn default_ocr_backend() -> AutoOcrBackend {
 }
 
 impl OcrBackend for AutoOcrBackend {
+    fn full_frame(&self, img: &GrayImage) -> io::Result<String> {
+        #[cfg(windows)]
+        if let Ok(text) = WindowsOcrBackend.read(img)
+            && !text.trim().is_empty()
+        {
+            return Ok(text);
+        }
+        Tesseract.full_frame(img)
+    }
     fn read(&self, img: &GrayImage) -> io::Result<String> {
         #[cfg(windows)]
         if let Ok(text) = WindowsOcrBackend.read(img) {
@@ -237,7 +252,7 @@ impl OcrBackend for WindowsOcrBackend {
                 .and_then(|op| op.join())
                 .and_then(|r| r.Text());
             if let Ok(text) = result {
-                let value: String = text.to_string().split_whitespace().collect();
+                let value: String = text.to_string();
                 if !value.is_empty() {
                     return Ok(value.replace('：', ":"));
                 }
@@ -245,4 +260,159 @@ impl OcrBackend for WindowsOcrBackend {
         }
         Err(io::Error::other("No usable Windows OCR result"))
     }
+}
+
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct SummaryStats {
+    pub placement: Option<i64>,
+    pub kills: Option<i64>,
+    pub assists: Option<i64>,
+    pub participations: Option<i64>,
+    pub damage: Option<i64>,
+    pub survival_secs: Option<i64>,
+    pub rp_delta: Option<i64>,
+    pub rank_tier: Option<String>,
+    pub rank_points: Option<i64>,
+    pub legend: Option<String>,
+}
+impl SummaryStats {
+    pub fn merge_from(&mut self, other: &Self) {
+        macro_rules! update {($($field:ident),*)=>{$(if other.$field.is_some(){self.$field=other.$field.clone();})*}}
+        update!(
+            placement,
+            kills,
+            assists,
+            participations,
+            damage,
+            survival_secs,
+            rp_delta,
+            rank_tier,
+            rank_points,
+            legend
+        );
+    }
+}
+pub fn parse_summary_from_full_frame(
+    img: &GrayImage,
+    backend: &dyn OcrBackend,
+) -> io::Result<SummaryStats> {
+    Ok(semantic(&backend.full_frame(img)?))
+}
+fn semantic(raw: &str) -> SummaryStats {
+    let text: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, ',' | '，'))
+        .map(|c| match c {
+            '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
+            '：' => ':',
+            '−' | '－' => '-',
+            '＋' => '+',
+            '／' => '/',
+            '＃' => '#',
+            'Ⅰ' => 'I',
+            _ => c,
+        })
+        .collect();
+    macro_rules! capture {
+        ($pattern:literal) => {{
+            static RE: std::sync::LazyLock<regex::Regex> =
+                std::sync::LazyLock::new(|| regex::Regex::new(concat!("(?i)", $pattern)).unwrap());
+            RE.captures(&text)
+                .and_then(|m| m.get(1))
+                .map(|m| m.as_str())
+        }};
+    }
+    let num = |v: Option<&str>| v.and_then(|s| s.parse::<i64>().ok());
+    let placement = num(capture!(r"(?:#|第)([0-9]{1,2})"))
+        .or_else(|| num(capture!(r"([0-9]{1,2})/20")))
+        .filter(|v| (1..=60).contains(v))
+        .or_else(|| capture!("(冠军|冠軍|champion)").map(|_| 1));
+    let rank_tier = capture!(
+        "(菜鸟|菜鳥|青铜|青銅|白银|白銀|黄金|黃金|铂金|鉑金|钻石|鑽石|大师|大師|猎杀|獵殺|Rookie|Bronze|Silver|Gold|Platinum|Diamond|Master|Predator)"
+    ).map(|tier| {
+        let rest = text.split_once(tier).unwrap().1.to_ascii_uppercase();
+        ["IV","III","II","I","Ⅱ","Ⅲ","Ⅳ"].into_iter()
+            .find(|v| rest.starts_with(v))
+            .map_or_else(||tier.to_owned(),|v|format!("{tier} {v}"))
+    });
+    let rp_delta = num(capture!(r"([+-][0-9]+)(?:RP|排位分|積分|积分|点数|點數)"))
+        .or_else(|| num(capture!(r"(?:RP|排位分|積分|积分|点数|點數):?([+-][0-9]+)")));
+    // A signed entry fee or bonus must never become the unsigned RP balance.
+    static SIGNED: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"[+-][0-9]+").unwrap());
+    let unsigned = SIGNED.replace_all(&text, "|");
+    static POINTS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+        r"(?i)(?:RP|排位分|積分|积分|点数|點數):?([0-9]+)|([0-9]+)(?:RP|排位分|積分|积分|点数|點數)"
+    ).unwrap()
+    });
+    let rank_points = POINTS
+        .captures_iter(&unsigned)
+        .filter_map(|m| num(m.get(1).or(m.get(2)).map(|v| v.as_str())))
+        .max();
+    let survival_secs =
+        capture!(r"(?:存活时间|存活時間|生存时间|生存時間|survived):?([0-9]+:[0-9]{2})")
+            .and_then(|v| parse_value("survival_time", v));
+    let legend = capture!(
+        r"(?:传奇|傳奇|legend):?([a-zA-Z\p{Han}]+?)(?:击杀|擊殺|kills|伤害|傷害|damage|助攻|assists|第|#|$)"
+    ).or_else(||capture!(
+        "(Wraith|Horizon|Bangalore|Pathfinder|Bloodhound|Lifeline|Gibraltar|Valkyrie|Octane|Mirage|Caustic|Wattson|Crypto|Revenant|Loba|Rampart|Fuse|Seer|Ash|MadMaggie|Newcastle|Vantage|Catalyst|Ballistic|Conduit|Alter|Sparrow|恶灵|惡靈|地平线|地平線|班加罗尔|邦加羅爾|探路者|寻血猎犬|尋血獵犬|命脉|命脈|直布罗陀|直布羅陀|瓦尔基里|瓦爾基里|动力小子|動力小子|幻象|侵蚀|腐蝕|沃特森|密客|亡灵|亡靈|罗芭|蘿芭|兰伯特|兰帕特|轰哥|席尔|艾许|艾許|疯玛吉|瘋狂瑪吉|纽卡斯尔|万蒂奇|卡特莉丝|弹道|导管|变幻|雀鹰)"
+    )).map(str::to_owned);
+    SummaryStats {
+        placement,
+        rank_tier,
+        rp_delta,
+        rank_points,
+        survival_secs,
+        legend,
+        kills: num(capture!(r"(?:击杀|擊殺|kills):?([0-9]+)")),
+        assists: num(capture!(r"(?:助攻|assists):?([0-9]+)")),
+        participations: num(capture!(r"(?:参与|參與|participations):?([0-9]+)")),
+        damage: num(capture!(r"(?:伤害|傷害|damage(?:dealt)?):?([0-9]+)")),
+    }
+}
+#[test]
+fn localized_screens() {
+    for (summary, rank, tier) in [
+        (
+            "第3名 传奇：恶灵 击杀4 助攻2 参与1 伤害1620 存活时间12:34",
+            "铂金 II 排位分 +128 总积分12450",
+            "铂金 II",
+        ),
+        (
+            "3/20 傳奇：惡靈 擊殺4 助攻2 參與1 傷害1620 生存時間12:34",
+            "鑽石 IV +128 積分 總積分 12450",
+            "鑽石 IV",
+        ),
+        (
+            "#3 Legend: Wraith KILLS 4 ASSISTS 2 PARTICIPATIONS 1 DAMAGE 1620 SURVIVED 12:34",
+            "Platinum II +128 RP Total RP 12,450",
+            "Platinum II",
+        ),
+    ] {
+        let mut s = semantic(summary);
+        s.merge_from(&semantic(rank));
+        assert_eq!(
+            [
+                s.placement,
+                s.kills,
+                s.assists,
+                s.participations,
+                s.damage,
+                s.survival_secs,
+                s.rp_delta,
+                s.rank_points
+            ],
+            [3, 4, 2, 1, 1620, 754, 128, 12450].map(Some)
+        );
+        assert_eq!(s.rank_tier.as_deref(), Some(tier));
+        assert!(s.legend.is_some());
+    }
+    assert_eq!(semantic("CHAMPION -45 RP").rp_delta, Some(-45));
+    assert_eq!(semantic("冠军").placement, Some(1));
+    assert_eq!(
+        semantic("CHAMPION Wraith -45 RP").legend.as_deref(),
+        Some("Wraith")
+    );
+    assert_eq!(semantic("入口费 -45 RP").rank_points, None);
 }
