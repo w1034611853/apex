@@ -21,3 +21,9 @@ rfd="0.15"
 [patch.crates-io]
 tao={path="vendor/tao-0.38.0"}
 muda={path="vendor/muda-0.22.3"}
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+opt-level = "s"

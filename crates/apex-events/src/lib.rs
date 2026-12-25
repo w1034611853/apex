@@ -55,5 +55,28 @@ pub fn template_dir(kind: &str) -> std::path::PathBuf {
     dirs.extend(resource_dirs(&relative));
     dirs.into_iter()
         .find(|p| p.is_dir())
-        .unwrap_or_else(|| relative.into())
+        .unwrap_or_else(|| embedded_templates().join(kind))
+}
+
+fn embedded_templates() -> &'static std::path::Path {
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = tempfile::tempdir().expect("temporary template directory");
+        let files: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/assets.rs"));
+        for (name, data) in files {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).expect("template directory");
+            std::fs::write(path, data).expect("embedded template");
+        }
+        dir
+    })
+    .path()
+}
+
+#[test]
+fn embedded_assets_load_without_checkout() -> anyhow::Result<()> {
+    let root = embedded_templates();
+    SceneMatcher::new(Some(&root.join("scene")))?;
+    profile::load_profile(root.join("icons"))?;
+    Ok(())
 }

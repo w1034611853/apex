@@ -547,6 +547,7 @@ const phases = {
   stopping: "正在保存",
 };
 type Preferences = {
+  microphone?: boolean;
   output_dir: string;
   auto_analyze: boolean;
   overlay_enabled: boolean;
@@ -563,6 +564,7 @@ type LiveStatus = {
   os: string;
   apex_running: boolean;
   detected_encoders: string[];
+  native_media_foundation?: boolean;
   ffmpeg_available: boolean;
   zero_copy_supported: boolean;
   output?: string;
@@ -692,8 +694,8 @@ function RecorderPanel({
           <Tag color={s.zero_copy_supported ? "cyan" : "default"}>
             硬件编码 · {s.detected_encoders.join(" / ") || "未检测"}
           </Tag>
-          <Tag color={s.ffmpeg_available ? "green" : "default"}>
-            FFmpeg · {s.ffmpeg_available ? "就绪" : "未检测"}
+          <Tag color={s.native_media_foundation || s.ffmpeg_available ? "green" : "default"}>
+            {s.native_media_foundation ? "原生引擎 · 就绪 (零外部依赖)" : `FFmpeg · ${s.ffmpeg_available ? "就绪" : "未检测"}`}
           </Tag>
           <Tag color={s.templates_loaded ? "green" : "default"}>
             {s.templates_loaded ? "模板就绪" : "模板未加载"}
@@ -792,6 +794,16 @@ function RecorderPanel({
             />
             停止后自动分析
           </Space>
+          {s.native_media_foundation && (
+            <Space>
+              <Switch
+                disabled={!loaded || active}
+                checked={settings.microphone ?? false}
+                onChange={(microphone) => configure({ ...settings, microphone })}
+              />
+              混入麦克风（本次会话）
+            </Space>
+          )}
           <Space>
             <Switch
               disabled={!loaded}

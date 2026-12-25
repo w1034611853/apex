@@ -5,7 +5,7 @@ Step 1 is an offline Rust probe. Recording and desktop integration are planned.
 
 ## Run
 
-Use stable Rust with edition 2024 support. Install ffmpeg on PATH for video.
+Use stable Rust with edition 2024 support. On macOS and Linux install ffmpeg on PATH for video. Windows uses Media Foundation. Run `python scripts/fetch-map-assets.py` before building to embed verified map backdrops.
 Supply your own north-up map and captures. Disable **Rotate Minimap** and
 [calibrate a pack](packs/README.md) for your map, zoom and HUD.
 

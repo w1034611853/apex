@@ -15,7 +15,7 @@
 ## 开局前
 
 - [ ] Apex 设置中将「小地图旋转（Rotate Minimap）」设为 **关闭（Off）**。
-- [ ] 离线分析 MP4 时，将 `ffmpeg.exe` 放到程序旁，或加入 PATH 并用 `ffmpeg -version` 确认。
+- [ ] 将单个 `apex-desktop.exe` 复制到空目录，在 PATH 中没有 FFmpeg 和 FFprobe 的机器上录制并离线分析 MP4。分别验证麦克风开关、游戏声、视频拖动播放和地图识别。
 - [ ] 选 1080p60 或 1440p60。GPU 占用超过 90% 时避开 4K60。记录版本、显卡、分辨率和未录制时的 FPS。
 
 ## 三项验收

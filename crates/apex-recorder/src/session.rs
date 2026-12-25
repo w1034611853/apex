@@ -8,46 +8,8 @@ use apex_events::{
 };
 use std::path::PathBuf;
 
-// The default scene directory in apex-events points into the build checkout.
-// Materialize the small template set only while the PNG loader needs paths.
 pub(crate) fn bundled_matcher() -> Result<SceneMatcher> {
-    if let Ok(matcher) = SceneMatcher::new(None) {
-        return Ok(matcher);
-    }
-    let dir = tempfile::tempdir()?;
-    macro_rules! load {
-        ($($name:literal),+ $(,)?) => {
-            $(
-                std::fs::write(
-                    dir.path().join(concat!($name, ".png")),
-                    include_bytes!(concat!("../../../templates/apex/scene/", $name, ".png")),
-                )?;
-                std::fs::write(
-                    dir.path().join(concat!($name, "_mask.png")),
-                    include_bytes!(concat!("../../../templates/apex/scene/", $name, "_mask.png")),
-                )?;
-            )+
-        };
-    }
-    load!(
-        "control_objectives",
-        "control_objectives_compact",
-        "control_objectives_ja",
-        "health_border",
-        "loading_footer",
-        "minimap_border",
-        "mode_border",
-        "mode_chevron",
-        "ranked_chevron",
-        "ranked_health",
-        "ranked_minimap",
-        "ready_border",
-        "spectator_health",
-        "spectator_minimap",
-        "summary_tabs",
-        "wildcard_footer"
-    );
-    SceneMatcher::new(Some(dir.path()))
+    SceneMatcher::new(None)
 }
 
 pub trait CaptureBackend {

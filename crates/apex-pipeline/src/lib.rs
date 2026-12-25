@@ -1,6 +1,8 @@
 //! Analyze one pre-trimmed match. Directory frames are lexically ordered at a fixed cadence.
 pub mod align;
 mod auto;
+#[cfg(windows)]
+pub mod decode;
 use anyhow::{Context, Result, ensure};
 use apex_events::{cv::Image, derive::derive, detect::Detector, events::EventTracker};
 use apex_store::{CombatEvent, Match, Review, RingZone, Stats, Store, TrackPoint};
@@ -36,14 +38,19 @@ pub fn frames(input: &Path, fps: f64, tmp: &Path) -> Result<Vec<PathBuf>> {
     let dir = if input.is_dir() {
         input
     } else {
-        let status = replayed_media::binaries::ffmpeg_command()?
-            .args(["-nostdin", "-v", "error", "-i"])
-            .arg(input)
-            .args(["-vf", &format!("fps={fps}")])
-            .arg(tmp.join("%09d.png"))
-            .status()
-            .context("launch ffmpeg")?;
-        ensure!(status.success(), "ffmpeg failed");
+        #[cfg(windows)]
+        decode::decode_mp4_frames(input, fps, tmp, || {})?;
+        #[cfg(not(windows))]
+        {
+            let status = replayed_media::binaries::ffmpeg_command()?
+                .args(["-nostdin", "-v", "error", "-i"])
+                .arg(input)
+                .args(["-vf", &format!("fps={fps}")])
+                .arg(tmp.join("%09d.png"))
+                .status()
+                .context("launch ffmpeg")?;
+            ensure!(status.success(), "ffmpeg failed");
+        }
         tmp
     };
     let mut files = fs::read_dir(dir)?

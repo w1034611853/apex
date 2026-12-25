@@ -14,3 +14,6 @@ mod fragments;
 pub use fragments::FragmentSink;
 mod controller;
 pub use controller::*;
+
+#[cfg(windows)]
+mod mf_writer;

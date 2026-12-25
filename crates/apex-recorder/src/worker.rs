@@ -1,12 +1,13 @@
 use crate::{CompletedRecording, RecorderConfig};
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
+#[cfg(not(windows))]
+use anyhow::{Context, ensure};
 use apex_pipeline::{AutoOverrides, analyze_auto_with_checkpoint};
+#[cfg(not(windows))]
+use std::{fs, io::Read, process::Stdio};
 
 use std::{
-    fs,
-    io::Read,
     path::Path,
-    process::Stdio,
     sync::{
         Arc, Condvar, Mutex,
         mpsc::{self, Receiver, Sender},
@@ -87,8 +88,13 @@ impl Drop for Queue {
     }
 }
 
+#[cfg(windows)]
+fn decode(input: &Path, out: &Path, gate: &Gate) -> Result<()> {
+    apex_pipeline::decode::decode_mp4_frames(input, 4., out, || gate.wait())
+}
 // A bounded OS pipe backpressures ffmpeg when analysis is parked. Split PNG
 // chunks by length, since arbitrary compressed bytes may contain an IEND tag.
+#[cfg(not(windows))]
 fn decode(input: &Path, out: &Path, gate: &Gate) -> Result<()> {
     let mut cmd = replayed_media::binaries::ffmpeg_command()?;
     let mut child = cmd

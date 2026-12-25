@@ -16,6 +16,7 @@ pub struct Diagnostics {
     pub apex_running: bool,
     pub detected_encoders: Vec<String>,
     pub ffmpeg_available: bool,
+    pub native_media_foundation: bool,
 }
 pub fn probe_capabilities() -> Result<Diagnostics> {
     #[cfg(windows)]
@@ -33,7 +34,8 @@ pub fn probe_capabilities() -> Result<Diagnostics> {
             zero_copy_supported: !detected_encoders.is_empty(),
             detected_encoders,
             apex_running: replayed_capture::wgc::apex_window()?.is_some(),
-            ffmpeg_available: replayed_media::binaries::FfmpegBinaries::discover(None).is_ok(),
+            ffmpeg_available: false,
+            native_media_foundation: true,
         })
     }
     #[cfg(not(windows))]
@@ -374,7 +376,6 @@ fn record(c: &RecorderConfig, s: &Shared) -> Result<()> {
 }
 #[cfg(windows)]
 fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
-    use anyhow::Context;
     use apex_events::{cv::Image, layout::Layout};
     use replayed_capture::wgc::{apex_window, scene_bgr};
     let auto = c.mode == RecordingMode::PerMatch;
@@ -397,17 +398,24 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         thread::sleep(Duration::from_millis(1500))
     };
     fs::create_dir_all(&c.output_dir)?;
-    let (mut live, mut samples, stream) = windows::LiveCapture::open(c, target, pid, |gpu| {
-        let (w, h, data) = scene_bgr(gpu)?;
-        Image::new(w, h, 3, data)
-    })?;
-    let start = Instant::now();
+    let _runtime = apex_pipeline::decode::Runtime::start()?;
     let ts = epoch();
+    let mut sink = windows::NativeSink::new(c.output_dir.clone(), ts);
+    let (mut live, mut samples) = windows::LiveCapture::open(
+        c,
+        target,
+        pid,
+        |gpu| {
+            let (w, h, data) = scene_bgr(gpu)?;
+            Image::new(w, h, 3, data)
+        },
+        sink.clone(),
+    )?;
+    let start = Instant::now();
     if !auto {
         drop(samples);
         let path = c.output_dir.join(format!("apex-{ts}.mp4"));
-        let mut file = fs::File::create_new(&path)?;
-        let writer = thread::spawn(move || std::io::copy(&mut { stream }, &mut file));
+        sink.start(0)?;
         begin(s, path.clone(), start);
         let result = loop {
             if s.lock().unwrap().stop.is_some() {
@@ -418,12 +426,9 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
             }
         };
         let stopped = live.stop();
-        let bytes = writer
-            .join()
-            .map_err(|_| anyhow::anyhow!("writer crashed"))??;
+        sink.finish(0)?;
         stopped?;
         result?;
-        ensure!(bytes > 0, "no video captured");
         return manual_done(c, s, path, ts, start);
     }
     {
@@ -432,7 +437,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
             i.status.state = "watching";
         }
     }
-    let (sink, writer) = FragmentSink::spawn(c, ts, stream)?;
+
     let mut session = Session::new(sink, ts, queue(c, s))?;
     session.auto_analyze = c.auto_analyze;
     let status = s.clone();
@@ -440,12 +445,10 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         markers(&status, &job.path, (job.ended_at - job.started_at) as u64)?;
         Ok(())
     }));
-    let shared = s.clone();
-    let config = c.clone();
+
     let matcher = session.take_matcher();
-    let consumer = thread::spawn(move || -> Result<Session<FragmentSink>> {
-        let s = &shared;
-        let c = &config;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let consumer = thread::spawn(move || -> Result<()> {
         loop {
             match samples.sample() {
                 Ok(Some((t, img))) => {
@@ -454,34 +457,9 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
                         Layout::from_ratio(img.width as f64 / img.height as f64),
                         false,
                     )?;
-                    session.feed(t, &scene, None)?;
-                    if matches!(session.state(), State::InMatch | State::TentativeEnd)
-                        && s.lock().unwrap().start.is_none()
-                    {
-                        let offset = session.start_ms();
-                        begin(
-                            s,
-                            c.output_dir
-                                .join(format!("apex-{}.mp4", ts + offset as i64)),
-                            start + Duration::from_millis(offset),
-                        )
+                    if tx.send((t, scene)).is_err() {
+                        break;
                     }
-
-                    let mut i = s.lock().unwrap();
-                    i.status.scene_kind = match scene.kind {
-                        "pre_match" => "countdown",
-                        "in_match_hud" => "in_match",
-                        _ if scene.match_context => "summary",
-                        k => k,
-                    }
-                    .into();
-                    i.status.match_state = match session.state() {
-                        State::Idle => "idle",
-                        State::Countdown => "countdown",
-                        State::InMatch => "in_match",
-                        State::TentativeEnd => "tentative_end",
-                    }
-                    .into();
                 }
                 Ok(None) => thread::sleep(Duration::from_millis(20)),
                 Err(e) => {
@@ -492,8 +470,39 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
                 }
             }
         }
-        Ok(session)
+        Ok(())
     });
+    let mut feed = |t, scene: apex_events::SceneFrame| -> Result<()> {
+        session.feed(t, &scene, None)?;
+        if matches!(session.state(), State::InMatch | State::TentativeEnd)
+            && s.lock().unwrap().start.is_none()
+        {
+            let offset = session.start_ms();
+            begin(
+                s,
+                c.output_dir
+                    .join(format!("apex-{}.mp4", ts + offset as i64)),
+                start + Duration::from_millis(offset),
+            )
+        }
+
+        let mut i = s.lock().unwrap();
+        i.status.scene_kind = match scene.kind {
+            "pre_match" => "countdown",
+            "in_match_hud" => "in_match",
+            _ if scene.match_context => "summary",
+            k => k,
+        }
+        .into();
+        i.status.match_state = match session.state() {
+            State::Idle => "idle",
+            State::Countdown => "countdown",
+            State::InMatch => "in_match",
+            State::TentativeEnd => "tentative_end",
+        }
+        .into();
+        Ok(())
+    };
     let result = (|| -> Result<()> {
         loop {
             {
@@ -503,23 +512,20 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
                 }
             }
             pump(&mut live, s)?;
-            ensure!(
-                !writer.is_finished() && !consumer.is_finished(),
-                "media worker stopped"
-            );
+            for (t, scene) in rx.try_iter() {
+                feed(t, scene)?;
+            }
+            ensure!(!consumer.is_finished(), "scene worker stopped");
         }
         Ok(())
     })();
-
     let stopped = live.stop();
-    let drained = writer
+    consumer
         .join()
-        .map_err(|_| anyhow::anyhow!("writer crashed"))?;
-    let scenes = consumer
-        .join()
-        .map_err(|_| anyhow::anyhow!("scene consumer crashed"))?;
-    drained?;
-    let mut session = scenes.context("scene detection")?;
+        .map_err(|_| anyhow::anyhow!("scene consumer crashed"))??;
+    for (t, scene) in rx {
+        feed(t, scene)?;
+    }
     session.finish(start.elapsed().as_millis() as u64)?;
 
     stopped?;

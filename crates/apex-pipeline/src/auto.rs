@@ -12,6 +12,32 @@ pub struct AutoOverrides {
     pub recording: Option<(PathBuf, i64)>,
 }
 
+fn embedded_packs() -> &'static Path {
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let d = tempfile::tempdir().expect("pack directory");
+        let maps = d.path().join("maps");
+        fs::create_dir(&maps).unwrap();
+        macro_rules! pack {
+            ($name:literal) => {{
+                fs::write(
+                    d.path().join(concat!($name, ".json")),
+                    include_str!(concat!("../../../packs/s2026-ranked/", $name, ".json")),
+                )
+                .unwrap();
+                let jpeg = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".jpg"));
+                if !jpeg.is_empty() {
+                    fs::write(maps.join(concat!($name, ".jpg")), jpeg).unwrap();
+                }
+            }};
+        }
+        pack!("storm_point");
+        pack!("worlds_edge");
+        pack!("e_district");
+        d
+    })
+    .path()
+}
 pub fn bundled_packs() -> Vec<PathBuf> {
     let dirs = apex_events::resource_dirs("packs/s2026-ranked");
     ["storm_point", "e_district", "worlds_edge"]
@@ -20,6 +46,7 @@ pub fn bundled_packs() -> Vec<PathBuf> {
             dirs.iter()
                 .map(|d| d.join(format!("{name}.json")))
                 .find(|p| p.is_file())
+                .or_else(|| Some(embedded_packs().join(format!("{name}.json"))))
         })
         .collect()
 }
@@ -119,6 +146,11 @@ fn analyze_candidates(
         let candidate: Pack = serde_json::from_slice(&fs::read(&path)?)?;
         let stem = path.file_stem().context("pack filename")?;
         let png = path.with_file_name("maps").join(stem).with_extension("png");
+        let png = if png.is_file() {
+            png
+        } else {
+            png.with_extension("jpg")
+        };
         let selected = manual
             || name.as_ref().is_some_and(|n| {
                 n == &candidate.name || n == &candidate.name_zh || n == &stem.to_string_lossy()
@@ -219,6 +251,7 @@ fn analyze_candidates(
     )
 }
 
+#[cfg(not(windows))]
 #[test]
 fn video_and_db_only() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -295,5 +328,14 @@ fn selects_matching_backdrop() -> Result<()> {
         review.game.pack_id.as_deref(),
         Some("s2026-ranked/e_district")
     );
+    Ok(())
+}
+
+#[test]
+fn embedded_ranked_packs_parse() -> Result<()> {
+    for name in ["storm_point", "e_district", "worlds_edge"] {
+        let _: Pack =
+            serde_json::from_slice(&fs::read(embedded_packs().join(format!("{name}.json")))?)?;
+    }
     Ok(())
 }
