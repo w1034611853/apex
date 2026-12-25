@@ -1,0 +1,99 @@
+use apex_store::*;
+fn sample(id: &str, map: &str) -> Review {
+    Review {
+        game: Match {
+            id: id.into(),
+            map_name: map.into(),
+            legend: "Ash".into(),
+            mode: "ranked".into(),
+            status: "complete".into(),
+            ..Default::default()
+        },
+        stats: Some(Stats {
+            kills: 3,
+            rp_delta: Some(-5),
+            ..Default::default()
+        }),
+        combat_events: ["combat", "death", "drop"]
+            .map(|kind| CombatEvent {
+                id: kind.into(),
+                kind: kind.into(),
+                map_x: Some(1.),
+                map_y: Some(2.),
+                confidence: 0.9,
+                counted: true,
+                ..Default::default()
+            })
+            .into(),
+        track_points: vec![TrackPoint {
+            timestamp_ms: 20,
+            map_x: 3.,
+            ..Default::default()
+        }],
+        ring_zones: vec![RingZone {
+            round: 1,
+            radius: 20.,
+            kind: "next".into(),
+            ..Default::default()
+        }],
+    }
+}
+#[test]
+fn reopen_replace_rollback_delete() -> rusqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut a = sample("1", "Olympus");
+    Store::open(&path)?.save(&a)?;
+    let mut db = Store::open(&path)?;
+    let loaded = db.review("1")?.unwrap();
+    assert_eq!(loaded, a);
+    assert_eq!(serde_json::to_value(&loaded).unwrap()["stats"]["kills"], 3);
+    let mut bad = a.clone();
+    bad.game.legend = "Pathfinder".into();
+    bad.ring_zones[0].confidence = 1.1;
+    assert!(db.save(&bad).is_err());
+    assert_eq!(db.review("1")?, Some(a.clone()));
+    a.stats = None;
+    a.game.started_at = 4;
+    a.track_points.clear();
+    a.combat_events.pop();
+    db.save(&a)?;
+    assert_eq!(db.review("1")?, Some(a));
+    assert!(db.delete("1")?);
+    assert!(!db.delete("1")?);
+    assert!(db.review("1")?.is_none());
+    db.save(&sample("1", "Olympus"))?;
+    Ok(())
+}
+#[test]
+fn filters_and_counts() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let mut a = sample("a", "Olympus");
+    db.save(&a)?;
+    a.game.id = "b".into();
+    a.game.legend = "Loba".into();
+    a.game.started_at = 5;
+    a.combat_events[0].counted = false;
+    a.combat_events[1].map_x = None;
+    a.combat_events[1].map_y = None;
+    db.save(&a)?;
+    db.save(&sample("c", "Storm Point"))?;
+    assert_eq!(db.list(Filter::default())?[0], a.game);
+    let mut f = Filter {
+        map_name: Some("Olympus"),
+        legend: Some("Ash"),
+        mode: Some("ranked"),
+    };
+    assert_eq!(db.list(f)?.len(), 1);
+    f.mode = Some("pubs");
+    assert!(db.list(f)?.is_empty());
+    let points = db.heatmap("Olympus")?;
+    assert_eq!(
+        points
+            .iter()
+            .map(|p| (p.kind.as_str(), p.count))
+            .collect::<Vec<_>>(),
+        [("combat", 1), ("death", 1), ("drop", 2)]
+    );
+    Ok(())
+}

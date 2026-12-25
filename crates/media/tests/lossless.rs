@@ -1,0 +1,693 @@
+//! Export never re-encodes: lossless edits preserve the streams they copy.
+
+// An integration test is a crate of its own, so the crate root's `cfg_attr(test, ...)`
+// exemption does not reach it: the same rule, stated here.
+#![allow(clippy::unwrap_used)]
+
+use replayed_media::{edit, probe::MediaInfo, AudioLayout, FfmpegBinaries};
+use std::process::Command;
+
+fn ffmpeg() -> FfmpegBinaries {
+    FfmpegBinaries::discover(None).expect("ffmpeg on PATH (brew install ffmpeg)")
+}
+
+/// 3s of testsrc2 video + 440Hz sine audio, so there is a real audio stream to preserve.
+fn fixture(dir: &std::path::Path) -> std::path::PathBuf {
+    let out = dir.join("fixture.mp4");
+    let bin = ffmpeg();
+    let status = Command::new(&bin.ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-t",
+            "3",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "30",
+            // `-ac 2` matters: `sine` defaults to mono, but the real pipeline captures 48kHz stereo, so a
+            // mono fixture would not exercise the same muxing path.
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-shortest",
+        ])
+        .arg(&out)
+        .status()
+        .expect("spawn ffmpeg");
+    assert!(status.success(), "fixture generation failed");
+    out
+}
+
+#[test]
+fn recording_inputs_reject_a_still_image_but_the_image_probe_accepts_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let src = fixture(dir.path());
+    let image = dir.path().join("frame.jpg");
+    edit::thumbnail(&bin, &src, 100, &image).unwrap();
+    assert_eq!(
+        MediaInfo::probe(&bin, &image).unwrap().video.unwrap().codec,
+        "mjpeg"
+    );
+    assert!(MediaInfo::probe_recording(&bin, &image).is_err());
+    assert!(replayed_media::probe::stream_layout(&bin, &image).is_err());
+    assert!(replayed_media::probe::keyframes_before(&bin, &image, &[0]).is_err());
+    let invalid = dir.path().join("second.jpg");
+    assert!(edit::thumbnail(&bin, &image, 0, &invalid).is_err());
+    assert!(!invalid.exists());
+    let list = dir.path().join("segments.txt");
+    edit::write_concat_list(&[image], &list).unwrap();
+    assert!(edit::concat_lossless(&bin, &list, &dir.path().join("joined.mp4")).is_err());
+}
+
+#[test]
+fn editing_never_replaces_or_unlinks_an_occupied_scratch_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let src = fixture(dir.path());
+    let before = std::fs::read(&src).unwrap();
+    let marks = [edit::Chapter {
+        start_ms: 0,
+        title: "Opening".into(),
+    }];
+    let levels = [edit::SequencePiece {
+        path: src.clone(),
+        duration_ms: 3000,
+        levels: vec![(0, 5000)],
+    }];
+    // Test the last step first, leaving each occupied path in place for the next one.
+    for extension in [
+        "chapters.mp4",
+        "levels.txt",
+        "chapters.txt",
+        "concat.txt",
+        "jpg",
+    ] {
+        let occupied = src.with_extension(extension);
+        std::fs::write(&occupied, b"existing").unwrap();
+        match extension {
+            "concat.txt" => {
+                assert!(edit::write_concat_list(std::slice::from_ref(&src), &occupied).is_err());
+            }
+            "jpg" => assert!(edit::thumbnail(&bin, &src, 100, &occupied).is_err()),
+            _ => {
+                assert!(edit::finish_sequence(&bin, &src, &marks, 3000, &levels, 0).is_err());
+                if extension != "chapters.txt" {
+                    assert!(!src.with_extension("chapters.txt").exists());
+                }
+                if extension == "chapters.mp4" {
+                    assert!(!src.with_extension("levels.txt").exists());
+                }
+            }
+        }
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"existing");
+        assert_eq!(std::fs::read(&src).unwrap(), before);
+    }
+}
+
+#[test]
+fn remux_preserves_codec_and_produces_playable_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let src = fixture(dir.path());
+    let dst = dir.path().join("remuxed.mp4");
+
+    edit::remux_lossless(&bin, &src, &dst).expect("remux");
+
+    let before = MediaInfo::probe(&bin, &src).unwrap();
+    let after = MediaInfo::probe(&bin, &dst).unwrap();
+    assert_eq!(
+        before.video.as_ref().unwrap().codec,
+        after.video.as_ref().unwrap().codec
+    );
+    assert_eq!(
+        before.audio.as_ref().unwrap().codec,
+        after.audio.as_ref().unwrap().codec
+    );
+    let drift = before.duration_ms.abs_diff(after.duration_ms);
+    assert!(drift < 100, "duration drifted {drift}ms");
+}
+
+#[test]
+fn trim_keeps_both_streams_and_shortens() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let src = fixture(dir.path());
+    let dst = dir.path().join("trimmed.mp4");
+
+    edit::trim_lossless(&bin, &src, &dst, 1000, 2000).expect("trim");
+
+    let after = MediaInfo::probe(&bin, &dst).unwrap();
+    assert!(after.video.is_some(), "video stream must survive a trim");
+    assert!(after.audio.is_some(), "audio stream must survive a trim");
+    // Keyframe snapping means this is approximate, not exact.
+    assert!(
+        (900..=2100).contains(&after.duration_ms),
+        "trimmed duration {}ms outside tolerance",
+        after.duration_ms
+    );
+}
+
+/// 2s of video and two audio tracks, tagged as the encoder tags a recording with a microphone:
+/// `-map 0:v -map 1:a -map 2:a` plus the two titles.
+///
+/// The titles come from [`edit::audio_titles`] rather than being rewritten, so this fixture
+/// cannot drift from the pipeline it stands in for (a drifted literal is how the defect below
+/// stayed invisible).
+fn two_track_fixture(dir: &std::path::Path, tag: &str) -> std::path::PathBuf {
+    let out = dir.join(format!("two-track-{tag}.mp4"));
+    let bin = ffmpeg();
+    let mut cmd = Command::new(&bin.ffmpeg);
+    cmd.args([
+        "-v",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x180:rate=30",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=200:sample_rate=48000",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=6000:sample_rate=48000",
+        "-t",
+        "2",
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-map",
+        "2:a",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-g",
+        "30",
+        "-c:a",
+        "aac",
+        "-ac",
+        "2",
+    ]);
+    for (index, title) in edit::audio_titles(2).iter().enumerate() {
+        cmd.arg(format!("-metadata:s:a:{index}"))
+            .arg(format!("title={title}"));
+    }
+    let status = cmd.arg(&out).status().expect("spawn ffmpeg");
+    assert!(
+        status.success(),
+        "the two-track fixture could not be encoded"
+    );
+    out
+}
+
+/// The `name` tag of each audio stream, in order; `None` for an unnamed track. `name`, not
+/// `title`: ffmpeg's MP4 muxer stores `-metadata:s:a:N title=...` in the track's `name` atom,
+/// which ffprobe reports as `tags.name`.
+fn audio_names(bin: &FfmpegBinaries, path: &std::path::Path) -> Vec<Option<String>> {
+    let out = Command::new(&bin.ffprobe)
+        .args(["-v", "error", "-print_format", "json", "-show_streams"])
+        .arg(path)
+        .output()
+        .expect("spawn ffprobe");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("ffprobe json");
+    json["streams"]
+        .as_array()
+        .expect("ffprobe must report a streams array")
+        .iter()
+        .filter(|s| s["codec_type"] == "audio")
+        .map(|s| s["tags"]["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Two one-second clips with the same codec and size can still have incompatible
+/// clocks. Stream-copy concat exits successfully but retimes the second clip.
+#[test]
+fn combining_different_video_time_bases_is_refused_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let mut clips = [(24, "12288"), (30, "15360")].map(|(fps, timescale)| {
+        let path = dir.path().join(format!("{fps}fps.mp4"));
+        let status = Command::new(&bin.ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg(format!("color=black:s=32x32:d=1:r={fps}"))
+            .args([
+                "-threads",
+                "1",
+                "-c:v",
+                "mpeg4",
+                "-video_track_timescale",
+                timescale,
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        path
+    });
+    let dst = dir.path().join("joined.mp4");
+    for _ in 0..2 {
+        let error = edit::combine_lossless(&bin, &clips, &dst).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("1/12288") && message.contains("1/15360"),
+            "{message}"
+        );
+        assert!(!dst.exists());
+        clips.reverse();
+    }
+}
+
+/// The concatenation keeps the audio tracks named.
+///
+/// A `-c copy` through the concat demuxer does not carry per-stream metadata. The encoder's own
+/// segments are tagged (`tags: { "name": "Game Audio" }`), but after `-map 0 -c copy` neither
+/// name survives, with or without `-map_metadata 0`. Every clip and session file made from
+/// segments therefore had anonymous audio tracks, with nothing saying which was the game and
+/// which the microphone. This is the regression test for the concat re-applying the names.
+#[test]
+fn concat_keeps_the_audio_track_names_the_encoder_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let a = two_track_fixture(dir.path(), "a");
+    let b = two_track_fixture(dir.path(), "b");
+
+    let expected: Vec<Option<String>> = edit::audio_titles(2)
+        .iter()
+        .map(|t| Some((*t).to_string()))
+        .collect();
+    assert_eq!(
+        audio_names(&bin, &a),
+        expected,
+        "the fixture itself must be tagged the way the encoder tags a recording"
+    );
+
+    let list = dir.path().join("concat.txt");
+    let total = edit::write_concat_list(&[a, b], &list).expect("the concat list");
+    let dst = dir.path().join("clip.mp4");
+    edit::concat_lossless_sized(&bin, &list, &dst, total, AudioLayout::GameMic)
+        .expect("the concat");
+
+    assert_eq!(
+        audio_names(&bin, &dst),
+        expected,
+        "the clip's audio tracks must be named, not two anonymous 'Audio' streams"
+    );
+    // The naming must not have cost a track: the counts above only prove the tags, and the
+    // original defect was a missing stream before it was a missing name.
+    assert_eq!(
+        audio_names(&bin, &dst).len(),
+        2,
+        "both audio tracks are still there"
+    );
+    assert!(
+        MediaInfo::probe(&bin, &dst).unwrap().video.is_some(),
+        "and so is the video"
+    );
+}
+
+/// Each chapter as `(start ms, end ms, title)`, read back with ffprobe as a player would.
+fn chapters(bin: &FfmpegBinaries, path: &std::path::Path) -> Vec<(u64, u64, String)> {
+    let out = Command::new(&bin.ffprobe)
+        .args(["-v", "error", "-print_format", "json", "-show_chapters"])
+        .arg(path)
+        .output()
+        .expect("spawn ffprobe");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("ffprobe json");
+    let ms = |v: &serde_json::Value| {
+        (v.as_str().unwrap().parse::<f64>().unwrap() * 1000.0).round() as u64
+    };
+    json["chapters"]
+        .as_array()
+        .expect("ffprobe must report a chapters array")
+        .iter()
+        .map(|c| {
+            let title = c["tags"]["title"].as_str().unwrap().to_string();
+            (ms(&c["start_time"]), ms(&c["end_time"]), title)
+        })
+        .collect()
+}
+
+#[test]
+fn chapters_are_written_without_costing_a_stream_or_a_track_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let clip = two_track_fixture(dir.path(), "chapters");
+    let marks = [
+        edit::Chapter {
+            start_ms: 500,
+            title: "Kill".into(),
+        },
+        edit::Chapter {
+            start_ms: 1200,
+            title: "Round start".into(),
+        },
+    ];
+
+    edit::add_chapters(&bin, &clip, &marks, 2000).expect("adding chapters");
+
+    assert_eq!(
+        chapters(&bin, &clip),
+        vec![
+            (0, 500, edit::LEAD_IN_TITLE.to_string()),
+            (500, 1200, "Kill".to_string()),
+            (1200, 2000, "Round start".to_string()),
+        ]
+    );
+    let expected: Vec<Option<String>> = edit::audio_titles(2)
+        .iter()
+        .map(|t| Some((*t).to_string()))
+        .collect();
+    assert_eq!(
+        audio_names(&bin, &clip),
+        expected,
+        "the remux must keep both named tracks"
+    );
+    assert!(MediaInfo::probe(&bin, &clip).unwrap().video.is_some());
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".chapters."))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "scratch files left behind: {leftovers:?}"
+    );
+}
+
+#[test]
+fn a_clip_with_no_chapter_inside_it_is_left_byte_for_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let clip = fixture(dir.path());
+    let before = std::fs::read(&clip).unwrap();
+
+    edit::add_chapters(&bin, &clip, &[], 3000).expect("no chapters");
+    let late = [edit::Chapter {
+        start_ms: 3000,
+        title: "Late".into(),
+    }];
+    edit::add_chapters(&bin, &clip, &late, 3000).expect("only a chapter past the end");
+
+    assert_eq!(std::fs::read(&clip).unwrap(), before);
+}
+
+#[test]
+fn a_failed_chapter_remux_leaves_the_clip_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let clip = fixture(dir.path());
+    let before = std::fs::read(&clip).unwrap();
+    // A directory in the scratch output's place makes ffmpeg's write fail.
+    std::fs::create_dir(clip.with_extension("chapters.mp4")).unwrap();
+
+    let marks = [edit::Chapter {
+        start_ms: 0,
+        title: "Kill".into(),
+    }];
+    assert!(edit::add_chapters(&bin, &clip, &marks, 3000).is_err());
+    assert_eq!(
+        std::fs::read(&clip).unwrap(),
+        before,
+        "the original clip must survive"
+    );
+}
+
+/// Trimming a two-audio recording keeps both tracks and both names.
+///
+/// `trim_lossless` once passed no `-map`, so ffmpeg's default selection kept one audio stream: a
+/// clip trimmed out of a session recorded with a microphone lost the microphone with exit status
+/// 0, and the track that survived lost its name.
+#[test]
+fn trim_keeps_the_microphone_track_and_both_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let src = two_track_fixture(dir.path(), "trim");
+    let dst = dir.path().join("trimmed.mp4");
+
+    edit::trim_lossless(&bin, &src, &dst, 500, 1500).expect("trim");
+
+    let expected: Vec<Option<String>> = edit::audio_titles(2)
+        .iter()
+        .map(|t| Some((*t).to_string()))
+        .collect();
+    assert_eq!(
+        audio_names(&bin, &dst),
+        expected,
+        "the trim must keep the game audio and the microphone, named"
+    );
+    let layout = replayed_media::stream_layout(&bin, &dst).unwrap();
+    assert_eq!(layout.video_count(), 1);
+    assert_eq!(layout.audio_count(), 2);
+}
+
+/// A recording with audio turned off has no audio stream at all, and it still trims.
+///
+/// The `-map 0:a` that keeps the microphone once carried no `?`, and ffmpeg refuses a map that
+/// matches nothing ("Stream map '' matches no streams"), so every clip recorded without audio
+/// became impossible to trim or to extract from its session.
+#[test]
+fn a_clip_with_no_audio_stream_still_trims() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let src = dir.path().join("silent.mp4");
+    let status = Command::new(&bin.ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x240:rate=30",
+            "-t",
+            "3",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "30",
+        ])
+        .arg(&src)
+        .status()
+        .expect("spawn ffmpeg");
+    assert!(status.success(), "fixture generation failed");
+    let dst = dir.path().join("trimmed.mp4");
+
+    edit::trim_lossless(&bin, &src, &dst, 1000, 2000).expect("a video-only clip must trim");
+
+    let layout = replayed_media::stream_layout(&bin, &dst).unwrap();
+    assert_eq!(layout.video_count(), 1);
+    assert_eq!(layout.audio_count(), 0);
+}
+
+/// A trimmed clip that carries chapters keeps them and does not gain a second chapter track.
+///
+/// The chapter track is a `data` stream. A bare `-map 0` would copy it and the muxer would also
+/// write one for the copied chapters, so every trim of a chaptered clip would add one.
+#[test]
+fn trimming_a_chaptered_clip_keeps_its_chapters_and_adds_no_data_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let src = two_track_fixture(dir.path(), "chaptered-trim");
+    let marks = [
+        edit::Chapter {
+            start_ms: 0,
+            title: "Kill".into(),
+        },
+        edit::Chapter {
+            start_ms: 1000,
+            title: "Death".into(),
+        },
+    ];
+    edit::add_chapters(&bin, &src, &marks, 2000).expect("adding chapters");
+    let data_streams = |path: &std::path::Path| {
+        let layout = replayed_media::stream_layout(&bin, path).unwrap();
+        layout.streams.len() - layout.video_count() - layout.audio_count()
+    };
+    let before = data_streams(&src);
+
+    let dst = dir.path().join("trimmed.mp4");
+    edit::trim_lossless(&bin, &src, &dst, 0, 2000).expect("trim");
+
+    assert_eq!(data_streams(&dst), before, "no second chapter track");
+    assert_eq!(chapters(&bin, &dst).len(), 2, "the chapters were carried");
+    assert_eq!(
+        replayed_media::stream_layout(&bin, &dst)
+            .unwrap()
+            .audio_count(),
+        2
+    );
+}
+
+/// A fake `ffmpeg`: writes half a file at the last argument (the output) and exits non-zero, as
+/// an ffmpeg killed or failing part way through a write does. Real `ffprobe` is kept, so the
+/// callers that probe first still work.
+#[cfg(unix)]
+fn failing_ffmpeg(dir: &std::path::Path) -> FfmpegBinaries {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("fake-ffmpeg");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nfor last; do :; done\n[ \"$last\" = - ] && exit 1\nprintf 'half a file' > \"$last\"\ncat >/dev/null 2>&1 </dev/null\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    FfmpegBinaries {
+        ffmpeg: script,
+        ffprobe: ffmpeg().ffprobe,
+    }
+}
+
+/// A trim, a remux and an in-memory clip save that fail leave no half-written file behind.
+///
+/// No row names such a file and the caller returns the error, so it would otherwise sit in the
+/// library directory using disk the retention cap never counts.
+#[cfg(unix)]
+#[test]
+fn a_failed_edit_removes_the_partial_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = fixture(dir.path());
+    let bin = failing_ffmpeg(dir.path());
+
+    let trimmed = dir.path().join("trimmed.mp4");
+    edit::trim_lossless(&bin, &src, &trimmed, 0, 1000).unwrap_err();
+    assert!(!trimmed.exists(), "a failed trim leaves no file");
+
+    let remuxed = dir.path().join("remuxed.mp4");
+    edit::remux_lossless(&bin, &src, &remuxed).unwrap_err();
+    assert!(!remuxed.exists(), "a failed remux leaves no file");
+
+    let saved = dir.path().join("clip.mp4");
+    edit::remux_stream_lossless(&bin, vec![1, 2, 3], &saved, AudioLayout::Game).unwrap_err();
+    assert!(!saved.exists(), "a failed in-memory save leaves no file");
+
+    let exported = dir.path().join("export.mp4");
+    replayed_media::export::export(
+        &bin,
+        &src,
+        &exported,
+        replayed_media::export::ExportPreset::Discord,
+        1_000,
+    )
+    .unwrap_err();
+    assert!(!exported.exists(), "a failed export leaves no file");
+}
+
+/// Three real segments, as the session recorder leaves them.
+fn segments(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    (0..3)
+        .map(|i| {
+            let path = dir.join(format!("seg-{i:06}.mp4"));
+            std::fs::copy(two_track_fixture(dir, &format!("src{i}")), &path).unwrap();
+            path
+        })
+        .collect()
+}
+
+/// Cut `path` before its `moov`, which is where a crashed segment muxer leaves it: the index of
+/// an ordinary MP4 is written when the segment closes.
+fn truncate_before_moov(path: &std::path::Path) {
+    let bytes = std::fs::read(path).unwrap();
+    let moov = bytes.windows(4).rposition(|w| w == b"moov").unwrap();
+    std::fs::write(path, &bytes[..moov / 2]).unwrap();
+}
+
+/// A crash-truncated newest segment is dropped and reported; the readable prefix concatenates.
+///
+/// `check_concat_layout` propagated the probe error of the truncated tail, so `finalise` refused
+/// to run and a session killed mid-write was never recovered.
+#[test]
+fn a_crash_truncated_last_segment_is_dropped_and_the_rest_recovered() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let segs = segments(dir.path());
+    truncate_before_moov(&segs[2]);
+
+    assert!(
+        edit::check_concat_layout(&bin, &segs).is_err(),
+        "the strict check still refuses it"
+    );
+    let plan = edit::check_concat_layout_tolerating_tail(&bin, &segs).expect("recoverable");
+    assert_eq!(plan.kept, segs[..2].to_vec());
+    assert_eq!(plan.dropped_tail.as_ref().map(|(p, _)| p), Some(&segs[2]));
+    assert!(!plan.dropped_tail.unwrap().1.is_empty(), "with a reason");
+    assert_eq!(plan.layout.audio_count(), 2);
+
+    let list = dir.path().join("list.txt");
+    let total = edit::write_concat_list(&plan.kept, &list).unwrap();
+    let out = dir.path().join("session.mp4");
+    edit::concat_lossless_sized(
+        &bin,
+        &list,
+        &out,
+        total,
+        plan.layout.audio_layout().unwrap(),
+    )
+    .expect("the prefix concatenates");
+    assert!(MediaInfo::probe(&bin, &out).unwrap().duration_ms >= 3500);
+}
+
+#[test]
+fn an_intact_session_drops_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let segs = segments(dir.path());
+    let plan = edit::check_concat_layout_tolerating_tail(&bin, &segs).unwrap();
+    assert_eq!(plan.kept, segs);
+    assert!(plan.dropped_tail.is_none());
+}
+
+/// Only the last segment may be dropped. A truncated middle segment would be a hole spliced into
+/// the recording, and a session with nothing readable has nothing to recover.
+#[test]
+fn only_the_last_segment_is_ever_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+
+    let segs = segments(dir.path());
+    truncate_before_moov(&segs[1]);
+    let err = edit::check_concat_layout_tolerating_tail(&bin, &segs).unwrap_err();
+    assert!(format!("{err:#}").contains("seg-000001"), "{err:#}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let segs = segments(dir.path());
+    let only = &segs[..1];
+    truncate_before_moov(&segs[0]);
+    edit::check_concat_layout_tolerating_tail(&bin, only)
+        .expect_err("a lone unreadable segment is not recoverable");
+}
+
+/// A final segment that probes but disagrees in layout is the refusal, not a truncation.
+#[test]
+fn a_readable_last_segment_with_another_layout_is_still_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = ffmpeg();
+    let mut segs = segments(dir.path());
+    // One audio track instead of two.
+    let odd = fixture(dir.path());
+    segs[2] = odd;
+    let err = edit::check_concat_layout_tolerating_tail(&bin, &segs).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("differs in stream layout"),
+        "{err:#}"
+    );
+}
