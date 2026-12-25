@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef, ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import {
+  Badge,
+  Switch,
   Layout,
   Menu,
   ConfigProvider,
@@ -57,7 +59,7 @@ const clock = (ms: number) =>
   [Math.floor(ms / 60000), Math.floor(ms / 1000) % 60]
     .map((n) => String(n).padStart(2, "0"))
     .join(":");
-const pages = ["战绩总览", "战术复盘工作台", "多局热力图", "导入与录制"];
+const pages = ["战绩总览", "战术复盘工作台", "多局热力图", "导入与状态"];
 const fail = (e: unknown) => message.error(String(e));
 function Trend({ rows }: { rows: Row[] }) {
   let sum = 0;
@@ -531,6 +533,224 @@ function Density({ maps }: { maps: string[] }) {
     </>
   );
 }
+const phases = {
+  idle: "空闲",
+  starting: "正在启动",
+  waiting: "等待 Apex",
+  watching: "监控中",
+  recording: "录制中",
+  stopping: "正在保存",
+};
+type LiveStatus = {
+  state: keyof typeof phases;
+  auto: boolean;
+  os: string;
+  apex_running: boolean;
+  detected_encoders: string[];
+  ffmpeg_available: boolean;
+  zero_copy_supported: boolean;
+  output?: string;
+  bookmark_count: number;
+  analysis: string;
+  last_error?: string;
+};
+function RecorderPanel({
+  visible,
+  refresh,
+}: {
+  visible: boolean;
+  refresh: () => void;
+}) {
+  const [s, set] = useState<LiveStatus>({
+    state: "idle",
+    auto: false,
+    os: "",
+    apex_running: false,
+    detected_encoders: [],
+    ffmpeg_available: false,
+    zero_copy_supported: false,
+    bookmark_count: 0,
+    analysis: "",
+  });
+  const [settings, configure] = useState({
+    output_dir: "",
+    map_pack: "",
+    reference_map: "",
+  });
+  const [label, edit] = useState(""),
+    [analyze, toggle] = useState(false),
+    [busy, lock] = useState(false);
+  const active = s.state !== "idle",
+    recording = s.state === "recording",
+    pending = s.analysis === "排队中" || s.analysis === "分析中";
+  const ready = !!settings.map_pack.trim() && !!settings.reference_map.trim();
+  useEffect(() => {
+    if (!desktop || (!visible && !active && !pending)) return;
+    let live = true;
+    const poll = () =>
+      invoke<LiveStatus>("get_recorder_status")
+        .then((v) => {
+          if (live) set(v);
+        })
+        .catch(fail);
+    poll();
+    const id = setInterval(poll, 1500);
+    return () => {
+      live = false;
+      clearInterval(id);
+    };
+  }, [visible, active, pending]);
+  useEffect(() => {
+    if (s.analysis === "已完成") refresh();
+  }, [s.analysis]);
+  async function act(command: string) {
+    lock(true);
+    try {
+      if (desktop) {
+        await invoke(command, {
+          settings,
+          label,
+          runAnalysis: analyze && ready,
+        });
+        set(await invoke<LiveStatus>("get_recorder_status"));
+      } else if (command === "add_bookmark")
+        set({ ...s, bookmark_count: s.bookmark_count + 1 });
+      else if (command === "stop_recording") set({ ...s, state: "idle" });
+      else {
+        const auto = command === "start_auto_watch";
+        set({
+          ...s,
+          auto,
+          state: auto ? "waiting" : "recording",
+          output: auto ? undefined : "预览 / apex-demo.mp4",
+          bookmark_count: 0,
+        });
+      }
+      if (command === "add_bookmark") edit("");
+    } catch (e) {
+      fail(e);
+    } finally {
+      lock(false);
+    }
+  }
+  if (!visible)
+    return active ? (
+      <Button
+        danger={recording}
+        onClick={() => act("stop_recording")}
+        disabled={busy || s.state === "stopping"}
+      >
+        {phases[s.state]} · 停止
+      </Button>
+    ) : null;
+  return (
+    <Card
+      style={{ marginBottom: 20 }}
+      title="录屏与自动监控"
+      extra={
+        <Badge
+          status={recording ? "error" : active ? "processing" : "default"}
+          text={phases[s.state]}
+        />
+      }
+    >
+      <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+        <Space wrap>
+          <Tag color={s.apex_running ? "green" : "default"}>
+            r5apex.exe · {s.apex_running ? "已检测" : "未检测"}
+          </Tag>
+          <Tag color={s.zero_copy_supported ? "cyan" : "default"}>
+            硬件编码 · {s.detected_encoders.join(" / ") || "未检测"}
+          </Tag>
+          <Tag color={s.ffmpeg_available ? "green" : "default"}>
+            FFmpeg · {s.ffmpeg_available ? "就绪" : "未检测"}
+          </Tag>
+          <span>
+            书签 {s.bookmark_count}　分析队列 · {s.analysis || "空闲"}
+          </span>
+        </Space>
+        <Alert
+          showIcon
+          type="info"
+          message={
+            !desktop
+              ? "浏览器预览仅模拟操作，不会写入文件。"
+              : s.os && s.os !== "windows"
+                ? "离线测试模式 · 手动录制生成测试画面，自动监控仅等待。"
+                : "未找到 Apex 窗口时，手动录屏将录制主屏幕及系统声音。自动监控仅捕获游戏，配置地图后按局分析。"
+          }
+        />
+        <Space wrap>
+          {Object.entries({
+            output_dir: "输出目录",
+            map_pack: "地图包 JSON",
+            reference_map: "参考地图 PNG / JPG",
+          }).map(([k, name]) => (
+            <Input
+              key={k}
+              disabled={active}
+              addonBefore={name}
+              placeholder={
+                k === "output_dir" ? "默认应用录制目录" : "可选 · 绝对路径"
+              }
+              value={settings[k as keyof typeof settings]}
+              onChange={(e) => configure({ ...settings, [k]: e.target.value })}
+            />
+          ))}
+        </Space>
+        <Space wrap>
+          {active ? (
+            <Button
+              danger
+              disabled={busy || s.state === "stopping"}
+              onClick={() => act("stop_recording")}
+            >
+              {s.auto ? "停止监控" : "停止录屏"}
+            </Button>
+          ) : (
+            <>
+              <Button
+                type="primary"
+                disabled={busy}
+                onClick={() => act("start_manual_recording")}
+              >
+                手动开始录屏
+              </Button>
+              <Button disabled={busy} onClick={() => act("start_auto_watch")}>
+                开启自动监控
+              </Button>
+            </>
+          )}
+          {(!active || !s.auto) && (
+            <Space>
+              <Switch
+                disabled={!ready}
+                checked={ready && analyze}
+                onChange={toggle}
+              />
+              停止后自动分析{!ready && "（需地图包与参考图）"}
+            </Space>
+          )}
+          <Space.Compact>
+            <Input
+              placeholder="高光名称（可选）"
+              value={label}
+              onChange={(e) => edit(e.target.value)}
+            />
+            <Button
+              disabled={!recording || busy}
+              onClick={() => act("add_bookmark")}
+            >
+              添加高光书签
+            </Button>
+          </Space.Compact>
+        </Space>
+        {s.output && <Typography.Text copyable>{s.output}</Typography.Text>}
+        {s.last_error && <Alert showIcon type="error" message={s.last_error} />}
+      </Space>
+    </Card>
+  );
+}
 function ImportView({ reload }: { reload: (id?: string) => void }) {
   const [busy, set] = useState(false);
   async function run(req?: unknown) {
@@ -589,7 +809,7 @@ function ImportView({ reload }: { reload: (id?: string) => void }) {
             {!desktop
               ? "浏览器 · 内存演示"
               : navigator.platform.includes("Win")
-                ? "Windows · 零拷贝录制（独立工具）"
+                ? "Windows · 本地录制"
                 : "macOS · 离线复盘"}
           </Tag>
           <Alert
@@ -597,7 +817,7 @@ function ImportView({ reload }: { reload: (id?: string) => void }) {
             icon={<ShieldCheck />}
             type="success"
             message="零注入 · 本地分析"
-            description="仅处理本地文件，不读取游戏内存，不向游戏注入代码或叠加层。"
+            description="录屏和复盘数据保存在本机，不读取游戏内存，不向游戏注入代码或叠加层。"
           />
           <Button disabled={busy} onClick={() => run()}>
             载入演示数据
@@ -669,6 +889,10 @@ function App() {
             {desktop ? "本地数据库" : "浏览器演示"}
           </Tag>
         </header>
+        <RecorderPanel
+          visible={page === "3"}
+          refresh={() => list().then(set).catch(fail)}
+        />
         {page === "3" ? (
           <ImportView reload={reload} />
         ) : !rows.length ? (

@@ -12,3 +12,5 @@ pub use state::*;
 pub use worker::*;
 mod fragments;
 pub use fragments::FragmentSink;
+mod controller;
+pub use controller::*;

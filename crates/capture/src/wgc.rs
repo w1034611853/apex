@@ -128,6 +128,7 @@ const DISCARD_LIMIT: usize = BUFFER_COUNT as usize * 4;
 pub struct WgcCapture {
     /// What to capture. Kept so a restart after `stop` rebuilds the same item.
     target: CaptureTarget,
+    pid: Option<u32>,
     /// The capture item's size in physical pixels (`GraphicsCaptureItem::Size()`): the size the
     /// frame pool is created with, hence of every texture WGC hands back.
     ///
@@ -510,7 +511,11 @@ impl WgcCapture {
     /// `target` defaults to the primary monitor; an unknown monitor or window is an error, not a
     /// quiet capture of something else.
     pub fn new(target: &CaptureTarget) -> Result<Self> {
+        Self::for_pid(target, None)
+    }
+    pub fn for_pid(target: &CaptureTarget, pid: Option<u32>) -> Result<Self> {
         let mut this = Self {
+            pid,
             target: target.clone(),
             size: (0, 0),
             session: None,
@@ -554,7 +559,7 @@ impl WgcCapture {
     /// at another size than the last one (a display that came back in a different mode) is a size
     /// change like any other, and is reported the same way.
     fn build_session(&mut self) -> Result<()> {
-        let mut session = Session::new(&self.target, Arc::clone(&self.signal))?;
+        let mut session = Session::new(&self.target, self.pid, Arc::clone(&self.signal))?;
         if self.size != (0, 0) && session.size != self.size {
             tracing::info!(
                 from = ?self.size,
@@ -919,9 +924,9 @@ impl Session {
     ///
     /// `signal` is the latch the wait blocks on; the pool's own `FrameArrived` event is what
     /// raises it.
-    fn new(target: &CaptureTarget, signal: Arc<FrameSignal>) -> Result<Self> {
+    fn new(target: &CaptureTarget, pid: Option<u32>, signal: Arc<FrameSignal>) -> Result<Self> {
         let (device, context) = create_device()?;
-        let item = create_capture_item(target)?;
+        let item = create_capture_item(target, pid)?;
         let item_size = item.Size().context("GraphicsCaptureItem::Size")?;
         let size = pixel_size(item_size)?;
         match item.DisplayName() {
@@ -1506,7 +1511,14 @@ fn winrt_device(device: &ID3D11Device) -> Result<IDirect3DDevice> {
 ///
 /// A window uses `IGraphicsCaptureItemInterop::CreateForWindow` only. Neither monitor route has
 /// been executed on Windows.
-fn create_capture_item(target: &CaptureTarget) -> Result<GraphicsCaptureItem> {
+fn create_capture_item(target: &CaptureTarget, pid: Option<u32>) -> Result<GraphicsCaptureItem> {
+    if let Some(pid) = pid {
+        let (hwnd, _) = visible_windows()
+            .into_iter()
+            .find(|(hwnd, _)| window_pid(*hwnd) == pid)
+            .context("game window closed")?;
+        return create_item_for_window(hwnd);
+    }
     if let Some(title) = &target.window {
         let candidates = visible_windows();
         let hwnd = pick_window(&candidates, title)?;
@@ -1744,4 +1756,85 @@ fn pixel_size(size: SizeInt32) -> Result<(u32, u32)> {
         );
     }
     Ok((size.Width as u32, size.Height as u32))
+}
+
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    // SAFETY: pid is writable for the duration of the call.
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid))
+    };
+    pid
+}
+
+/// Query process metadata only. Match the PID again when WGC opens or recovers.
+pub fn apex_window() -> Result<Option<(CaptureTarget, u32)>> {
+    use std::os::windows::process::CommandExt;
+    let output = std::path::PathBuf::from(std::env::var_os("SystemRoot").context("SystemRoot")?)
+        .join("System32/tasklist.exe");
+    let list = std::process::Command::new(output)
+        .creation_flags(0x08000000)
+        .args(["/FI", "IMAGENAME eq r5apex.exe", "/FO", "CSV", "/NH"])
+        .output()?;
+    anyhow::ensure!(list.status.success(), "tasklist failed");
+    let windows = visible_windows();
+    for line in String::from_utf8_lossy(&list.stdout).lines() {
+        let mut fields = line.split(',').map(|s| s.trim_matches('"'));
+        if !fields
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("r5apex.exe"))
+        {
+            continue;
+        }
+        let Some(pid) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if let Some((_, title)) = windows.iter().find(|(h, _)| window_pid(*h) == pid) {
+            return Ok(Some((CaptureTarget::from_config(0, title), pid)));
+        }
+    }
+    Ok(None)
+}
+
+/// Sample a WGC BGRA surface on the scene consumer. Never map the encoder input itself.
+pub fn scene_bgr(frame: &GpuTexture) -> Result<(usize, usize, Vec<u8>)> {
+    let src = frame.as_raw();
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: all COM references stay alive through the copy and map. WGC protects
+    // its immediate context for shared use with the encoder.
+    unsafe {
+        src.GetDesc(&mut desc);
+        anyhow::ensure!(
+            desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM && desc.Width > 0 && desc.Height > 0,
+            "invalid scene texture"
+        );
+        let device = src.GetDevice()?;
+        let ctx = device.GetImmediateContext()?;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.MiscFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut staging = None;
+        device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+        let dst = staging.context("missing staging texture")?;
+        ctx.CopyResource(&dst, src);
+        let (sw, sh) = (desc.Width as usize, desc.Height as usize);
+        let w = sw.min(960.max((360 * sw).div_ceil(sh)));
+        let h = (sh * w / sw).max(1);
+        let mut data = Vec::with_capacity(w * h * 3);
+        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(&dst, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+        if map.pData.is_null() || (map.RowPitch as usize) < sw * 4 {
+            ctx.Unmap(&dst, 0);
+            bail!("invalid scene mapping")
+        }
+        for y in 0..h {
+            let row = (map.pData as *const u8).add((y * sh / h) * map.RowPitch as usize);
+            for x in 0..w {
+                data.extend_from_slice(std::slice::from_raw_parts(row.add((x * sw / w) * 4), 3));
+            }
+        }
+        ctx.Unmap(&dst, 0);
+        Ok((w, h, data))
+    }
 }
