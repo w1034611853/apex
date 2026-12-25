@@ -93,6 +93,7 @@ pub struct Session<S> {
     markers: Vec<u64>,
     summary: Option<PathBuf>,
     queue: Queue,
+    pub(crate) auto_analyze: bool,
     pub(crate) before_enqueue: Option<Box<dyn Fn(&CompletedRecording) -> Result<()> + Send>>,
 }
 impl<S: RecordingSink> Session<S> {
@@ -108,6 +109,7 @@ impl<S: RecordingSink> Session<S> {
             markers: vec![],
             summary: None,
             queue,
+            auto_analyze: true,
             before_enqueue: None,
         })
     }
@@ -222,7 +224,9 @@ impl<S: RecordingSink> Session<S> {
             if let Some(f) = &self.before_enqueue {
                 f(job)?;
             }
-            self.queue.enqueue(job.clone())?
+            if self.auto_analyze {
+                self.queue.enqueue(job.clone())?
+            }
         }
         self.queue.busy(self.state != State::Idle);
         Ok(done)

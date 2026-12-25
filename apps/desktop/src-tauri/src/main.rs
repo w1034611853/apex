@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod desktop;
 mod media;
 use apex_store::{Filter, HeatPoint, Match, Review, Stats, Store};
 use serde::{Deserialize, Serialize};
@@ -246,7 +247,20 @@ fn main() {
             });
         })
         .manage(RecorderController::default())
+        .setup(desktop::setup)
+        .on_window_event(|w, e| {
+            if w.label() == "main" && matches!(e, tauri::WindowEvent::Destroyed) {
+                w.app_handle().exit(0)
+            }
+        })
         .invoke_handler(tauri::generate_handler![
+            desktop::get_preferences,
+            desktop::save_recording_preferences,
+            desktop::set_overlay_enabled,
+            desktop::pick_folder,
+            desktop::pick_video_file,
+            desktop::open_folder,
+            desktop::analyze_match_auto,
             get_recorder_status,
             start_auto_watch,
             start_manual_recording,

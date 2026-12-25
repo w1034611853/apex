@@ -3,6 +3,7 @@ export default defineConfig({
   server: { port: 5173, strictPort: true },
   build: {
     rollupOptions: {
+      input: ["index.html", "overlay.html"],
       onwarn(warn, report) {
         if (
           warn.code === "MODULE_LEVEL_DIRECTIVE" &&

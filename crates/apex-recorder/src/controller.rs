@@ -154,6 +154,10 @@ impl RecorderController {
         {
             self.0.lock().unwrap().last_poll = Some(Instant::now());
         }
+        self.status_snapshot()
+    }
+    /// Overlay refreshes must not keep the idle Windows discovery loop running.
+    pub fn status_snapshot(&self) -> RecorderStatus {
         self.0.lock().unwrap().status.clone()
     }
     pub fn start_manual_recording(&self, mut c: RecorderConfig) -> Result<()> {
@@ -430,6 +434,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
     }
     let (sink, writer) = FragmentSink::spawn(c, ts, stream)?;
     let mut session = Session::new(sink, ts, queue(c, s))?;
+    session.auto_analyze = c.auto_analyze;
     let status = s.clone();
     session.before_enqueue = Some(Box::new(move |job| {
         markers(&status, &job.path, (job.ended_at - job.started_at) as u64)?;

@@ -20,6 +20,7 @@ import {
   Slider,
   Checkbox,
   Form,
+  Collapse,
   Input,
   InputNumber,
   Alert,
@@ -398,7 +399,11 @@ function Replay({ r }: { r: Review }) {
         {path && !broken && (
           <video
             ref={video}
-            src={"__TAURI_INTERNALS__" in window ? convertFileSrc(path, "apexmedia") : path}
+            src={
+              "__TAURI_INTERNALS__" in window
+                ? convertFileSrc(path, "apexmedia")
+                : path
+            }
             onTimeUpdate={(e) => time(e.currentTarget.currentTime * 1000)}
             onEnded={() => play(false)}
             onError={() => {
@@ -541,7 +546,18 @@ const phases = {
   recording: "录制中",
   stopping: "正在保存",
 };
+type Preferences = {
+  output_dir: string;
+  auto_analyze: boolean;
+  overlay_enabled: boolean;
+};
 type LiveStatus = {
+  actual_fps?: number;
+  dropped_frames?: number;
+  templates_loaded?: boolean;
+  bundled_packs_count?: number;
+  scene_kind?: string;
+  match_state?: string;
   state: keyof typeof phases;
   auto: boolean;
   os: string;
@@ -572,18 +588,32 @@ function RecorderPanel({
     bookmark_count: 0,
     analysis: "",
   });
-  const [settings, configure] = useState({
+  const [settings, configure] = useState<Preferences>({
     output_dir: "",
-    map_pack: "",
-    reference_map: "",
+    auto_analyze: true,
+    overlay_enabled: true,
   });
+  const [loaded, markLoaded] = useState(!desktop);
+  useEffect(() => {
+    if (desktop)
+      invoke<Preferences>("get_preferences")
+        .then(configure)
+        .catch(fail)
+        .finally(() => markLoaded(true));
+  }, []);
+  function save(next: Preferences) {
+    configure(next);
+    if (desktop)
+      invoke("save_recording_preferences", {
+        outputDir: next.output_dir,
+        autoAnalyze: next.auto_analyze,
+      }).catch(fail);
+  }
   const [label, edit] = useState(""),
-    [analyze, toggle] = useState(false),
     [busy, lock] = useState(false);
   const active = s.state !== "idle",
     recording = s.state === "recording",
     pending = s.analysis === "排队中" || s.analysis === "分析中";
-  const ready = !!settings.map_pack.trim() && !!settings.reference_map.trim();
   useEffect(() => {
     if (!desktop || (!visible && !active && !pending)) return;
     let live = true;
@@ -610,7 +640,7 @@ function RecorderPanel({
         await invoke(command, {
           settings,
           label,
-          runAnalysis: analyze && ready,
+          runAnalysis: settings.auto_analyze,
         });
         set(await invoke<LiveStatus>("get_recorder_status"));
       } else if (command === "add_bookmark")
@@ -665,6 +695,17 @@ function RecorderPanel({
           <Tag color={s.ffmpeg_available ? "green" : "default"}>
             FFmpeg · {s.ffmpeg_available ? "就绪" : "未检测"}
           </Tag>
+          <Tag color={s.templates_loaded ? "green" : "default"}>
+            {s.templates_loaded ? "模板就绪" : "模板未加载"}
+          </Tag>
+          <Tag>内置地图包: {s.bundled_packs_count ?? 0}</Tag>
+          <Tag>
+            实时 {(s.actual_fps ?? 0).toFixed(1)} FPS / 丢帧{" "}
+            {s.dropped_frames ?? 0}
+          </Tag>
+          <Tag>
+            场景 · {s.scene_kind || "等待"} / 对局 · {s.match_state || "空闲"}
+          </Tag>
           <span>
             书签 {s.bookmark_count}　分析队列 · {s.analysis || "空闲"}
           </span>
@@ -677,26 +718,45 @@ function RecorderPanel({
               ? "浏览器预览仅模拟操作，不会写入文件。"
               : s.os && s.os !== "windows"
                 ? "离线测试模式 · 手动录制生成测试画面，自动监控仅等待。"
-                : "未找到 Apex 窗口时，手动录屏将录制主屏幕及系统声音。自动监控仅捕获游戏，配置地图后按局分析。"
+                : "未找到 Apex 窗口时，手动录屏将录制主屏幕及系统声音。自动监控仅捕获游戏，按局保存录像。"
           }
         />
         <Space wrap>
-          {Object.entries({
-            output_dir: "输出目录",
-            map_pack: "地图包 JSON",
-            reference_map: "参考地图 PNG / JPG",
-          }).map(([k, name]) => (
-            <Input
-              key={k}
-              disabled={active}
-              addonBefore={name}
-              placeholder={
-                k === "output_dir" ? "默认应用录制目录" : "可选 · 绝对路径"
-              }
-              value={settings[k as keyof typeof settings]}
-              onChange={(e) => configure({ ...settings, [k]: e.target.value })}
-            />
-          ))}
+          <Input
+            style={{ width: 390 }}
+            disabled={active || !loaded}
+            addonBefore="输出目录"
+            placeholder="默认应用录制目录"
+            value={settings.output_dir}
+            onChange={(e) =>
+              configure({ ...settings, output_dir: e.target.value })
+            }
+            onBlur={() =>
+              save({ ...settings, output_dir: settings.output_dir.trim() })
+            }
+          />
+          <Button
+            disabled={!desktop || active || !loaded}
+            onClick={() =>
+              invoke<string | null>("pick_folder", {
+                initialDir: settings.output_dir,
+              })
+                .then((path) => {
+                  if (path) save({ ...settings, output_dir: path });
+                })
+                .catch(fail)
+            }
+          >
+            选择目录
+          </Button>
+          <Button
+            disabled={!desktop || !loaded}
+            onClick={() =>
+              invoke("open_folder", { path: settings.output_dir }).catch(fail)
+            }
+          >
+            打开目录
+          </Button>
         </Space>
         <Space wrap>
           {active ? (
@@ -711,26 +771,43 @@ function RecorderPanel({
             <>
               <Button
                 type="primary"
-                disabled={busy}
+                disabled={busy || !loaded}
                 onClick={() => act("start_manual_recording")}
               >
                 手动开始录屏
               </Button>
-              <Button disabled={busy} onClick={() => act("start_auto_watch")}>
+              <Button
+                disabled={busy || !loaded}
+                onClick={() => act("start_auto_watch")}
+              >
                 开启自动监控
               </Button>
             </>
           )}
-          {(!active || !s.auto) && (
-            <Space>
-              <Switch
-                disabled={!ready}
-                checked={ready && analyze}
-                onChange={toggle}
-              />
-              停止后自动分析{!ready && "（需地图包与参考图）"}
-            </Space>
-          )}
+          <Space>
+            <Switch
+              disabled={!loaded || (active && s.auto)}
+              checked={settings.auto_analyze}
+              onChange={(auto_analyze) => save({ ...settings, auto_analyze })}
+            />
+            停止后自动分析
+          </Space>
+          <Space>
+            <Switch
+              disabled={!loaded}
+              checked={settings.overlay_enabled}
+              onChange={(enabled) => {
+                const apply = () =>
+                  configure((prev) => ({ ...prev, overlay_enabled: enabled }));
+                if (desktop)
+                  invoke("set_overlay_enabled", { enabled })
+                    .then(apply)
+                    .catch(fail);
+                else apply();
+              }}
+            />
+            桌面悬浮提示 (零注入穿透)
+          </Space>
           <Space.Compact>
             <Input
               placeholder="高光名称（可选）"
@@ -753,13 +830,22 @@ function RecorderPanel({
 }
 function ImportView({ reload }: { reload: (id?: string) => void }) {
   const [busy, set] = useState(false);
-  async function run(req?: unknown) {
+  const [video, setVideo] = useState("");
+  async function run(values?: Record<string, unknown>) {
     set(true);
     try {
+      const overrides = Object.fromEntries(
+        Object.entries(values ?? {}).filter(([, v]) =>
+          typeof v === "string" ? v.trim() : v != null,
+        ),
+      );
       const id = desktop
-        ? await invoke<string>(req ? "analyze_match" : "seed_demo_data", {
-            req,
-          })
+        ? values
+          ? await invoke<string>("analyze_match_auto", {
+              videoPath: video,
+              ...(Object.keys(overrides).length ? { overrides } : {}),
+            })
+          : await invoke<string>("seed_demo_data")
         : undefined;
       reload(id);
     } catch (e) {
@@ -771,36 +857,63 @@ function ImportView({ reload }: { reload: (id?: string) => void }) {
   return (
     <div className="split">
       <Card title="分析本地对局">
-        <Form
-          layout="vertical"
-          disabled={!desktop || busy}
-          initialValues={{ fps: 4 }}
-          onFinish={run}
-        >
-          {Object.entries({
-            input: "MP4 文件或帧目录",
-            pack: "地图包 JSON",
-            map: "参考地图 PNG / JPG",
-            map_name: "地图名称",
-            legend: "传奇",
-            summary: "结算截图（可选）",
-          }).map(([name, title]) => (
-            <Form.Item
-              key={name}
-              name={name}
-              label={title}
-              rules={[{ required: name !== "summary", whitespace: true }]}
+        <Form layout="vertical" disabled={!desktop || busy} onFinish={run}>
+          <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+            <Space.Compact block>
+              <Input
+                readOnly
+                placeholder="尚未选择视频"
+                value={video}
+                title={video}
+              />
+              <Button
+                onClick={() =>
+                  invoke<string | null>("pick_video_file")
+                    .then((path) => {
+                      if (path) setVideo(path);
+                    })
+                    .catch(fail)
+                }
+              >
+                选择 MP4 视频
+              </Button>
+            </Space.Compact>
+            <Button
+              block
+              type="primary"
+              disabled={!desktop || !video || busy}
+              htmlType="submit"
+              loading={busy}
             >
-              <Input />
-            </Form.Item>
-          ))}
-          <Form.Item name="fps" label="采样帧率" rules={[{ required: true }]}>
-            <InputNumber min={4} max={1000} />
-          </Form.Item>
-          <Button type="primary" htmlType="submit" loading={busy}>
-            开始分析
-          </Button>
-          <p>请填写绝对路径。视频需要 FFmpeg，结算识别需要 Tesseract。</p>
+              一键全自动分析
+            </Button>
+            <Collapse
+              items={[
+                {
+                  key: "advanced",
+                  label: "高级自定义覆盖（一般无需填写）",
+                  children: (
+                    <>
+                      {Object.entries({
+                        pack_path: "自定义地图包 JSON",
+                        map_image: "参考底图",
+                        map_name: "地图名称",
+                        legend: "传奇",
+                        summary: "结算截图",
+                      }).map(([name, label]) => (
+                        <Form.Item key={name} name={name} label={label}>
+                          <Input allowClear />
+                        </Form.Item>
+                      ))}
+                      <Form.Item name="fps" label="采样帧率">
+                        <InputNumber min={4} max={60} placeholder="4" />
+                      </Form.Item>
+                    </>
+                  ),
+                },
+              ]}
+            />
+          </Space>
         </Form>
       </Card>
       <Card title="运行状态">

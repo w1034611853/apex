@@ -8,6 +8,7 @@
     "beforeBuildCommand": "npm run build"
   },
   "app": {
+    "macOSPrivateApi": true,
     "windows": [{ "title": "Apex Replay", "width": 1360, "height": 900 }],
     "security": { "assetProtocol": { "enable": true, "scope": [] } }
   },

@@ -17,6 +17,7 @@ pub struct RecorderConfig {
     pub reference_map: PathBuf,
     pub fps: u32,
     pub resolution: (u32, u32),
+    pub auto_analyze: bool,
     pub pre_roll_secs: u32,
     pub pause_analysis_during_match: bool,
 }
@@ -31,6 +32,7 @@ impl Default for RecorderConfig {
             reference_map: PathBuf::new(),
             fps: 60,
             resolution: (1920, 1080),
+            auto_analyze: true,
             pre_roll_secs: 5,
             pause_analysis_during_match: true,
         }

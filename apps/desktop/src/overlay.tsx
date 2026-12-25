@@ -1,0 +1,51 @@
+import { createRoot } from "react-dom/client";
+import { listen } from "@tauri-apps/api/event";
+type Status = {
+  state: string;
+  actual_fps: number;
+  last_event?: { seq: number; kind: string; title: string };
+};
+const titles: Record<string, string> = {
+  apex_detected: "Apex 已检测",
+  match_started: "对局开始 · 自动录制中",
+  analysis_started: "对局结束 · 正在后台分析",
+  bookmark_added: "已添加高光书签",
+};
+const root = createRoot(document.getElementById("hud")!);
+listen<[Status & { auto: boolean }, boolean]>(
+  "hud",
+  ({ payload: [s, toast] }) => {
+    const e = s.last_event;
+    root.render(
+      <div
+        style={{
+          display: "grid",
+          justifyItems: "end",
+          gap: 8,
+          font: "600 14px system-ui",
+          color: "#fff",
+        }}
+      >
+        <style>{`span{padding:8px 16px;background:#10151ee8;border:1px solid #ffffff24;border-radius:22px}b{color:#ff4856}@keyframes toast{0%,100%{opacity:0}6%,85%{opacity:1}}`}</style>
+        {s.state === "recording" && (
+          <span>
+            <b>●</b> REC · {Math.round(s.actual_fps) || "–"}fps
+          </span>
+        )}
+        {toast && e && (
+          <span
+            key={e.seq}
+            style={{
+              animation: "toast 4s both",
+              borderLeft: "3px solid #ff4856",
+            }}
+          >
+            {e.kind === "match_started" && !s.auto
+              ? "手动录制中"
+              : (titles[e.kind] ?? e.title)}
+          </span>
+        )}
+      </div>,
+    );
+  },
+);

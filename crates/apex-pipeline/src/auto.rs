@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Default)]
 pub struct AutoOverrides {
+    pub fps: Option<f64>,
     pub pack_path: Option<PathBuf>,
     pub map_image: Option<PathBuf>,
     pub map_name: Option<String>,
@@ -80,7 +81,9 @@ fn analyze_candidates(
     packs: Vec<PathBuf>,
 ) -> Result<Review> {
     let tmp = tempfile::tempdir()?;
-    let files = frames(input, 4., tmp.path())?;
+    let fps = o.fps.unwrap_or(4.);
+    anyhow::ensure!((4.0..=60.0).contains(&fps), "采样帧率应为 4–60");
+    let files = frames(input, fps, tmp.path())?;
     let start = o.started_at.unwrap_or_else(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -176,7 +179,7 @@ fn analyze_candidates(
         input: files[0].parent().unwrap(),
         map: map.as_deref().unwrap_or(Path::new("")),
         pack: &pack,
-        fps: 4.,
+        fps,
         window_ms: 1000,
         summary: summary.as_deref(),
         ocr: &summary_ocr::default_ocr_backend(),
@@ -201,9 +204,10 @@ fn analyze_candidates(
         .as_ref()
         .map(|(p, end)| (p.as_path(), *end))
         .or_else(|| {
-            input
-                .is_file()
-                .then_some((input, start + files.len() as i64 * 250))
+            input.is_file().then_some((
+                input,
+                start + (files.len() as f64 * 1000. / fps).round() as i64,
+            ))
         });
     analyze_inner(
         &mut Store::open(db)?,

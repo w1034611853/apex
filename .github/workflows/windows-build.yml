@@ -39,6 +39,7 @@ jobs:
             .
             apps/desktop/src-tauri
       - run: cargo test -p apex-recorder -p apex-store -p apex-pipeline
+      - run: python scripts/fetch-map-assets.py
       - name: Stage verified static Windows FFmpeg tools
         shell: pwsh
         run: |
@@ -66,6 +67,14 @@ jobs:
           foreach ($tool in 'ffmpeg.exe', 'ffprobe.exe') {
             if (!(Test-Path "$env:RELEASE_DIR/$tool")) { throw "Missing bundled $tool" }
           }
+          foreach ($asset in 'templates/apex/scene', 'templates/apex/icons', 'packs/s2026-ranked/maps') {
+            if (!(Test-Path "$env:RELEASE_DIR/$asset")) { throw "Missing bundled $asset" }
+          }
+          foreach ($map in 'storm_point', 'e_district', 'worlds_edge') {
+            foreach ($file in "$map.json", "maps/$map.png") {
+              if (!(Test-Path "$env:RELEASE_DIR/packs/s2026-ranked/$file")) { throw "Missing $file" }
+            }
+          }
           python -u scripts/check-pe-imports.py --list "$env:RELEASE_DIR/apex-desktop.exe" 2>&1 |
             Tee-Object -FilePath pe-audit.txt
           $code = $LASTEXITCODE
@@ -80,6 +89,8 @@ jobs:
             ${{ env.RELEASE_DIR }}/apex-desktop.exe
             ${{ env.RELEASE_DIR }}/ffmpeg.exe
             ${{ env.RELEASE_DIR }}/ffprobe.exe
+            ${{ env.RELEASE_DIR }}/templates/apex/
+            ${{ env.RELEASE_DIR }}/packs/s2026-ranked/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
