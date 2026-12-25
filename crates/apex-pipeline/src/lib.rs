@@ -92,7 +92,21 @@ fn stats(path: &Path, opts: &Analysis) -> Result<Stats> {
         rp_delta: get("rp_delta"),
     })
 }
-pub fn analyze(store: &mut Store, mut game: Match, opts: &Analysis) -> Result<Review> {
+pub fn analyze(store: &mut Store, game: Match, opts: &Analysis) -> Result<Review> {
+    analyze_with_checkpoint(store, game, opts, None, || {})
+}
+
+/// The caller can park its analysis thread between expensive frame operations.
+/// Supply a frame directory when decoding also needs cooperative scheduling.
+pub fn analyze_with_checkpoint(
+    store: &mut Store,
+    mut game: Match,
+    opts: &Analysis,
+    // Original media and authoritative Unix end time for predecoded inputs.
+    recording: Option<(&Path, i64)>,
+    checkpoint: impl Fn(),
+) -> Result<Review> {
+    checkpoint();
     ensure!(!game.id.is_empty(), "missing match ID");
     let fps = opts.fps;
     ensure!(
@@ -112,6 +126,7 @@ pub fn analyze(store: &mut Store, mut game: Match, opts: &Analysis) -> Result<Re
     let tmp = tempfile::tempdir()?;
     let mut path = Vec::new();
     for (i, file) in frames(opts.input, fps, tmp.path())?.iter().enumerate() {
+        checkpoint();
         let img = image::open(file).with_context(|| file.display().to_string())?;
         let rgb = img.to_rgb8();
         events.feed(
@@ -125,6 +140,7 @@ pub fn analyze(store: &mut Store, mut game: Match, opts: &Analysis) -> Result<Re
             layout::crop(&img.to_luma8(), opts.pack.minimap).context("invalid minimap ROI")?;
         path.push(tracker.locate(&imageops::resize(&tile, side, side, Triangle)));
     }
+    checkpoint();
     minimap::smooth(&mut path, side as f32 / 2.);
     let ms = |i: usize| (i as f64 * 1000. / fps).round() as i64;
     let duration = ms(path.len());
@@ -138,6 +154,11 @@ pub fn analyze(store: &mut Store, mut game: Match, opts: &Analysis) -> Result<Re
         .input
         .is_file()
         .then(|| opts.input.display().to_string());
+    if let Some((source, end)) = recording {
+        ensure!(end >= game.started_at, "invalid recording interval");
+        game.video_path = Some(source.display().to_string());
+        game.ended_at = Some(end);
+    }
     game.status = "complete".into();
     let track_points: Vec<_> = path
         .iter()
@@ -194,6 +215,7 @@ pub fn analyze(store: &mut Store, mut game: Match, opts: &Analysis) -> Result<Re
             confidence: r.confidence,
         });
     }
+    checkpoint();
     let review = Review {
         game,
         stats: opts.summary.map(|p| stats(p, opts)).transpose()?,

@@ -112,6 +112,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "apex-recorder"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "apex-events",
+ "apex-pipeline",
+ "apex-store",
+ "apex-vision",
+ "image",
+ "replayed-capture",
+ "replayed-encoder",
+ "replayed-media",
+ "replayed-replay",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "apex-store"
 version = "0.1.0"
 dependencies = [

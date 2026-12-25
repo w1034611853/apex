@@ -1,4 +1,5 @@
 [workspace]
+# Includes crates/apex-recorder via the crates wildcard.
 members=["crates/*","apps/apex-probe"]
 resolver="3"
 

@@ -1,0 +1,55 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RecordingMode {
+    PerMatch,
+    FullSession,
+    ManualReplay,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecorderConfig {
+    pub target_process: String,
+    pub mode: RecordingMode,
+    pub output_dir: PathBuf,
+    pub db_path: PathBuf,
+    pub map_pack: PathBuf,
+    pub reference_map: PathBuf,
+    pub fps: u32,
+    pub resolution: (u32, u32),
+    pub pre_roll_secs: u32,
+    pub pause_analysis_during_match: bool,
+}
+impl Default for RecorderConfig {
+    fn default() -> Self {
+        Self {
+            target_process: "r5apex.exe".into(),
+            mode: RecordingMode::PerMatch,
+            output_dir: "recordings".into(),
+            db_path: "matches.sqlite".into(),
+            map_pack: "packs/schema/map-pack.example.json".into(),
+            reference_map: "map.png".into(),
+            fps: 60,
+            resolution: (1920, 1080),
+            pre_roll_secs: 5,
+            pause_analysis_during_match: true,
+        }
+    }
+}
+#[derive(Debug, Serialize)]
+pub struct PlatformCapabilities {
+    pub offline_only: bool,
+    pub zero_copy_wgc_mft: bool,
+}
+impl PlatformCapabilities {
+    pub fn current() -> Self {
+        #[cfg(windows)]
+        let available = crate::windows::supported();
+        #[cfg(not(windows))]
+        let available = false;
+        Self {
+            offline_only: !cfg!(windows),
+            zero_copy_wgc_mft: available,
+        }
+    }
+}
