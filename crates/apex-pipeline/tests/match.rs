@@ -126,3 +126,64 @@ fn real_detector_through_store_and_exports() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn automatic_map_and_death() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let input = root.join("frames");
+    std::fs::create_dir(&input)?;
+    let map = root.join("map.png");
+    RgbImage::new(160, 160).save(&map)?;
+    let frame = RgbImage::from_fn(640, 360, |x, y| {
+        if !(158..482).contains(&x) || !(18..342).contains(&y) {
+            Rgb([0; 3])
+        } else if ((x as f64 - 320.).hypot(y as f64 - 180.) - 81.).abs() < 1.5 {
+            Rgb([255; 3])
+        } else {
+            Rgb([90; 3])
+        }
+    });
+    frame.save(input.join("0.png"))?;
+    let mut recap = RgbImage::new(640, 360);
+    for y in 234..239 {
+        for x in 240..390 {
+            recap.put_pixel(x, y, Rgb(if x < 300 { [220, 40, 40] } else { [255; 3] }));
+        }
+    }
+    recap.save(input.join("1.png"))?;
+    recap.save(input.join("2.png"))?;
+    let review = analyze(
+        &mut Store::open(root.join("auto.db"))?,
+        Match {
+            id: "auto".into(),
+            map_name: "Storm Point".into(),
+            ..Default::default()
+        },
+        &Analysis {
+            input: &input,
+            map: &map,
+            pack: &Pack::default(),
+            fps: 4.,
+            window_ms: 250,
+            summary: None,
+            ocr: &Templates,
+            rings: vec![],
+            deaths_ms: vec![],
+            out: root,
+            overlay: false,
+        },
+    )?;
+    assert_eq!(review.ring_zones.len(), 1);
+    assert!((review.ring_zones[0].radius - 40.).abs() < 1.);
+    assert_eq!(
+        review
+            .combat_events
+            .iter()
+            .filter(|e| e.kind == "death")
+            .map(|e| e.timestamp_ms)
+            .collect::<Vec<_>>(),
+        [250]
+    );
+    Ok(())
+}

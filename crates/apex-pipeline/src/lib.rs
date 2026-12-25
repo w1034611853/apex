@@ -124,25 +124,54 @@ pub fn analyze_with_checkpoint(
     let detector = Detector::new(&profile, 1., None, None)?;
     let mut events = EventTracker::new(&profile, None);
     let tmp = tempfile::tempdir()?;
+    let ms = |i: usize| (i as f64 * 1000. / fps).round() as i64;
     let mut path = Vec::new();
+    let mut deaths = opts.deaths_ms.clone();
+    let mut death = apex_vision::death::Detector::default();
+    let mut ring_zones = Vec::new();
+    let mut next_scan = 0;
     for (i, file) in frames(opts.input, fps, tmp.path())?.iter().enumerate() {
         checkpoint();
         let img = image::open(file).with_context(|| file.display().to_string())?;
         let rgb = img.to_rgb8();
-        events.feed(
-            i as f64 / fps,
-            detector.detect(
-                &hud(&rgb, profile.banner_roi)?,
-                &hud(&rgb, profile.spec_roi)?,
-            )?,
-        );
+        let frame = detector.detect(
+            &hud(&rgb, profile.banner_roi)?,
+            &hud(&rgb, profile.spec_roi)?,
+        )?;
+        let t = ms(i);
+        if opts.deaths_ms.is_empty()
+            && let Some(start) = death.feed(t, &rgb, frame.spectating)
+        {
+            deaths.push(start);
+        }
+        events.feed(i as f64 / fps, frame);
+        if opts.rings.is_empty()
+            && map.width() == map.height()
+            && t >= next_scan
+            && ring::is_big_map_frame(&rgb, opts.pack)
+        {
+            next_scan = t + 1000;
+            if let Some((x, y, w, h)) = layout::bounds(rgb.width(), rgb.height(), opts.pack.big_map)
+            {
+                let crop = imageops::crop_imm(&rgb, x, y, w, h).to_image();
+                if let Some(r) = ring::detect(&crop) {
+                    let scale = map.width() as f64 / w as f64;
+                    if r.confidence >= 0.25
+                        && ring_zones
+                            .last()
+                            .is_none_or(|prev: &RingZone| r.radius * scale < prev.radius * 0.9)
+                    {
+                        ring_zones.push(zone(&r, scale, t, ring_zones.len()));
+                    }
+                }
+            }
+        }
         let tile =
             layout::crop(&img.to_luma8(), opts.pack.minimap).context("invalid minimap ROI")?;
         path.push(tracker.locate(&imageops::resize(&tile, side, side, Triangle)));
     }
     checkpoint();
     minimap::smooth(&mut path, side as f32 / 2.);
-    let ms = |i: usize| (i as f64 * 1000. / fps).round() as i64;
     let duration = ms(path.len());
     game.ended_at = Some(
         game.started_at
@@ -178,7 +207,7 @@ pub fn analyze_with_checkpoint(
         &track_points,
         opts.window_ms,
     );
-    for &t in &opts.deaths_ms {
+    for &t in &deaths {
         ensure!((0..duration).contains(&t), "death outside match");
         let (map_x, map_y) = align::position(&track_points, t, opts.window_ms).unzip();
         combat_events.push(CombatEvent {
@@ -187,12 +216,12 @@ pub fn analyze_with_checkpoint(
             kind: "death".into(),
             map_x,
             map_y,
-            confidence: 1.,
+            confidence: if opts.deaths_ms.is_empty() { 0.75 } else { 1. },
             counted: true,
         });
     }
     combat_events.sort_by_key(|e| e.timestamp_ms);
-    let mut ring_zones = Vec::new();
+
     for (i, &(t, file)) in opts.rings.iter().enumerate() {
         ensure!(
             (0..duration).contains(&t) && (i == 0 || t >= opts.rings[i - 1].0),
@@ -205,15 +234,7 @@ pub fn analyze_with_checkpoint(
         );
         let scale = map.width() as f64 / crop.width() as f64;
         let r = ring::detect(&crop).context("ring not detected")?;
-        ring_zones.push(RingZone {
-            round: i as i64 + 1,
-            timestamp_ms: t,
-            center_x: r.cx * scale,
-            center_y: r.cy * scale,
-            radius: r.radius * scale,
-            kind: "ring".into(),
-            confidence: r.confidence,
-        });
+        ring_zones.push(zone(&r, scale, t, i));
     }
     checkpoint();
     let review = Review {
@@ -258,4 +279,16 @@ pub fn analyze_with_checkpoint(
             .context("match saved but export failed")?;
     }
     Ok(review)
+}
+
+fn zone(r: &ring::Ring, scale: f64, t: i64, i: usize) -> RingZone {
+    RingZone {
+        round: i as i64 + 1,
+        timestamp_ms: t,
+        center_x: r.cx * scale,
+        center_y: r.cy * scale,
+        radius: r.radius * scale,
+        kind: "ring".into(),
+        confidence: r.confidence,
+    }
 }

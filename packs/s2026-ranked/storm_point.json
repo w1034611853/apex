@@ -1,0 +1,10 @@
+{
+  "season": "s2026-ranked/storm_point",
+  "minimap": [0.0265625, 0.04722222222222222, 0.125, 0.2222222222222222],
+  "map_width_fraction": 0.16,
+  "summary": {"placement": [0.75, 0.1, 0.1, 0.06], "kills": [0.2, 0.4, 0.08, 0.05], "assists": [0.3, 0.4, 0.08, 0.05], "participations": [0.4, 0.4, 0.08, 0.05], "damage": [0.5, 0.4, 0.1, 0.05], "survival_time": [0.61, 0.4, 0.12, 0.05], "rp_delta": [0.74, 0.4, 0.1, 0.05], "legend": [0.18, 0.28, 0.16, 0.045]},
+  "name": "Storm Point",
+  "name_zh": "风暴点",
+  "pois": {"Barometer": [0.58, 0.69], "The Mill": [0.14, 0.32], "Command Center": [0.65, 0.31], "Checkpoint": [0.31, 0.32]},
+  "big_map": [0.246875, 0.05, 0.50625, 0.9]
+}

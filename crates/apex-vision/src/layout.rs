@@ -5,6 +5,14 @@ pub type Roi = [f64; 4];
 #[derive(Deserialize)]
 pub struct Pack {
     pub season: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub name_zh: String,
+    #[serde(default)]
+    pub pois: BTreeMap<String, [f64; 2]>,
+    #[serde(default = "default_big_map")]
+    pub big_map: Roi,
     pub minimap: Roi,
     pub map_width_fraction: f64,
     pub summary: BTreeMap<String, Roi>,
@@ -29,4 +37,25 @@ pub fn bounds(w: u32, h: u32, [x, y, a, b]: Roi) -> Option<(u32, u32, u32, u32)>
 pub fn crop(i: &GrayImage, r: Roi) -> Option<GrayImage> {
     let (x, y, w, h) = bounds(i.width(), i.height(), r)?;
     Some(i.view(x, y, w, h).to_image())
+}
+
+fn default_big_map() -> Roi {
+    [0.246875, 0.05, 0.50625, 0.9]
+}
+
+#[test]
+fn ranked_packs() {
+    for json in [
+        include_str!("../../../packs/s2026-ranked/storm_point.json"),
+        include_str!("../../../packs/s2026-ranked/e_district.json"),
+        include_str!("../../../packs/s2026-ranked/worlds_edge.json"),
+    ] {
+        let p: Pack = serde_json::from_str(json).unwrap();
+        assert_eq!(bounds(640, 360, p.minimap), Some((17, 17, 80, 80)));
+        assert!(!p.name.is_empty() && !p.name_zh.is_empty() && !p.pois.is_empty());
+        assert!(p.pois.values().flatten().all(|v| (0.0..=1.0).contains(v)));
+        assert_eq!(p.summary.len(), 8);
+        assert!(p.summary.values().all(|r| bounds(640, 360, *r).is_some()));
+        assert_eq!(bounds(640, 360, p.big_map), Some((158, 18, 324, 324)));
+    }
 }
