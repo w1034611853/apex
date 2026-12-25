@@ -251,9 +251,29 @@ fn analyze_candidates(
     )
 }
 
-#[cfg(not(windows))]
 #[test]
 fn video_and_db_only() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let frames = dir.path().join("frames");
+    fs::create_dir(&frames)?;
+    let frame = RgbImage::new(640, 360);
+    for i in 0..2 {
+        frame.save(frames.join(format!("{i:09}.png")))?;
+    }
+    let db = dir.path().join("review.db");
+    let review = analyze_match_auto(&frames, &db, None, None)?;
+    let saved = Store::open(&db)?.review(&review.game.id)?.unwrap();
+    assert_eq!(saved.game.map_name, "未知地图");
+    assert_eq!(saved.game.legend, "未知传奇");
+    assert!(saved.game.video_path.is_none());
+    assert!(saved.track_points.is_empty());
+    Ok(())
+}
+
+#[cfg(not(windows))]
+#[test]
+#[ignore = "requires ffmpeg on PATH"]
+fn mp4_and_db_only() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let video = dir.path().join("test.mp4");
     let db = dir.path().join("review.db");
