@@ -1,0 +1,70 @@
+name: Windows desktop build
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  guard-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: bash scripts/check-forbidden-apis.sh
+      - run: cargo test -p apex-vision -p apex-events -p apex-store -p apex-pipeline -p apex-recorder -p apex-probe
+      - run: npm ci && npm test && npm run build
+        working-directory: apps/desktop
+
+  build-windows:
+    needs: guard-and-test
+    runs-on: windows-latest
+    env:
+      RELEASE_DIR: apps/desktop/src-tauri/target/release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            apps/desktop/src-tauri
+      - run: cargo test -p apex-recorder -p apex-store -p apex-pipeline
+      - run: npm ci && npx tauri build --bundles nsis
+        working-directory: apps/desktop
+      # Test builds only. Until tao/muda are patched, SendInput may appear.
+      # Keep every finding visible and never treat this as release approval.
+      - name: Audit PE imports (advisory for test builds)
+        continue-on-error: true
+        run: |
+          python -u scripts/check-pe-imports.py --list "$env:RELEASE_DIR/apex-desktop.exe" 2>&1 |
+            Tee-Object -FilePath pe-audit.txt
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Write-Output "::warning::PE audit failed (exit $code). Review pe-audit.txt before testing."
+          }
+          exit $code
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-desktop
+          path: ${{ env.RELEASE_DIR }}/apex-desktop.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-nsis
+          path: ${{ env.RELEASE_DIR }}/bundle/nsis/*.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pe-audit
+          path: pe-audit.txt
+          if-no-files-found: error
