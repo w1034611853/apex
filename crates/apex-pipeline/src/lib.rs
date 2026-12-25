@@ -1,5 +1,6 @@
 //! Analyze one pre-trimmed match. Directory frames are lexically ordered at a fixed cadence.
 pub mod align;
+mod auto;
 use anyhow::{Context, Result, ensure};
 use apex_events::{cv::Image, derive::derive, detect::Detector, events::EventTracker};
 use apex_store::{CombatEvent, Match, Review, RingZone, Stats, Store, TrackPoint};
@@ -7,6 +8,7 @@ use apex_vision::{
     layout::{self, Pack},
     minimap, ring, summary_ocr,
 };
+pub use auto::*;
 use image::{
     RgbImage,
     imageops::{self, Triangle},
@@ -99,11 +101,22 @@ pub fn analyze(store: &mut Store, game: Match, opts: &Analysis) -> Result<Review
 /// Supply a frame directory when decoding also needs cooperative scheduling.
 pub fn analyze_with_checkpoint(
     store: &mut Store,
+    game: Match,
+    opts: &Analysis,
+    // Original media and authoritative Unix end time for predecoded inputs.
+    recording: Option<(&Path, i64)>,
+    checkpoint: impl Fn(),
+) -> Result<Review> {
+    analyze_inner(store, game, opts, recording, checkpoint, false)
+}
+fn analyze_inner(
+    store: &mut Store,
     mut game: Match,
     opts: &Analysis,
     // Original media and authoritative Unix end time for predecoded inputs.
     recording: Option<(&Path, i64)>,
     checkpoint: impl Fn(),
+    auto: bool,
 ) -> Result<Review> {
     checkpoint();
     ensure!(!game.id.is_empty(), "missing match ID");
@@ -112,13 +125,21 @@ pub fn analyze_with_checkpoint(
         (4.0..=1000.).contains(&fps),
         "event tracking requires 4–1000 fps"
     );
-    let map = image::open(opts.map)?;
-    let side = (map.width() as f64 * opts.pack.map_width_fraction).round() as u32;
+    let map = if auto && opts.map.as_os_str().is_empty() {
+        None
+    } else {
+        Some(image::open(opts.map)?)
+    };
+    let (width, height) = map
+        .as_ref()
+        .map(|m| (m.width(), m.height()))
+        .unwrap_or_default();
+    let side = (width as f64 * opts.pack.map_width_fraction).round() as u32;
     ensure!(
-        side >= 16 && side <= map.width().min(map.height()),
+        map.is_none() || side >= 16 && side <= width.min(height),
         "invalid minimap scale"
     );
-    let mut tracker = minimap::Tracker::new(&map.to_luma8());
+    let mut tracker = map.as_ref().map(|m| minimap::Tracker::new(&m.to_luma8()));
     let profile = apex_events::load_default_profile()?;
     let detector = Detector::new(&profile, 1., None, None)?;
     let mut events = EventTracker::new(&profile, None);
@@ -144,8 +165,12 @@ pub fn analyze_with_checkpoint(
             deaths.push(start);
         }
         events.feed(i as f64 / fps, frame);
+        let Some(tracker) = tracker.as_mut() else {
+            path.push(None);
+            continue;
+        };
         if opts.rings.is_empty()
-            && map.width() == map.height()
+            && width == height
             && t >= next_scan
             && ring::is_big_map_frame(&rgb, opts.pack)
         {
@@ -154,7 +179,7 @@ pub fn analyze_with_checkpoint(
             {
                 let crop = imageops::crop_imm(&rgb, x, y, w, h).to_image();
                 if let Some(r) = ring::detect(&crop) {
-                    let scale = map.width() as f64 / w as f64;
+                    let scale = width as f64 / w as f64;
                     if r.confidence >= 0.25
                         && ring_zones
                             .last()
@@ -177,7 +202,7 @@ pub fn analyze_with_checkpoint(
             .checked_add(duration)
             .context("match time overflow")?,
     );
-    game.pack_id = Some(opts.pack.season.clone());
+    game.pack_id = map.as_ref().map(|_| opts.pack.season.clone());
     game.video_path = opts
         .input
         .is_file()
@@ -228,17 +253,21 @@ pub fn analyze_with_checkpoint(
         );
         let crop = image::open(file)?.to_rgb8();
         ensure!(
-            crop.width() as u64 * map.height() as u64 == crop.height() as u64 * map.width() as u64,
+            crop.width() as u64 * height as u64 == crop.height() as u64 * width as u64,
             "big map must match reference aspect ratio"
         );
-        let scale = map.width() as f64 / crop.width() as f64;
+        let scale = width as f64 / crop.width() as f64;
         let r = ring::detect(&crop).context("ring not detected")?;
         ring_zones.push(zone(&r, scale, t, i));
     }
     checkpoint();
     let review = Review {
         game,
-        stats: opts.summary.map(|p| stats(p, opts)).transpose()?,
+        stats: if auto {
+            opts.summary.and_then(|p| stats(p, opts).ok())
+        } else {
+            opts.summary.map(|p| stats(p, opts)).transpose()?
+        },
         combat_events,
         track_points,
         ring_zones,
@@ -252,7 +281,7 @@ pub fn analyze_with_checkpoint(
         serde_json::to_vec_pretty(&review)?,
     )?;
     if opts.overlay {
-        let mut canvas = map.to_rgb8();
+        let mut canvas = map.context("missing overlay map")?.to_rgb8();
         minimap::overlay(&mut canvas, &path, &[]);
         for e in review.combat_events.iter().filter(|e| e.counted) {
             if let Some((x, y)) = e.map_x.zip(e.map_y) {

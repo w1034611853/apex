@@ -19,7 +19,7 @@ use std::{
 pub fn supported() -> bool {
     [Vendor::Nvenc, Vendor::Qsv, Vendor::Amf]
         .into_iter()
-        .any(|v| mft::can_encode_with_textures(v, VideoCodec::H264, (1920, 1080), 12000, 60))
+        .any(|v| mft::can_encode_with_textures(v, VideoCodec::H264, (1920, 1080), 16000, 60))
 }
 pub struct LiveCapture {
     video: WgcCapture,
@@ -30,6 +30,9 @@ pub struct LiveCapture {
     next: Duration,
     interval: Duration,
     slot: Duration,
+    measured: std::time::Instant,
+    submitted: u64,
+    encoder_drops: u64,
 }
 pub struct Samples<F>(Receiver<(u64, GpuTexture)>, F);
 impl<F: FnMut(&GpuTexture) -> Result<Image<u8>>> CaptureBackend for Samples<F> {
@@ -56,9 +59,14 @@ impl LiveCapture {
         };
         video.deliver_textures(true);
         let size = video.size();
+        let bitrate = if size.0 as u64 * size.1 as u64 > 1920 * 1080 {
+            24000
+        } else {
+            16000
+        };
         let vendor = [Vendor::Nvenc, Vendor::Qsv, Vendor::Amf]
             .into_iter()
-            .find(|v| mft::can_encode_with_textures(*v, VideoCodec::H264, size, 12000, c.fps))
+            .find(|v| mft::can_encode_with_textures(*v, VideoCodec::H264, size, bitrate, c.fps))
             .context("no compatible hardware H.264 MFT for native capture size")?;
         let mut cfg = EncodeConfig::hardware(
             VideoCodec::H264,
@@ -66,7 +74,7 @@ impl LiveCapture {
             size,
             size,
             c.fps,
-            12000,
+            bitrate,
             1000,
             c.output_dir.clone(),
         );
@@ -89,6 +97,9 @@ impl LiveCapture {
                 next: Duration::ZERO,
                 interval: Duration::from_secs_f64(1. / c.fps as f64),
                 slot: Duration::ZERO,
+                measured: std::time::Instant::now(),
+                submitted: 0,
+                encoder_drops: 0,
             },
             Samples(rx, thumbnail),
             stream,
@@ -109,15 +120,35 @@ impl LiveCapture {
                 }
                 self.next = frame.pts + Duration::from_secs(1);
             }
-            if elapsed >= self.slot {
-                self.slot = (self.slot + self.interval).max(elapsed + self.interval / 2);
+            if elapsed + self.interval / 2 >= self.slot {
+                // Round to the nearest capture slot so sub-millisecond jitter at 60 Hz
+                // does not reject a frame just before its nominal deadline.
+                let index =
+                    ((elapsed + self.interval / 2).as_nanos() / self.interval.as_nanos()) as u64;
+                self.slot = Duration::from_nanos((index + 1) * self.interval.as_nanos() as u64);
                 self.encoder.submit_video(frame)?;
+                self.submitted += 1;
             }
         }
         while let Some(audio) = self.audio.next_buffer(Duration::ZERO)? {
             self.encoder.submit_audio(audio)?
         }
         Ok(())
+    }
+    pub fn metrics(&mut self) -> Option<(f32, u64)> {
+        let elapsed = self.measured.elapsed();
+        if elapsed < Duration::from_secs(1) {
+            return None;
+        }
+        self.measured = std::time::Instant::now();
+        let total = self.encoder.dropped_frames();
+        let lost = total.saturating_sub(self.encoder_drops);
+        self.encoder_drops = total;
+        let accepted = std::mem::take(&mut self.submitted).saturating_sub(lost);
+        Some((
+            accepted as f32 / elapsed.as_secs_f32(),
+            self.video.take_handover_drops() + lost,
+        ))
     }
     pub fn stop(mut self) -> Result<()> {
         let video = self.video.stop();

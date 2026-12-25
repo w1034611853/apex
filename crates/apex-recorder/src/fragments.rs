@@ -92,8 +92,27 @@ impl FragmentSink {
     }
 }
 impl RecordingSink for FragmentSink {
+    // Preserve the whole countdown even if HUD confirmation takes longer than the ring.
+    fn arm(&mut self, at: u64) -> Result<()> {
+        self.start(at)
+    }
+    fn cancel(&mut self) -> Result<()> {
+        let out = self
+            .writer
+            .lock()
+            .expect("writer")
+            .active
+            .take()
+            .context("not armed")?;
+        drop(out.file);
+        fs::remove_file(out.path)?;
+        Ok(())
+    }
     fn start(&mut self, at: u64) -> Result<()> {
         let mut w = self.writer.lock().expect("writer");
+        if w.active.as_ref().is_some_and(|out| out.start == at) {
+            return Ok(());
+        }
         ensure!(w.active.is_none(), "already recording");
         let path = self
             .dir

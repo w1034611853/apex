@@ -99,7 +99,11 @@ impl SceneMatcher {
                 kind = "pre_match";
             }
         }
-        if kind == "other" && score("ready_border")? >= 0.7 && score("mode_border")? >= 0.7 {
+        if kind == "other"
+            && score("ready_border")? >= 0.7
+            && (score("mode_border")? >= 0.7
+                || (score("ready_border")? >= 0.75 && score("mode_border")? >= 0.63))
+        {
             kind = "lobby";
         }
         // Map geometry can match loading borders; a visible minimap and health HUD rule out loading.
@@ -134,7 +138,7 @@ impl SceneMatcher {
         })
     }
     pub fn new(scene_dir: Option<&Path>) -> Result<Self> {
-        let default_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/apex/scene");
+        let default_dir = crate::template_dir("scene");
         let dir = scene_dir.unwrap_or(&default_dir);
         let mut templates = vec![];
         for (name, roi) in TEMPLATES {

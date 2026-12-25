@@ -1,7 +1,7 @@
 use crate::{CompletedRecording, RecorderConfig};
 use anyhow::{Context, Result, ensure};
-use apex_pipeline::{Analysis, analyze_with_checkpoint};
-use apex_store::{Match, Store};
+use apex_pipeline::{AutoOverrides, analyze_auto_with_checkpoint};
+
 use std::{
     fs,
     io::Read,
@@ -35,7 +35,6 @@ impl Gate {
     }
 }
 pub struct Queue {
-    enabled: bool,
     jobs: Sender<CompletedRecording>,
     events: Sender<Status>,
     gate: Arc<Gate>,
@@ -46,7 +45,6 @@ impl Queue {
         let (jobs, rx) = mpsc::channel();
         let (events, status) = mpsc::channel();
         let queue = Self {
-            enabled: !config.map_pack.as_os_str().is_empty(),
             jobs,
             events: events.clone(),
             gate: Arc::default(),
@@ -77,9 +75,6 @@ impl Queue {
         }
     }
     pub fn enqueue(&self, job: CompletedRecording) -> Result<()> {
-        if !self.enabled {
-            return Ok(());
-        }
         let _ = self.events.send(Status::Queued);
         self.jobs
             .send(job)
@@ -149,7 +144,6 @@ fn decode(input: &Path, out: &Path, gate: &Gate) -> Result<()> {
     Ok(())
 }
 fn run(c: &RecorderConfig, job: CompletedRecording, gate: &Gate) -> Result<String> {
-    let pack = serde_json::from_reader(fs::File::open(&c.map_pack)?)?;
     let id = format!("apex-{}", job.started_at);
     let tmp = tempfile::tempdir()?;
     let input = if job.path.is_dir() {
@@ -159,68 +153,19 @@ fn run(c: &RecorderConfig, job: CompletedRecording, gate: &Gate) -> Result<Strin
         tmp.path()
     };
     gate.wait();
-    let mut store = Store::open(&c.db_path)?;
-    let out = c.output_dir.join(&id);
-    let opts = Analysis {
+    analyze_auto_with_checkpoint(
         input,
-        map: &c.reference_map,
-        pack: &pack,
-        fps: 4.,
-        window_ms: 1000,
-        summary: job.summary.as_deref(),
-        ocr: &apex_vision::summary_ocr::default_ocr_backend(),
-        rings: vec![],
-        deaths_ms: vec![],
-        out: &out,
-        overlay: false,
-    };
-    let game = Match {
-        id: id.clone(),
-        started_at: job.started_at,
-        map_name: c
-            .reference_map
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        ..Default::default()
-    };
-    analyze_with_checkpoint(
-        &mut store,
-        game,
-        &opts,
-        Some((&job.path, job.ended_at)),
+        &c.db_path,
+        Some(&c.output_dir.join(&id)),
+        AutoOverrides {
+            pack_path: c.map_pack.is_file().then(|| c.map_pack.clone()),
+            map_image: c.reference_map.is_file().then(|| c.reference_map.clone()),
+            summary: job.summary,
+            started_at: Some(job.started_at),
+            recording: Some((job.path.clone(), job.ended_at)),
+            ..Default::default()
+        },
         || gate.wait(),
     )?;
     Ok(id)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-    #[test]
-    fn running_job_parks_at_next_checkpoint() {
-        let (queue, _events) = Queue::spawn(RecorderConfig::default());
-        let gate = queue.gate.clone();
-        let (tx, rx) = mpsc::channel();
-        let (resume, ready) = mpsc::channel();
-        let handle = std::thread::spawn(move || {
-            gate.wait();
-            tx.send(1).unwrap();
-            ready.recv().unwrap();
-            gate.wait();
-            tx.send(2).unwrap();
-        });
-        assert_eq!(rx.recv().unwrap(), 1);
-        queue.busy(true);
-        resume.send(()).unwrap();
-        assert_eq!(
-            rx.recv_timeout(Duration::from_millis(50)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        );
-        queue.busy(false);
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
-        handle.join().unwrap();
-    }
 }

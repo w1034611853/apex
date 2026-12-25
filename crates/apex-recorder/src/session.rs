@@ -10,7 +10,10 @@ use std::path::PathBuf;
 
 // The default scene directory in apex-events points into the build checkout.
 // Materialize the small template set only while the PNG loader needs paths.
-fn bundled_matcher() -> Result<SceneMatcher> {
+pub(crate) fn bundled_matcher() -> Result<SceneMatcher> {
+    if let Ok(matcher) = SceneMatcher::new(None) {
+        return Ok(matcher);
+    }
     let dir = tempfile::tempdir()?;
     macro_rules! load {
         ($($name:literal),+ $(,)?) => {
@@ -90,6 +93,7 @@ pub struct Session<S> {
     markers: Vec<u64>,
     summary: Option<PathBuf>,
     queue: Queue,
+    pub(crate) before_enqueue: Option<Box<dyn Fn(&CompletedRecording) -> Result<()> + Send>>,
 }
 impl<S: RecordingSink> Session<S> {
     pub fn new(sink: S, epoch_ms: i64, queue: Queue) -> Result<Self> {
@@ -104,6 +108,7 @@ impl<S: RecordingSink> Session<S> {
             markers: vec![],
             summary: None,
             queue,
+            before_enqueue: None,
         })
     }
     #[cfg(windows)]
@@ -214,6 +219,9 @@ impl<S: RecordingSink> Session<S> {
             }
         }
         if let Some(job) = &done {
+            if let Some(f) = &self.before_enqueue {
+                f(job)?;
+            }
             self.queue.enqueue(job.clone())?
         }
         self.queue.busy(self.state != State::Idle);

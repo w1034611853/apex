@@ -19,7 +19,41 @@ pub use scene::{SceneFrame, SceneMatcher};
 
 /// Load the Apex HUD templates shipped in this workspace.
 pub fn load_default_profile() -> anyhow::Result<profile::Profile> {
-    profile::load_profile(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/apex/icons"),
-    )
+    profile::load_profile(crate::template_dir("icons"))
+}
+
+pub fn resource_dirs(relative: &str) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(root) = exe.parent() {
+            dirs.push(root.join(relative));
+            dirs.push(root.join("resources").join(relative));
+            dirs.extend(root.ancestors().skip(1).map(|p| p.join(relative)));
+        }
+    }
+    if let Ok(root) = std::env::current_dir() {
+        dirs.extend(root.ancestors().map(|p| p.join(relative)));
+    }
+    dirs.push(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(relative),
+    );
+    dirs
+}
+
+pub fn template_dir(kind: &str) -> std::path::PathBuf {
+    let relative = format!("templates/apex/{kind}");
+    let mut dirs = vec![];
+    if let Some(root) = std::env::var_os("APEX_TEMPLATES_DIR") {
+        let root = std::path::PathBuf::from(root);
+        dirs.extend([root.join(kind), root.join("apex").join(kind)]);
+        if root.ends_with(kind) {
+            dirs.push(root);
+        }
+    }
+    dirs.extend(resource_dirs(&relative));
+    dirs.into_iter()
+        .find(|p| p.is_dir())
+        .unwrap_or_else(|| relative.into())
 }

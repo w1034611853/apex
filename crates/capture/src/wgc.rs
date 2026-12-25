@@ -1815,7 +1815,7 @@ pub fn scene_bgr(frame: &GpuTexture) -> Result<(usize, usize, Vec<u8>)> {
         let dst = staging.context("missing staging texture")?;
         ctx.CopyResource(&dst, src);
         let (sw, sh) = (desc.Width as usize, desc.Height as usize);
-        let w = sw.min(960.max((360 * sw).div_ceil(sh)));
+        let w = sw.clamp(640, 960).max((360 * sw).div_ceil(sh));
         let h = (sh * w / sw).max(1);
         let mut data = Vec::with_capacity(w * h * 3);
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();

@@ -39,7 +39,7 @@ fn manual_stub_writes_playable_mp4_and_labels() -> anyhow::Result<()> {
     let c = RecorderController::default();
     c.start_manual_recording(RecorderConfig {
         output_dir: dir.path().into(),
-        map_pack: Default::default(),
+        db_path: dir.path().join("test.sqlite"),
         ..Default::default()
     })?;
     wait(&c, "recording");
@@ -48,7 +48,15 @@ fn manual_stub_writes_playable_mp4_and_labels() -> anyhow::Result<()> {
     c.stop_manual_recording(true)?;
     let s = wait(&c, "idle");
     assert_eq!(s.last_error, None);
-    assert!(s.analysis.is_empty());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while c.status().analysis != "已完成" {
+        assert!(
+            Instant::now() < deadline && c.status().last_error.is_none(),
+            "{:?}",
+            c.status().last_error
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
     let path = s.output.unwrap();
     let marks: Vec<(u64, String)> =
         serde_json::from_slice(&std::fs::read(path.with_extension("bookmarks.json"))?)?;

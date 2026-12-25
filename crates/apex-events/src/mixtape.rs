@@ -416,10 +416,7 @@ mod tests {
 
     #[test]
     fn flat_float_inputs_never_match_text() {
-        let p = crate::profile::load_profile(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/apex/icons"),
-        )
-        .unwrap();
+        let p = crate::profile::load_profile(crate::template_dir("icons")).unwrap();
         let detector = MixtapeDetector::new(&p).unwrap();
         for level in [0., 0.001, 0.5, 1.] {
             let ink = Image::new(800, 60, 1, vec![level; 800 * 60]).unwrap();

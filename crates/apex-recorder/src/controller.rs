@@ -24,7 +24,7 @@ pub fn probe_capabilities() -> Result<Diagnostics> {
         let detected_encoders: Vec<_> = [Vendor::Nvenc, Vendor::Qsv, Vendor::Amf]
             .into_iter()
             .filter(|v| {
-                mft::can_encode_with_textures(*v, VideoCodec::H264, (1920, 1080), 12000, 60)
+                mft::can_encode_with_textures(*v, VideoCodec::H264, (1920, 1080), 16000, 60)
             })
             .map(|v| v.as_str().to_string())
             .collect();
@@ -48,7 +48,21 @@ pub fn probe_capabilities() -> Result<Diagnostics> {
     })
 }
 #[derive(Clone, Default, Serialize)]
+pub struct RecorderToast {
+    pub seq: u64,
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+}
+#[derive(Clone, Default, Serialize)]
 pub struct RecorderStatus {
+    pub scene_kind: String,
+    pub match_state: String,
+    pub actual_fps: f32,
+    pub dropped_frames: u64,
+    pub templates_loaded: bool,
+    pub bundled_packs_count: usize,
+    pub last_event: Option<RecorderToast>,
     #[serde(flatten)]
     pub capabilities: Diagnostics,
     pub state: &'static str,
@@ -57,6 +71,17 @@ pub struct RecorderStatus {
     pub analysis: String,
     pub last_error: Option<String>,
     pub auto: bool,
+}
+impl RecorderStatus {
+    fn toast(&mut self, kind: &str, title: &str, detail: String) {
+        let seq = self.last_event.as_ref().map_or(1, |e| e.seq + 1);
+        self.last_event = Some(RecorderToast {
+            seq,
+            kind: kind.into(),
+            title: title.into(),
+            detail,
+        });
+    }
 }
 #[derive(Default)]
 struct Inner {
@@ -74,12 +99,21 @@ pub struct RecorderController(Shared);
 impl Default for RecorderController {
     fn default() -> Self {
         let shared = Shared::default();
-        shared.lock().unwrap().status.state = "idle";
+        {
+            let mut i = shared.lock().unwrap();
+            i.status.state = "idle";
+            i.status.scene_kind = "other".into();
+            i.status.match_state = "idle".into();
+        }
         let weak = Arc::downgrade(&shared);
         thread::spawn(move || {
             let result = probe_capabilities();
+            let count = apex_pipeline::bundled_packs().len();
+            let loaded = crate::session::bundled_matcher().is_ok();
             if let Some(s) = weak.upgrade() {
                 let mut i = s.lock().unwrap();
+                i.status.templates_loaded = loaded;
+                i.status.bundled_packs_count = count;
                 match result {
                     Ok(d) => i.status.capabilities = d,
                     Err(e) => i.status.last_error = Some(e.to_string()),
@@ -134,6 +168,10 @@ impl RecorderController {
         let mut i = self.0.lock().unwrap();
         ensure!(i.status.state == "idle", "recorder busy");
         ensure!((1..=120).contains(&c.fps), "invalid FPS");
+        i.status.actual_fps = 0.;
+        i.status.dropped_frames = 0;
+        i.status.scene_kind = "other".into();
+        i.status.match_state = "idle".into();
         i.stop = None;
         i.marks.clear();
         i.status.bookmark_count = 0;
@@ -141,15 +179,22 @@ impl RecorderController {
         i.status.last_error = None;
         i.status.auto = c.mode == RecordingMode::PerMatch;
         i.status.state = if i.status.auto { "waiting" } else { "starting" };
+        if i.status.auto {
+            i.status
+                .toast("auto_watch_started", "自动录制已开启", String::new());
+        }
         let s = self.0.clone();
         thread::spawn(move || {
             let result = record(&c, &s);
             let mut i = s.lock().unwrap();
             if let Err(e) = result {
+                i.status.toast("error", "录制失败", format!("{e:#}"));
                 i.status.last_error = Some(format!("{e:#}"))
             }
             i.start = None;
             i.status.state = "idle";
+            i.status.actual_fps = 0.;
+            i.status.match_state = "idle".into();
         });
         Ok(())
     }
@@ -167,6 +212,8 @@ impl RecorderController {
         let mut i = self.0.lock().unwrap();
         ensure!(i.status.state == "recording", "outside recording");
         let t = i.start.unwrap().elapsed().as_millis() as u64;
+        i.status
+            .toast("bookmark_added", "已添加标记", label.clone());
         i.marks.push((t, label));
         i.status.bookmark_count = i.marks.len();
         Ok(())
@@ -180,9 +227,17 @@ fn queue(c: &RecorderConfig, s: &Shared) -> Queue {
             let mut i = s.lock().unwrap();
             i.status.analysis = match e {
                 Status::Queued => "排队中",
-                Status::Analyzing => "分析中",
-                Status::Completed { .. } => "已完成",
+                Status::Analyzing => {
+                    i.status
+                        .toast("analysis_started", "正在分析", String::new());
+                    "分析中"
+                }
+                Status::Completed { match_id } => {
+                    i.status.toast("analysis_ready", "复盘已就绪", match_id);
+                    "已完成"
+                }
                 Status::Failed { error } => {
+                    i.status.toast("error", "分析失败", error.clone());
                     i.status.last_error = Some(error);
                     "失败"
                 }
@@ -194,6 +249,8 @@ fn queue(c: &RecorderConfig, s: &Shared) -> Queue {
 }
 fn begin(s: &Shared, path: PathBuf, start: Instant) {
     let mut i = s.lock().unwrap();
+    i.status
+        .toast("match_started", "开始录制", path.display().to_string());
     i.start = Some(start);
     i.status.output = Some(path);
     i.status.bookmark_count = 0;
@@ -208,6 +265,8 @@ fn markers(s: &Shared, path: &std::path::Path, duration: u64) -> Result<Vec<u64>
     if i.stop.is_none() {
         i.status.state = "watching"
     }
+    i.status
+        .toast("match_ended", "录制结束", path.display().to_string());
     let mut marks = std::mem::take(&mut i.marks);
     marks.retain(|m| m.0 < duration);
     i.status.bookmark_count = marks.len();
@@ -235,7 +294,7 @@ fn manual_done(
 ) -> Result<()> {
     let duration = start.elapsed().as_millis() as u64;
     let bookmarks = markers(s, &path, duration)?;
-    if s.lock().unwrap().stop == Some(true) && !c.map_pack.as_os_str().is_empty() {
+    if s.lock().unwrap().stop == Some(true) {
         queue(c, s).enqueue(CompletedRecording {
             path,
             started_at,
@@ -299,9 +358,13 @@ fn record(c: &RecorderConfig, s: &Shared) -> Result<()> {
             return result;
         }
         if let Err(e) = result {
+            i.status.toast("error", "录制失败", format!("{e:#}"));
             i.status.last_error = Some(format!("{e:#}"))
         }
         i.start = None;
+        i.status.actual_fps = 0.;
+        i.status.match_state = "idle".into();
+        i.status.scene_kind = "other".into();
         i.status.state = "waiting";
     }
 }
@@ -317,6 +380,8 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         }
         if let Some((target, pid)) = apex_window()? {
             let mut i = s.lock().unwrap();
+            i.status
+                .toast("apex_detected", "已检测到 Apex", pid.to_string());
             i.detected_pid = Some(pid);
             i.status.capabilities.apex_running = true;
             break (target, Some(pid));
@@ -344,7 +409,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
             if s.lock().unwrap().stop.is_some() {
                 break Ok(());
             }
-            if let Err(e) = live.pump(Duration::from_millis(15)) {
+            if let Err(e) = pump(&mut live, s) {
                 break Err(e);
             }
         };
@@ -357,11 +422,25 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         ensure!(bytes > 0, "no video captured");
         return manual_done(c, s, path, ts, start);
     }
+    {
+        let mut i = s.lock().unwrap();
+        if i.stop.is_none() {
+            i.status.state = "watching";
+        }
+    }
     let (sink, writer) = FragmentSink::spawn(c, ts, stream)?;
     let mut session = Session::new(sink, ts, queue(c, s))?;
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let status = s.clone();
+    session.before_enqueue = Some(Box::new(move |job| {
+        markers(&status, &job.path, (job.ended_at - job.started_at) as u64)?;
+        Ok(())
+    }));
+    let shared = s.clone();
+    let config = c.clone();
     let matcher = session.take_matcher();
-    let consumer = thread::spawn(move || -> Result<()> {
+    let consumer = thread::spawn(move || -> Result<Session<FragmentSink>> {
+        let s = &shared;
+        let c = &config;
         loop {
             match samples.sample() {
                 Ok(Some((t, img))) => {
@@ -370,9 +449,34 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
                         Layout::from_ratio(img.width as f64 / img.height as f64),
                         false,
                     )?;
-                    if tx.send((t, scene)).is_err() {
-                        break;
+                    session.feed(t, &scene, None)?;
+                    if matches!(session.state(), State::InMatch | State::TentativeEnd)
+                        && s.lock().unwrap().start.is_none()
+                    {
+                        let offset = session.start_ms();
+                        begin(
+                            s,
+                            c.output_dir
+                                .join(format!("apex-{}.mp4", ts + offset as i64)),
+                            start + Duration::from_millis(offset),
+                        )
                     }
+
+                    let mut i = s.lock().unwrap();
+                    i.status.scene_kind = match scene.kind {
+                        "pre_match" => "countdown",
+                        "in_match_hud" => "in_match",
+                        _ if scene.match_context => "summary",
+                        k => k,
+                    }
+                    .into();
+                    i.status.match_state = match session.state() {
+                        State::Idle => "idle",
+                        State::Countdown => "countdown",
+                        State::InMatch => "in_match",
+                        State::TentativeEnd => "tentative_end",
+                    }
+                    .into();
                 }
                 Ok(None) => thread::sleep(Duration::from_millis(20)),
                 Err(e) => {
@@ -383,14 +487,8 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
                 }
             }
         }
-        Ok(())
+        Ok(session)
     });
-    {
-        let mut i = s.lock().unwrap();
-        if i.stop.is_none() {
-            i.status.state = "watching"
-        }
-    }
     let result = (|| -> Result<()> {
         loop {
             {
@@ -399,31 +497,15 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
                     break;
                 }
             }
-            live.pump(Duration::from_millis(15))?;
+            pump(&mut live, s)?;
             ensure!(
                 !writer.is_finished() && !consumer.is_finished(),
                 "media worker stopped"
             );
-            if let Ok((t, scene)) = rx.try_recv() {
-                if let Some(job) = session.feed(t, &scene, None)? {
-                    markers(s, &job.path, (job.ended_at - job.started_at) as u64)?;
-                }
-                if matches!(session.state(), State::InMatch | State::TentativeEnd)
-                    && s.lock().unwrap().start.is_none()
-                {
-                    let offset = session.start_ms();
-                    begin(
-                        s,
-                        c.output_dir
-                            .join(format!("apex-{}.mp4", ts + offset as i64)),
-                        start + Duration::from_millis(offset),
-                    )
-                }
-            }
         }
         Ok(())
     })();
-    drop(rx);
+
     let stopped = live.stop();
     let drained = writer
         .join()
@@ -432,10 +514,81 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         .join()
         .map_err(|_| anyhow::anyhow!("scene consumer crashed"))?;
     drained?;
-    if let Some(job) = session.finish(start.elapsed().as_millis() as u64)? {
-        markers(s, &job.path, (job.ended_at - job.started_at) as u64)?;
-    }
-    scenes.context("scene detection")?;
+    let mut session = scenes.context("scene detection")?;
+    session.finish(start.elapsed().as_millis() as u64)?;
+
     stopped?;
     result
+}
+
+#[cfg(windows)]
+fn pump(live: &mut windows::LiveCapture, s: &Shared) -> Result<()> {
+    live.pump(Duration::from_millis(15))?;
+    if let Some((fps, drops)) = live.metrics() {
+        let mut i = s.lock().unwrap();
+        i.status.actual_fps = fps;
+        i.status.dropped_frames += drops;
+    }
+    Ok(())
+}
+
+#[test]
+fn auto_match_toasts() -> Result<()> {
+    use apex_events::SceneFrame;
+    let d = tempfile::tempdir()?;
+    let config = RecorderConfig {
+        db_path: d.path().join("games.db"),
+        output_dir: d.path().into(),
+        ..Default::default()
+    };
+    let shared = Shared::default();
+    let path = d.path().join("frames");
+    fs::create_dir(&path)?;
+    image::RgbImage::new(640, 360).save(path.join("000.png"))?;
+    let mut session = Session::new(
+        FileSink([path.clone()].into()),
+        10000,
+        queue(&config, &shared),
+    )?;
+    session.feed(0, &SceneFrame::new("lobby"), None)?;
+    assert_eq!(session.state(), State::Idle);
+    session.feed(1000, &SceneFrame::new("pre_match"), None)?;
+    assert_eq!(session.state(), State::Countdown);
+    session.feed(2000, &SceneFrame::new("in_match_hud"), None)?;
+    assert_eq!(session.state(), State::InMatch);
+    begin(&shared, path, Instant::now());
+    let event = || shared.lock().unwrap().status.last_event.clone().unwrap();
+    assert_eq!(event().kind, "match_started");
+    for t in 3..6 {
+        session.feed(t * 1000, &SceneFrame::new("lobby"), None)?;
+    }
+    let status = shared.clone();
+    session.before_enqueue = Some(Box::new(move |job| {
+        markers(&status, &job.path, 2000)?;
+        assert_eq!(
+            status
+                .lock()
+                .unwrap()
+                .status
+                .last_event
+                .as_ref()
+                .unwrap()
+                .kind,
+            "match_ended"
+        );
+        Ok(())
+    }));
+    session
+        .feed(6000, &SceneFrame::new("lobby"), None)?
+        .unwrap();
+
+    assert_eq!(session.state(), State::Idle);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while event().kind != "analysis_ready" {
+        assert!(Instant::now() < deadline, "{}", event().detail);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(event().seq, 4);
+    Ok(())
 }

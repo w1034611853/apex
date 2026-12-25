@@ -205,9 +205,6 @@ fn config(app: &AppHandle, mut config: RecorderConfig) -> Result<RecorderConfig>
     if config.output_dir.as_os_str().is_empty() {
         config.output_dir = dir.join("recordings")
     }
-    if !config.map_pack.as_os_str().is_empty() && config.reference_map.as_os_str().is_empty() {
-        return Err("请填写参考地图路径".into());
-    }
     Ok(config)
 }
 #[tauri::command]
