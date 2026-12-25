@@ -1,5 +1,5 @@
 //! WGC, WASAPI and MFT run on the owning capture thread.
-use crate::mf_writer::MfMp4Writer;
+use crate::mf_writer::Recording;
 use crate::*;
 use anyhow::{Context, Result};
 use apex_events::cv::Image;
@@ -13,7 +13,7 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc};
 pub struct NativeSink {
     pub dir: PathBuf,
     pub epoch: i64,
-    active: Rc<RefCell<Option<(PathBuf, Option<MfMp4Writer>)>>>,
+    active: Rc<RefCell<Option<(PathBuf, Recording)>>>,
 }
 impl NativeSink {
     pub fn new(dir: PathBuf, epoch: i64) -> Self {
@@ -34,20 +34,23 @@ impl RecordingSink for NativeSink {
         if let Some((p, _)) = &*active {
             anyhow::ensure!(*p == path, "overlapping recordings");
         } else {
-            *active = Some((path, None));
+            *active = Some((path, Recording::default()));
         }
         Ok(())
     }
     fn cancel(&mut self) -> Result<()> {
-        if let Some((path, Some(w))) = self.active.borrow_mut().take() {
-            w.finalize()?;
+        if let Some((path, w)) = self.active.borrow_mut().take() {
+            if !w.started() {
+                return Ok(());
+            }
+            drop(w);
             std::fs::remove_file(path)?;
         }
         Ok(())
     }
     fn finish(&mut self, _: u64) -> Result<PathBuf> {
         let (path, w) = self.active.borrow_mut().take().context("no recording")?;
-        w.context("no video frames")?.finalize()?;
+        w.finish()?;
         Ok(path)
     }
 }
@@ -63,12 +66,12 @@ pub fn supported() -> bool {
 }
 pub struct LiveCapture {
     video: WgcCapture,
-    audio: Box<dyn AudioBackend>,
+    audio: Option<Box<dyn AudioBackend>>,
     mic: Option<Box<dyn AudioBackend>>,
     pending: [std::collections::VecDeque<replayed_capture::AudioBuffer>; 2],
     sink: NativeSink,
     fps: u32,
-    resolution: (u32, u32),
+
     samples: SyncSender<(u64, GpuTexture)>,
     origin: Option<Duration>,
     next: Duration,
@@ -96,21 +99,25 @@ impl LiveCapture {
         sink: NativeSink,
     ) -> Result<(Self, Samples<F>)> {
         let mut video = WgcCapture::for_pid(&target, pid)?;
-        let mut audio = if pid.is_some() {
-            platform::isolated_audio_backend(Box::new(move || pid))?
-        } else {
-            platform::default_audio_backend(Default::default())?
+        let start = |mut backend: Box<dyn AudioBackend>| {
+            backend.start().ok()?;
+            Some(backend)
         };
-        let mut mic = if c.microphone {
-            Some(replayed_capture::wasapi_mic::microphone_backend("")?)
+        let audio = if pid.is_some() {
+            platform::isolated_audio_backend(Box::new(move || pid))
+        } else {
+            platform::default_audio_backend(Default::default())
+        }
+        .ok()
+        .and_then(start);
+        let mic = if c.microphone {
+            replayed_capture::wasapi_mic::microphone_backend("")
+                .ok()
+                .and_then(start)
         } else {
             None
         };
-        if let Some(m) = mic.as_mut() {
-            m.start()?;
-        }
         video.deliver_textures(true);
-        audio.start()?;
         video.start()?;
         let (samples, rx) = mpsc::sync_channel(1);
         Ok((
@@ -121,7 +128,7 @@ impl LiveCapture {
                 pending: Default::default(),
                 sink,
                 fps: c.fps,
-                resolution: c.resolution,
+
                 samples,
                 origin: None,
                 next: Duration::ZERO,
@@ -155,27 +162,20 @@ impl LiveCapture {
                     ((elapsed + self.interval / 2).as_nanos() / self.interval.as_nanos()) as u64;
                 self.slot = Duration::from_nanos((index + 1) * self.interval.as_nanos() as u64);
                 if let Some((path, writer)) = self.sink.active.borrow_mut().as_mut() {
-                    let gpu = frame.texture.as_ref();
-                    if writer.is_none() {
-                        *writer = Some(MfMp4Writer::open(
-                            path,
-                            gpu,
-                            (frame.width, frame.height),
-                            self.resolution,
-                            self.fps,
-                            frame.pts,
-                        )?);
-                    }
-                    writer
-                        .as_ref()
-                        .unwrap()
-                        .video(gpu, &frame.data, frame.pts)?;
+                    writer.video(
+                        path,
+                        &frame,
+                        self.fps,
+                        self.audio.is_some() || self.mic.is_some(),
+                    )?;
+                    self.submitted += 1;
                 }
-                self.submitted += 1;
             }
         }
-        while let Some(audio) = self.audio.next_buffer(Duration::ZERO)? {
-            self.pending[0].push_back(audio);
+        if let Some(source) = self.audio.as_mut() {
+            while let Some(audio) = source.next_buffer(Duration::ZERO)? {
+                self.pending[0].push_back(audio);
+            }
         }
         if let Some(mic) = self.mic.as_mut() {
             while let Some(block) = mic.next_buffer(Duration::ZERO)? {
@@ -206,7 +206,7 @@ impl LiveCapture {
                 (None, Some(_)) if mic.len() > 2 => mic.pop_front().unwrap(),
                 _ => break,
             };
-            if let Some((_, Some(w))) = self.sink.active.borrow_mut().as_mut() {
+            if let Some((_, w)) = self.sink.active.borrow_mut().as_mut() {
                 w.audio(block)?;
             }
         }
@@ -226,7 +226,7 @@ impl LiveCapture {
     }
     pub fn stop(mut self) -> Result<()> {
         let video = self.video.stop();
-        let audio = self.audio.stop();
+        let audio = self.audio.as_mut().map_or(Ok(()), |a| a.stop());
 
         if let Some(mic) = self.mic.as_mut() {
             mic.stop()?;

@@ -426,9 +426,8 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
             }
         };
         let stopped = live.stop();
-        sink.finish(0)?;
-        stopped?;
-        result?;
+        let finished = sink.finish(0);
+        crate::mf_writer::after_cleanup(result, stopped.and(finished).map(|_| ()))?;
         return manual_done(c, s, path, ts, start);
     }
     {
@@ -438,7 +437,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         }
     }
 
-    let mut session = Session::new(sink, ts, queue(c, s))?;
+    let mut session = Session::new(sink.clone(), ts, queue(c, s))?;
     session.auto_analyze = c.auto_analyze;
     let status = s.clone();
     session.before_enqueue = Some(Box::new(move |job| {
@@ -520,16 +519,20 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         Ok(())
     })();
     let stopped = live.stop();
-    consumer
+    let joined = consumer
         .join()
-        .map_err(|_| anyhow::anyhow!("scene consumer crashed"))??;
+        .map_err(|_| anyhow::anyhow!("scene consumer crashed"))
+        .and_then(|r| r);
+    if let Err(error) = result.and(joined) {
+        // Salvage any accepted samples without enqueueing a failed recording.
+        return crate::mf_writer::after_cleanup(Err(error), sink.finish(0).map(|_| ()));
+    }
     for (t, scene) in rx {
         feed(t, scene)?;
     }
     session.finish(start.elapsed().as_millis() as u64)?;
 
-    stopped?;
-    result
+    stopped
 }
 
 #[cfg(windows)]
