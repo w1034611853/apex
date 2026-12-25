@@ -280,6 +280,24 @@ impl EventTracker {
         new.reset(tail, &cont);
         new
     }
+    /// The nonblocking capture queue can skip one 4 Hz sample. Only bridge a
+    /// missing sample between matching detections, never an observed blank.
+    pub fn feed_live(&mut self, t: f64, r: FrameResult, previous: Option<f64>) {
+        if let Some(run) = self.run.as_mut() {
+            if let Some((last, frame)) = run.frames.last() {
+                if previous == Some(*last)
+                    && (t - last - 2. * STEP).abs() < EPS
+                    && frame.kind == r.kind
+                    && !frame.spectating
+                    && !r.spectating
+                    && run.matches_rep(&r)
+                {
+                    run.pair = true;
+                }
+            }
+        }
+        self.feed(t, r);
+    }
     pub fn feed(&mut self, t: f64, r: FrameResult) {
         if r.spectating {
             if self.spec_first.is_none() {

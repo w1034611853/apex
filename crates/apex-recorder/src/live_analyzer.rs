@@ -55,11 +55,14 @@ impl Snapshot {
             match e.kind.as_str() {
                 "kill" | "elim" => c.kills += 1,
                 "knock" => c.knocks += 1,
-                "assist_elim" | "assist" => c.assists += 1,
+                "assist_knock" | "assist_elim" | "assist" => c.assists += 1,
                 "death" => c.deaths += 1,
                 _ => (),
             }
         }
+        c.kills = self.summary.kills.unwrap_or(c.kills);
+        c.assists = self.summary.assists.unwrap_or(c.assists);
+        c.knocks = self.summary.knocks.unwrap_or(c.knocks);
         c
     }
     fn extra(&mut self, t: i64, kind: &str) {
@@ -206,8 +209,27 @@ fn low_priority() {
     #[cfg(windows)]
     replayed_capture::platform::lower_analysis_priority();
 }
-fn track(state: &Shared, profile: &Profile, events: &mut EventTracker, t: i64, frame: FrameResult) {
-    events.feed(t as f64 / 1000., frame);
+pub(crate) fn from_bgra(w: u32, h: u32, bgra: &[u8]) -> Result<RgbImage> {
+    anyhow::ensure!(
+        bgra.len() == w as usize * h as usize * 4,
+        "invalid readback"
+    );
+    let mut rgb = Vec::with_capacity(bgra.len() / 4 * 3);
+    for px in bgra.chunks_exact(4) {
+        rgb.extend_from_slice(&[px[2], px[1], px[0]])
+    }
+    RgbImage::from_raw(w, h, rgb).ok_or_else(|| anyhow::anyhow!("invalid dimensions"))
+}
+fn track(
+    previous: &mut Option<f64>,
+    state: &Shared,
+    profile: &Profile,
+    events: &mut EventTracker,
+    t: i64,
+    frame: FrameResult,
+) {
+    let seconds = t as f64 / 1000.;
+    events.feed_live(seconds, frame, previous.replace(seconds));
     let (raw, spec) = events.clone().finish();
     let detected = align::align(&derive(&raw, &spec, profile), &[], 0);
     state.lock().unwrap().events = detected;
@@ -290,13 +312,13 @@ impl LiveMatchAnalyzer {
             let mut death = apex_vision::death::Detector::default();
             let mut next = 0;
             let mut next_map = 0;
+            let mut previous = None;
             let mut wipe = -5000;
             for (t, read, post) in rx {
                 let Ok(img) = read() else { continue };
                 let img = Arc::new(img);
                 let mut spec = false;
-                if let (Ok(b), Ok(sp)) =
-                    (hud(&img, profile.banner_roi), hud(&img, profile.spec_roi))
+                if let Ok((b, sp)) = hud(&img, &profile)
                     && let Ok((prepared, icon)) = detector.prepare(&b, &sp)
                     && let Ok(mut frame) = detector.resolve(&prepared)
                 {
@@ -309,7 +331,7 @@ impl LiveMatchAnalyzer {
                         data.lock().unwrap().extra(t, "squad_wipe");
                         wipe = t
                     }
-                    track(&data, &profile, &mut events, t, frame);
+                    track(&mut previous, &data, &profile, &mut events, t, frame);
                 }
                 if t >= next {
                     next = (t / 1000 + 1) * 1000;
@@ -330,8 +352,8 @@ impl LiveMatchAnalyzer {
         });
         Self { tx, state, start }
     }
-    pub fn submit(&self, t: i64, read: ReadFrame, post: bool) {
-        let _ = self.tx.try_send((t, read, post));
+    pub fn submit(&self, t: i64, read: ReadFrame, post: bool) -> bool {
+        self.tx.try_send((t, read, post)).is_ok()
     }
     pub fn counts(&self) -> Option<Counts> {
         self.state.try_lock().ok().map(|s| s.counts())
@@ -402,7 +424,7 @@ fn live_without_media() -> Result<()> {
                 }; 3],
             ),
         );
-        engine.submit(t, Box::new(move || Ok(img)), true);
+        assert!(engine.submit(t, Box::new(move || Ok(img)), true));
         match t {
             0 => wait(&|s| !s.path.is_empty()),
             250 => wait(&|s| s.counts().kills == 1),
@@ -436,5 +458,75 @@ fn live_without_media() -> Result<()> {
         (stats.kills, stats.damage, stats.rp_delta, stats.rank_points),
         (Some(1), Some(1620), Some(128), Some(12450))
     );
+    Ok(())
+}
+
+#[test]
+fn bgra_live_banners() -> Result<()> {
+    let engine = LiveMatchAnalyzer::spawn(0, summary_ocr::Templates, Vec::new);
+    for (base, bytes, x, y, gap) in [
+        (
+            100,
+            include_bytes!("../../apex-events/tests/fixtures/en/pos/knock_a002500.png").as_slice(),
+            560,
+            700,
+            250,
+        ),
+        (
+            1100,
+            include_bytes!("../../../templates/apex/icons/skull.png").as_slice(),
+            800,
+            760,
+            500,
+        ),
+        (
+            2100,
+            include_bytes!("../../../templates/apex/icons/hand.png").as_slice(),
+            800,
+            760,
+            250,
+        ),
+    ] {
+        let mut img = image::RgbaImage::new(1920, 1080);
+        imageops::replace(&mut img, &image::load_from_memory(bytes)?.to_rgba8(), x, y);
+        for px in img.pixels_mut() {
+            px.0.swap(0, 2)
+        }
+        for t in [base, base + gap] {
+            let bgra = img.clone();
+            engine
+                .tx
+                .send((t, Box::new(move || from_bgra(1920, 1080, &bgra)), false))
+                .unwrap();
+        }
+    }
+    let (tx, rx) = sync_channel(1);
+    engine
+        .tx
+        .send((
+            3000,
+            Box::new(move || {
+                tx.send(()).unwrap();
+                anyhow::bail!("end of samples")
+            }),
+            false,
+        ))
+        .unwrap();
+    rx.recv_timeout(std::time::Duration::from_secs(15))?;
+    let mut state = engine.state.lock().unwrap();
+    let c = state.counts();
+    assert_eq!(
+        (c.knocks, c.kills, c.assists),
+        (1, 1, 1),
+        "{:?}",
+        state.events
+    );
+    state.summary.kills = Some(5);
+    state.summary.assists = Some(0);
+    let stats = std::mem::take(&mut *state)
+        .review(0, 3000, Path::new("test.mp4"))
+        .stats
+        .unwrap();
+    assert_eq!((stats.kills, stats.assists), (Some(5), Some(0)));
     Ok(())
 }

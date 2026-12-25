@@ -267,6 +267,7 @@ pub struct SummaryStats {
     pub placement: Option<i64>,
     pub kills: Option<i64>,
     pub assists: Option<i64>,
+    pub knocks: Option<i64>,
     pub participations: Option<i64>,
     pub damage: Option<i64>,
     pub survival_secs: Option<i64>,
@@ -282,6 +283,7 @@ impl SummaryStats {
             placement,
             kills,
             assists,
+            knocks,
             participations,
             damage,
             survival_secs,
@@ -296,6 +298,29 @@ pub fn parse_summary_from_full_frame(
     img: &GrayImage,
     backend: &dyn OcrBackend,
 ) -> io::Result<SummaryStats> {
+    // Three card borders on the 2000x1125 reference. Keep squad totals and
+    // teammates out of the player parser. Ranked breakdowns use the full frame.
+    let roi =
+        |x: f64, y: f64, w: f64, h: f64| crop(img, [x / 2000., y / 1125., w / 2000., h / 1125.]);
+    if [250., 795., 1360.].into_iter().all(|x| {
+        roi(x, 306., 100., 20.).is_some_and(|strip| {
+            let mut rows = strip
+                .rows()
+                .map(|row| row.map(|p| p[0] as u32).sum::<u32>() / strip.width());
+            rows.any(|v| v > 85) && rows.any(|v| v < 50)
+        })
+    }) {
+        let read = |x, y, w, h| {
+            roi(x, y, w, h)
+                .and_then(|c| backend.full_frame(&c).ok())
+                .unwrap_or_default()
+        };
+        let mut stats = semantic(&read(780., 330., 160., 290.));
+        stats.placement = semantic(&read(1410., 150., 230., 70.))
+            .placement
+            .or_else(|| semantic(&read(910., 155., 180., 63.)).placement);
+        return Ok(stats);
+    }
     Ok(semantic(&backend.full_frame(img)?))
 }
 fn semantic(raw: &str) -> SummaryStats {
@@ -326,7 +351,7 @@ fn semantic(raw: &str) -> SummaryStats {
     let placement = num(capture!(r"(?:#|第)([0-9]{1,2})"))
         .or_else(|| num(capture!(r"([0-9]{1,2})/20")))
         .filter(|v| (1..=60).contains(v))
-        .or_else(|| capture!("(冠军|冠軍|champion)").map(|_| 1));
+        .or_else(|| capture!("(冠军|冠軍|捍卫者|捍衛者|champion)").map(|_| 1));
     let rank_tier = capture!(
         "(菜鸟|菜鳥|青铜|青銅|白银|白銀|黄金|黃金|铂金|鉑金|钻石|鑽石|大师|大師|猎杀|獵殺|Rookie|Bronze|Silver|Gold|Platinum|Diamond|Master|Predator)"
     ).map(|tier| {
@@ -358,16 +383,24 @@ fn semantic(raw: &str) -> SummaryStats {
     ).or_else(||capture!(
         "(Wraith|Horizon|Bangalore|Pathfinder|Bloodhound|Lifeline|Gibraltar|Valkyrie|Octane|Mirage|Caustic|Wattson|Crypto|Revenant|Loba|Rampart|Fuse|Seer|Ash|MadMaggie|Newcastle|Vantage|Catalyst|Ballistic|Conduit|Alter|Sparrow|恶灵|惡靈|地平线|地平線|班加罗尔|邦加羅爾|探路者|寻血猎犬|尋血獵犬|命脉|命脈|直布罗陀|直布羅陀|瓦尔基里|瓦爾基里|动力小子|動力小子|幻象|侵蚀|腐蝕|沃特森|密客|亡灵|亡靈|罗芭|蘿芭|兰伯特|兰帕特|轰哥|席尔|艾许|艾許|疯玛吉|瘋狂瑪吉|纽卡斯尔|万蒂奇|卡特莉丝|弹道|导管|变幻|雀鹰)"
     )).map(str::to_owned);
+    let mut triple=capture!(r"(?:击杀|擊殺|kills)/(?:助攻|assists)/(?:击倒|擊倒|knocks|participations):?([0-9]+/[0-9]+/[0-9]+)").unwrap_or_default().split('/');
+    let kills = num(triple.next());
+    let assists = num(triple.next());
+    let third = num(triple.next());
+    let participation = text.to_ascii_lowercase().contains("/participations");
     SummaryStats {
+        knocks: third.filter(|_| !participation),
         placement,
         rank_tier,
         rp_delta,
         rank_points,
         survival_secs,
         legend,
-        kills: num(capture!(r"(?:击杀|擊殺|kills):?([0-9]+)")),
-        assists: num(capture!(r"(?:助攻|assists):?([0-9]+)")),
-        participations: num(capture!(r"(?:参与|參與|participations):?([0-9]+)")),
+        kills: kills.or_else(|| num(capture!(r"(?:击杀|擊殺|kills):?([0-9]+)"))),
+        assists: assists.or_else(|| num(capture!(r"(?:助攻|assists):?([0-9]+)"))),
+        participations: third
+            .filter(|_| participation)
+            .or_else(|| num(capture!(r"(?:参与|參與|participations):?([0-9]+)"))),
         damage: num(capture!(r"(?:伤害|傷害|damage(?:dealt)?):?([0-9]+)")),
     }
 }
@@ -415,4 +448,76 @@ fn localized_screens() {
         Some("Wraith")
     );
     assert_eq!(semantic("入口费 -45 RP").rank_points, None);
+}
+
+#[test]
+fn squad_results() {
+    for label in [
+        "击杀 / 助攻 / 击倒",
+        "擊殺 / 助攻 / 擊倒",
+        "KILLS / ASSISTS / KNOCKS",
+        "KILLS / ASSISTS / PARTICIPATIONS",
+    ] {
+        let s = semantic(&format!(
+            "捍卫者 小队排名 第 1 xgboost {label} 5 / 5 / 5 造成伤害 1,800 生存时间 13:08"
+        ));
+        assert_eq!(
+            (s.placement, s.kills, s.assists, s.damage, s.survival_secs),
+            (Some(1), Some(5), Some(5), Some(1800), Some(788))
+        );
+        assert_eq!(s.knocks.is_some(), !label.ends_with("PARTICIPATIONS"));
+        assert_eq!(s.knocks.or(s.participations), Some(5));
+    }
+    assert_eq!(semantic("捍卫者").placement, Some(1));
+    assert_eq!(semantic("CHAMPION").placement, Some(1));
+    for n in 1..=20 {
+        assert_eq!(semantic(&format!("小队排名 第 {n}")).placement, Some(n));
+    }
+    let s = semantic("KILLS/ASSISTS/PARTICIPATIONS 2/3/4 TIME SURVIVED 13:08");
+    assert_eq!(
+        (s.kills, s.assists, s.participations, s.survival_secs),
+        (Some(2), Some(3), Some(4), Some(788))
+    );
+}
+
+#[test]
+fn squad_ocr_isolates_player_and_merges_rank() {
+    struct Screens;
+    impl OcrBackend for Screens {
+        fn read(&self, img: &GrayImage) -> io::Result<String> {
+            Ok(match img.dimensions() {
+                (160, 290) if img.get_pixel(0, 0)[0] == 42 => {
+                    "击杀/助攻/击倒 5/5/5 造成伤害 1,800 生存时间 13:08"
+                }
+                (230, 70) => "小队排名 第 1 小队总击杀 12",
+                (2000, 1125) if img.get_pixel(0, 0)[0] == 1 => {
+                    "Platinum II +128 RP Total RP 12,450"
+                }
+                _ => panic!("unexpected OCR region"),
+            }
+            .into())
+        }
+    }
+    let mut img = GrayImage::new(2000, 1125);
+    for x in 0..2000 {
+        img.put_pixel(x, 310, image::Luma([160]));
+    }
+    img.put_pixel(780, 330, image::Luma([42]));
+    let mut stats = parse_summary_from_full_frame(&img, &Screens).unwrap();
+    let rank = GrayImage::from_pixel(2000, 1125, image::Luma([1]));
+    stats.merge_from(&parse_summary_from_full_frame(&rank, &Screens).unwrap());
+    assert_eq!(
+        (
+            stats.placement,
+            stats.kills,
+            stats.assists,
+            stats.damage,
+            stats.survival_secs
+        ),
+        (Some(1), Some(5), Some(5), Some(1800), Some(788))
+    );
+    assert_eq!(
+        (stats.rp_delta, stats.rank_points),
+        (Some(128), Some(12450))
+    );
 }

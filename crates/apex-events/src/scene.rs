@@ -128,7 +128,25 @@ impl SceneMatcher {
                 }
             }
         }
-        let match_context = kind == "other" && score("summary_tabs")? >= 0.8;
+        // SC 2026 tabs score lower. Require all three bright card tops over dark panels.
+        let match_context = kind == "other" && {
+            let tabs = score("summary_tabs")?;
+            tabs >= 0.8
+                || tabs >= 0.55
+                    && [80, 255, 435].into_iter().all(|x| {
+                        let row = |y: usize| {
+                            image.data[y * 640 + x..y * 640 + x + 35]
+                                .iter()
+                                .map(|&v| v as usize)
+                                .sum::<usize>()
+                                / 35
+                        };
+                        (98..=101).any(|y| row(y) > 90 && row(y + 3) < 45 && row(y - 3) < 50)
+                    })
+        };
+        if match_context {
+            kind = "summary";
+        }
         let blank = kind == "other" && gray.data.iter().all(|&v| v <= 8);
         Ok(SceneFrame {
             kind,

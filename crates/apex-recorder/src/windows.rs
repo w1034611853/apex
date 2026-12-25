@@ -202,21 +202,18 @@ impl LiveCapture {
                         && let Some(gpu) = frame.texture.clone()
                     {
                         let t = ms / 250 * 250;
-                        a.next = t + 250;
                         let (w, h) = (frame.width, frame.height);
                         if let Some(engine) = &a.active {
-                            engine.submit(
+                            if engine.submit(
                                 t,
                                 Box::new(move || {
                                     let bgra = crate::mf_writer::readback(&gpu, (w, h))?;
-                                    let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
-                                    for px in bgra.chunks_exact(4) {
-                                        rgb.extend_from_slice(&[px[2], px[1], px[0]])
-                                    }
-                                    image::RgbImage::from_raw(w, h, rgb).context("invalid readback")
+                                    crate::live_analyzer::from_bgra(w, h, &bgra)
                                 }),
                                 a.post,
-                            );
+                            ) {
+                                a.next = t + 250;
+                            }
                         }
                     }
                 }

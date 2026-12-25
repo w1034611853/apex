@@ -70,15 +70,34 @@ pub fn frames(input: &Path, fps: f64, tmp: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-pub fn hud(img: &RgbImage, [x, y, w, h]: [i32; 4]) -> Result<Image<u8>> {
-    let roi = [
-        x as f64 / 1920.,
-        y as f64 / 1080.,
-        w as f64 / 1920.,
-        h as f64 / 1080.,
-    ];
-    let (x, y, a, b) =
-        layout::bounds(img.width(), img.height(), roi).context("invalid HUD crop")?;
+pub fn hud(
+    img: &RgbImage,
+    profile: &apex_events::profile::Profile,
+) -> Result<(Image<u8>, Image<u8>)> {
+    use apex_events::layout::{BANNER_ANCHOR, SPEC_ANCHOR};
+    Ok((
+        hud_crop(img, profile.banner_roi, BANNER_ANCHOR)?,
+        hud_crop(img, profile.spec_roi, SPEC_ANCHOR)?,
+    ))
+}
+fn hud_crop(
+    img: &RgbImage,
+    [x, y, w, h]: [i32; 4],
+    anchor: apex_events::layout::Anchor,
+) -> Result<Image<u8>> {
+    use apex_events::layout::Layout;
+    let (iw, ih) = img.dimensions();
+    let layout = Layout::from_ratio(iw as f64 / ih as f64);
+    let [left, top, width, height] = layout.source_rect([x, y, w, h], anchor);
+    let sx = |v: f64| (v * iw as f64 / 1920.).round() as u32;
+    let sy = |v: f64| (v * ih as f64 / 1080.).round() as u32;
+    let (x, y) = (sx(left), sy(top));
+    let (right, bottom) = (sx(left + width), sy(top + height));
+    ensure!(
+        right > x && bottom > y && right <= iw && bottom <= ih,
+        "invalid HUD crop"
+    );
+    let (a, b) = (right - x, bottom - y);
     let crop = imageops::crop_imm(img, x, y, a, b);
     let mut rgb = imageops::resize(&*crop, w as u32, h as u32, Triangle);
     for px in rgb.pixels_mut() {
@@ -171,10 +190,8 @@ fn analyze_inner(
         checkpoint();
         let img = image::open(file).with_context(|| file.display().to_string())?;
         let rgb = img.to_rgb8();
-        let frame = detector.detect(
-            &hud(&rgb, profile.banner_roi)?,
-            &hud(&rgb, profile.spec_roi)?,
-        )?;
+        let (banner, spec) = hud(&rgb, &profile)?;
+        let frame = detector.detect(&banner, &spec)?;
         let t = ms(i);
         if opts.deaths_ms.is_empty()
             && let Some(start) = death.feed(t, &rgb, frame.spectating)
