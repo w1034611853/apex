@@ -219,6 +219,10 @@ impl Store {
             .collect()
     }
 
+    pub fn stats(&self, id: &str) -> Result<Option<Stats>> {
+        read_stats(&self.0, id)
+    }
+
     pub fn review(&mut self, id: &str) -> Result<Option<Review>> {
         let tx = self.0.transaction()?;
         let Some(game) = tx
@@ -227,24 +231,7 @@ impl Store {
         else {
             return Ok(None);
         };
-        let stats = tx
-            .query_row(
-                "SELECT placement, kills, assists, participations, damage, survival_secs, rp_delta
-             FROM match_stats WHERE match_id=?",
-                [id],
-                |row| {
-                    Ok(Stats {
-                        placement: row.get(0)?,
-                        kills: row.get(1)?,
-                        assists: row.get(2)?,
-                        participations: row.get(3)?,
-                        damage: row.get(4)?,
-                        survival_secs: row.get(5)?,
-                        rp_delta: row.get(6)?,
-                    })
-                },
-            )
-            .optional()?;
+        let stats = read_stats(&tx, id)?;
         let combat_events = tx
             .prepare(
                 "SELECT id, timestamp_ms, kind, map_x, map_y, confidence, counted
@@ -324,4 +311,24 @@ impl Store {
             })?
             .collect()
     }
+}
+
+fn read_stats(db: &Connection, id: &str) -> Result<Option<Stats>> {
+    db.query_row(
+        "SELECT placement, kills, assists, participations, damage, survival_secs, rp_delta
+             FROM match_stats WHERE match_id=?",
+        [id],
+        |row| {
+            Ok(Stats {
+                placement: row.get(0)?,
+                kills: row.get(1)?,
+                assists: row.get(2)?,
+                participations: row.get(3)?,
+                damage: row.get(4)?,
+                survival_secs: row.get(5)?,
+                rp_delta: row.get(6)?,
+            })
+        },
+    )
+    .optional()
 }

@@ -85,10 +85,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "apex-pipeline"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "apex-events",
+ "apex-store",
+ "apex-vision",
+ "image",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "apex-probe"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "apex-pipeline",
+ "apex-store",
  "apex-vision",
  "clap",
  "image",

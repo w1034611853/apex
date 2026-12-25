@@ -1,0 +1,239 @@
+//! Analyze one pre-trimmed match. Directory frames are lexically ordered at a fixed cadence.
+pub mod align;
+use anyhow::{Context, Result, ensure};
+use apex_events::{cv::Image, derive::derive, detect::Detector, events::EventTracker};
+use apex_store::{CombatEvent, Match, Review, RingZone, Stats, Store, TrackPoint};
+use apex_vision::{
+    layout::{self, Pack},
+    minimap, ring, summary_ocr,
+};
+use image::{
+    RgbImage,
+    imageops::{self, Triangle},
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+pub struct Analysis<'a> {
+    pub input: &'a Path,
+    pub map: &'a Path,
+    pub pack: &'a Pack,
+    pub fps: f64,
+    pub window_ms: u64,
+    pub summary: Option<&'a Path>,
+    pub ocr: &'a dyn summary_ocr::OcrBackend,
+    /// Full map crops in reference-map aspect ratio, ordered by round.
+    pub rings: Vec<(i64, &'a Path)>,
+    pub deaths_ms: Vec<i64>,
+    pub out: &'a Path,
+    pub overlay: bool,
+}
+pub fn frames(input: &Path, fps: f64, tmp: &Path) -> Result<Vec<PathBuf>> {
+    let dir = if input.is_dir() {
+        input
+    } else {
+        let status = Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-i"])
+            .arg(input)
+            .args(["-vf", &format!("fps={fps}")])
+            .arg(tmp.join("%09d.png"))
+            .status()
+            .context("launch ffmpeg")?;
+        ensure!(status.success(), "ffmpeg failed");
+        tmp
+    };
+    let mut files = fs::read_dir(dir)?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    files.retain(|p| {
+        p.is_file()
+            && p.extension().is_some_and(|e| {
+                matches!(
+                    e.to_string_lossy().to_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg"
+                )
+            })
+    });
+    files.sort();
+    ensure!(!files.is_empty(), "no frames");
+    Ok(files)
+}
+
+fn hud(img: &RgbImage, [x, y, w, h]: [i32; 4]) -> Result<Image<u8>> {
+    let roi = [
+        x as f64 / 1920.,
+        y as f64 / 1080.,
+        w as f64 / 1920.,
+        h as f64 / 1080.,
+    ];
+    let (x, y, a, b) =
+        layout::bounds(img.width(), img.height(), roi).context("invalid HUD crop")?;
+    let crop = imageops::crop_imm(img, x, y, a, b);
+    let mut rgb = imageops::resize(&*crop, w as u32, h as u32, Triangle);
+    for px in rgb.pixels_mut() {
+        px.0.swap(0, 2);
+    }
+    Image::new(w as usize, h as usize, 3, rgb.into_raw())
+}
+fn stats(path: &Path, opts: &Analysis) -> Result<Stats> {
+    let fields = summary_ocr::parse(&image::open(path)?.to_luma8(), opts.pack, opts.ocr)?;
+    let get = |key: &str| fields.get(key).copied().flatten();
+    let required = |key: &str| get(key).with_context(|| format!("missing summary field {key}"));
+    Ok(Stats {
+        placement: get("placement"),
+        kills: required("kills")?,
+        assists: required("assists")?,
+        participations: required("participations")?,
+        damage: required("damage")?,
+        survival_secs: required("survival_time")?,
+        rp_delta: get("rp_delta"),
+    })
+}
+pub fn analyze(store: &mut Store, mut game: Match, opts: &Analysis) -> Result<Review> {
+    ensure!(!game.id.is_empty(), "missing match ID");
+    let fps = opts.fps;
+    ensure!(
+        (4.0..=1000.).contains(&fps),
+        "event tracking requires 4–1000 fps"
+    );
+    let map = image::open(opts.map)?;
+    let side = (map.width() as f64 * opts.pack.map_width_fraction).round() as u32;
+    ensure!(
+        side >= 16 && side <= map.width().min(map.height()),
+        "invalid minimap scale"
+    );
+    let mut tracker = minimap::Tracker::new(&map.to_luma8());
+    let profile = apex_events::load_default_profile()?;
+    let detector = Detector::new(&profile, 1., None, None)?;
+    let mut events = EventTracker::new(&profile, None);
+    let tmp = tempfile::tempdir()?;
+    let mut path = Vec::new();
+    for (i, file) in frames(opts.input, fps, tmp.path())?.iter().enumerate() {
+        let img = image::open(file).with_context(|| file.display().to_string())?;
+        let rgb = img.to_rgb8();
+        events.feed(
+            i as f64 / fps,
+            detector.detect(
+                &hud(&rgb, profile.banner_roi)?,
+                &hud(&rgb, profile.spec_roi)?,
+            )?,
+        );
+        let tile =
+            layout::crop(&img.to_luma8(), opts.pack.minimap).context("invalid minimap ROI")?;
+        path.push(tracker.locate(&imageops::resize(&tile, side, side, Triangle)));
+    }
+    minimap::smooth(&mut path, side as f32 / 2.);
+    let ms = |i: usize| (i as f64 * 1000. / fps).round() as i64;
+    let duration = ms(path.len());
+    game.ended_at = Some(
+        game.started_at
+            .checked_add(duration)
+            .context("match time overflow")?,
+    );
+    game.pack_id = Some(opts.pack.season.clone());
+    game.video_path = opts
+        .input
+        .is_file()
+        .then(|| opts.input.display().to_string());
+    game.status = "complete".into();
+    let track_points: Vec<_> = path
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            p.map(|f| TrackPoint {
+                timestamp_ms: ms(i),
+                map_x: f.x.into(),
+                map_y: f.y.into(),
+                confidence: f.confidence.clamp(0., 1.).into(),
+            })
+        })
+        .collect();
+    let (raw, spec) = events.finish();
+    let mut combat_events = align::align(
+        &derive(&raw, &spec, &profile),
+        &track_points,
+        opts.window_ms,
+    );
+    for &t in &opts.deaths_ms {
+        ensure!((0..duration).contains(&t), "death outside match");
+        let (map_x, map_y) = align::position(&track_points, t, opts.window_ms).unzip();
+        combat_events.push(CombatEvent {
+            id: format!("death-{t}"),
+            timestamp_ms: t,
+            kind: "death".into(),
+            map_x,
+            map_y,
+            confidence: 1.,
+            counted: true,
+        });
+    }
+    combat_events.sort_by_key(|e| e.timestamp_ms);
+    let mut ring_zones = Vec::new();
+    for (i, &(t, file)) in opts.rings.iter().enumerate() {
+        ensure!(
+            (0..duration).contains(&t) && (i == 0 || t >= opts.rings[i - 1].0),
+            "invalid ring time"
+        );
+        let crop = image::open(file)?.to_rgb8();
+        ensure!(
+            crop.width() as u64 * map.height() as u64 == crop.height() as u64 * map.width() as u64,
+            "big map must match reference aspect ratio"
+        );
+        let scale = map.width() as f64 / crop.width() as f64;
+        let r = ring::detect(&crop).context("ring not detected")?;
+        ring_zones.push(RingZone {
+            round: i as i64 + 1,
+            timestamp_ms: t,
+            center_x: r.cx * scale,
+            center_y: r.cy * scale,
+            radius: r.radius * scale,
+            kind: "ring".into(),
+            confidence: r.confidence,
+        });
+    }
+    let review = Review {
+        game,
+        stats: opts.summary.map(|p| stats(p, opts)).transpose()?,
+        combat_events,
+        track_points,
+        ring_zones,
+    };
+    fs::create_dir_all(opts.out)?;
+    let staging = tempfile::tempdir_in(opts.out)?;
+    let json = "match_review.json";
+    let png = "trajectory_overlay.png";
+    fs::write(
+        staging.path().join(json),
+        serde_json::to_vec_pretty(&review)?,
+    )?;
+    if opts.overlay {
+        let mut canvas = map.to_rgb8();
+        minimap::overlay(&mut canvas, &path, &[]);
+        for e in review.combat_events.iter().filter(|e| e.counted) {
+            if let Some((x, y)) = e.map_x.zip(e.map_y) {
+                minimap::overlay(
+                    &mut canvas,
+                    &[Some(minimap::Fix {
+                        x: x as f32,
+                        y: y as f32,
+                        confidence: e.confidence as f32,
+                    })],
+                    &[0],
+                );
+            }
+        }
+        canvas.save(staging.path().join(png))?;
+    }
+    store.save(&review)?;
+    for name in [json, png]
+        .into_iter()
+        .take(if opts.overlay { 2 } else { 1 })
+    {
+        fs::rename(staging.path().join(name), opts.out.join(name))
+            .context("match saved but export failed")?;
+    }
+    Ok(review)
+}
