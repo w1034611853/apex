@@ -88,3 +88,46 @@ pub fn detect(img: &RgbImage) -> Option<Ring> {
     }
     best
 }
+
+/// Require a square viewport with a sustained contrast step on both sides.
+pub fn is_big_map_frame(img: &RgbImage, layout: &crate::layout::Pack) -> bool {
+    let Some((x, y, w, h)) = crate::layout::bounds(img.width(), img.height(), layout.big_map)
+    else {
+        return false;
+    };
+    let d = (w / 50).max(1);
+    if w < 32 || w.abs_diff(h) > 1 || x < d || x + w + d > img.width() {
+        return false;
+    }
+    let light = |u, v| img.get_pixel(u, v).0.iter().map(|&c| c as i32).sum::<i32>() / 3;
+    [(x - d, x + d), (x + w + d - 1, x + w - d - 1)]
+        .iter()
+        .all(|&(outer, inner)| {
+            (1..32)
+                .filter(|i| {
+                    let v = y + h * i / 32;
+                    let bg = light(outer, v);
+                    bg < 85 && light(inner, v) > bg + 20
+                })
+                .count()
+                >= 20
+        })
+}
+
+#[test]
+fn map_edges() {
+    let mut img = RgbImage::new(640, 360);
+    let pack = crate::layout::Pack::default();
+    assert!(!is_big_map_frame(&img, &pack));
+    image::imageops::replace(
+        &mut img,
+        &RgbImage::from_pixel(324, 324, image::Rgb([100; 3])),
+        158,
+        18,
+    );
+    assert!(is_big_map_frame(&img, &pack));
+    assert!(!is_big_map_frame(
+        &RgbImage::from_pixel(640, 360, image::Rgb([100; 3])),
+        &pack
+    ));
+}

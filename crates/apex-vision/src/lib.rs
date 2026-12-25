@@ -1,3 +1,4 @@
+pub mod death;
 pub mod layout;
 pub mod minimap;
 pub mod ring;
