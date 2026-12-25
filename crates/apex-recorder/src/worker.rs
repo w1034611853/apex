@@ -173,7 +173,7 @@ fn run(c: &RecorderConfig, job: CompletedRecording, gate: &Gate) -> Result<Strin
         fps: 4.,
         window_ms: 1000,
         summary: job.summary.as_deref(),
-        ocr: &apex_vision::summary_ocr::Tesseract,
+        ocr: &apex_vision::summary_ocr::default_ocr_backend(),
         rings: vec![],
         deaths_ms: vec![],
         out: &out,

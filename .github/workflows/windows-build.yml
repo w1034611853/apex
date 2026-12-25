@@ -41,16 +41,14 @@ jobs:
       - run: cargo test -p apex-recorder -p apex-store -p apex-pipeline
       - run: npm ci && npx tauri build --bundles nsis
         working-directory: apps/desktop
-      # Test builds only. Until tao/muda are patched, SendInput may appear.
-      # Keep every finding visible and never treat this as release approval.
-      - name: Audit PE imports (advisory for test builds)
-        continue-on-error: true
+      - name: Audit PE imports
+        continue-on-error: false
         run: |
           python -u scripts/check-pe-imports.py --list "$env:RELEASE_DIR/apex-desktop.exe" 2>&1 |
             Tee-Object -FilePath pe-audit.txt
           $code = $LASTEXITCODE
           if ($code -ne 0) {
-            Write-Output "::warning::PE audit failed (exit $code). Review pe-audit.txt before testing."
+            Write-Output "::error::PE audit failed (exit $code). Review pe-audit.txt before testing."
           }
           exit $code
       - uses: actions/upload-artifact@v4

@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod media;
 use apex_store::{Filter, HeatPoint, Match, Review, Stats, Store};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
@@ -168,7 +169,7 @@ async fn analyze_match(app: AppHandle, req: Request) -> Result<String> {
                     fps: req.fps,
                     window_ms: 2000,
                     summary: req.summary.filter(|p| !p.as_os_str().is_empty()).as_deref(),
-                    ocr: &apex_vision::summary_ocr::Tesseract,
+                    ocr: &apex_vision::summary_ocr::default_ocr_backend(),
                     rings: vec![],
                     deaths_ms: vec![],
                     out: &dir.join(&id),
@@ -241,6 +242,12 @@ fn add_bookmark(recorder: Recorder<'_>, label: String) -> Result<()> {
 }
 fn main() {
     tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("apexmedia", |ctx, request, responder| {
+            let scope = ctx.app_handle().asset_protocol_scope();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(media::serve(request, |path| scope.is_allowed(path)))
+            });
+        })
         .manage(RecorderController::default())
         .invoke_handler(tauri::generate_handler![
             get_recorder_status,

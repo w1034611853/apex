@@ -139,3 +139,67 @@ pub fn parse(
         })
         .collect()
 }
+
+pub struct AutoOcrBackend;
+pub fn default_ocr_backend() -> AutoOcrBackend {
+    AutoOcrBackend
+}
+
+impl OcrBackend for AutoOcrBackend {
+    fn read(&self, img: &GrayImage) -> io::Result<String> {
+        #[cfg(windows)]
+        if let Ok(text) = WindowsOcrBackend.read(img) {
+            if !text.is_empty() {
+                return Ok(text);
+            }
+        }
+        match Tesseract.read(img) {
+            Ok(text) if !text.is_empty() => Ok(text),
+            _ => Templates.read(img),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub struct WindowsOcrBackend;
+
+#[cfg(windows)]
+impl OcrBackend for WindowsOcrBackend {
+    fn read(&self, img: &GrayImage) -> io::Result<String> {
+        use windows::{
+            Globalization::Language,
+            Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
+            Media::Ocr::OcrEngine,
+            Security::Cryptography::CryptographicBuffer,
+        };
+        // crop() has already converted the source frame to tightly packed grayscale.
+        let buffer =
+            CryptographicBuffer::CreateFromByteArray(img.as_raw()).map_err(io::Error::other)?;
+        let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
+            &buffer,
+            BitmapPixelFormat::Gray8,
+            img.width() as i32,
+            img.height() as i32,
+        )
+        .map_err(io::Error::other)?;
+        for tag in ["en-US", "zh-Hans", "zh-Hant"] {
+            let Ok(lang) = Language::CreateLanguage(&tag.into()) else {
+                continue;
+            };
+            let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang) else {
+                continue;
+            };
+            let result = engine
+                .RecognizeAsync(&bitmap)
+                .and_then(|op| op.join())
+                .and_then(|r| r.Text());
+            if let Ok(text) = result {
+                let value: String = text.to_string().split_whitespace().collect();
+                if !value.is_empty() {
+                    return Ok(value.replace('：', ":"));
+                }
+            }
+        }
+        Err(io::Error::other("No usable Windows OCR result"))
+    }
+}

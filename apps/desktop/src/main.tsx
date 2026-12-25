@@ -398,7 +398,7 @@ function Replay({ r }: { r: Review }) {
         {path && !broken && (
           <video
             ref={video}
-            src={convertFileSrc(path)}
+            src={"__TAURI_INTERNALS__" in window ? convertFileSrc(path, "apexmedia") : path}
             onTimeUpdate={(e) => time(e.currentTarget.currentTime * 1000)}
             onEnded={() => play(false)}
             onError={() => {
