@@ -95,12 +95,7 @@ impl Drop for Queue {
 // A bounded OS pipe backpressures ffmpeg when analysis is parked. Split PNG
 // chunks by length, since arbitrary compressed bytes may contain an IEND tag.
 fn decode(input: &Path, out: &Path, gate: &Gate) -> Result<()> {
-    #[cfg(windows)]
-    let mut cmd = replayed_media::binaries::sidecar_command(
-        replayed_media::binaries::FfmpegBinaries::discover(None)?.ffmpeg,
-    );
-    #[cfg(not(windows))]
-    let mut cmd = std::process::Command::new("ffmpeg");
+    let mut cmd = replayed_media::binaries::ffmpeg_command()?;
     let mut child = cmd
         .args(["-nostdin", "-v", "error", "-i"])
         .arg(input)

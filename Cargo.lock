@@ -93,6 +93,7 @@ dependencies = [
  "apex-store",
  "apex-vision",
  "image",
+ "replayed-media",
  "serde_json",
  "tempfile",
 ]

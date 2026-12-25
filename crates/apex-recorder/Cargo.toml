@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+replayed-media.workspace = true
 apex-events = { path = "../apex-events" }
 apex-store = { path = "../apex-store" }
 apex-vision = { path = "../apex-vision" }
@@ -18,4 +19,3 @@ replayed-replay = {path="../replay"}
 [target.'cfg(windows)'.dependencies]
 replayed-capture = {path="../capture"}
 replayed-encoder = {path="../encoder"}
-replayed-media.workspace = true

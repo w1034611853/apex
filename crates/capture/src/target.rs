@@ -268,3 +268,44 @@ mod tests {
         assert!(indexed_displays(&[]).is_empty());
     }
 }
+
+#[cfg(any(windows, test))]
+pub(crate) fn apex_pid<'a>(list: &str, windows: &'a [(u32, String)]) -> Option<(u32, &'a str)> {
+    let owners = list
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(',').map(|s| s.trim_matches('"'));
+            let name = fields.next()?;
+            if !["r5apex_dx12.exe", "r5apex.exe", "r5apex_dx12", "r5apex"]
+                .iter()
+                .any(|alias| name.eq_ignore_ascii_case(alias))
+            {
+                return None;
+            }
+            fields.next()?.parse::<u32>().ok()
+        })
+        .collect::<Vec<_>>();
+    let mut visible = windows.iter().filter(|(pid, _)| *pid != 0);
+    visible
+        .clone()
+        .find(|(pid, _)| owners.contains(pid))
+        .or_else(|| visible.find(|(_, title)| title.eq_ignore_ascii_case("Apex Legends")))
+        .map(|(pid, title)| (*pid, title.as_str()))
+}
+
+#[test]
+fn apex_matches_process_before_exact_title() {
+    let windows = [
+        (0, "Apex Legends".into()),
+        (2, "APEX legends".into()),
+        (3, "Game".into()),
+    ];
+    for alias in ["R5APEX_DX12.EXE", "r5apex.exe", "R5APEX", "r5apex_dx12"] {
+        assert_eq!(
+            apex_pid(&format!(r#""{alias}","3","Console""#), &windows),
+            Some((3, "Game"))
+        );
+    }
+    assert_eq!(apex_pid("", &windows), Some((2, "APEX legends")));
+    assert_eq!(apex_pid("", &[(4, "Apex Legends - browser".into())]), None);
+}

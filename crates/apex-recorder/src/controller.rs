@@ -39,10 +39,11 @@ pub fn probe_capabilities() -> Result<Diagnostics> {
     #[cfg(not(windows))]
     Ok(Diagnostics {
         os: std::env::consts::OS.into(),
-        ffmpeg_available: std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .is_ok_and(|o| o.status.success()),
+        ffmpeg_available: replayed_media::binaries::ffmpeg_command().is_ok_and(|mut cmd| {
+            cmd.arg("-version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }),
         ..Default::default()
     })
 }
@@ -261,7 +262,7 @@ fn record(c: &RecorderConfig, s: &Shared) -> Result<()> {
     if auto {
         return Ok(());
     }
-    let status = std::process::Command::new("ffmpeg")
+    let status = replayed_media::binaries::ffmpeg_command()?
         .args([
             "-nostdin",
             "-v",

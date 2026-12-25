@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "tools/ffmpeg.exe": "ffmpeg.exe",
+      "tools/ffprobe.exe": "ffprobe.exe"
+    }
+  }
+}

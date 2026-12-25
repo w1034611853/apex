@@ -1770,30 +1770,26 @@ fn window_pid(hwnd: HWND) -> u32 {
 /// Query process metadata only. Match the PID again when WGC opens or recovers.
 pub fn apex_window() -> Result<Option<(CaptureTarget, u32)>> {
     use std::os::windows::process::CommandExt;
-    let output = std::path::PathBuf::from(std::env::var_os("SystemRoot").context("SystemRoot")?)
-        .join("System32/tasklist.exe");
-    let list = std::process::Command::new(output)
-        .creation_flags(0x08000000)
-        .args(["/FI", "IMAGENAME eq r5apex.exe", "/FO", "CSV", "/NH"])
-        .output()?;
-    anyhow::ensure!(list.status.success(), "tasklist failed");
-    let windows = visible_windows();
-    for line in String::from_utf8_lossy(&list.stdout).lines() {
-        let mut fields = line.split(',').map(|s| s.trim_matches('"'));
-        if !fields
-            .next()
-            .is_some_and(|s| s.eq_ignore_ascii_case("r5apex.exe"))
-        {
-            continue;
-        }
-        let Some(pid) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        if let Some((_, title)) = windows.iter().find(|(h, _)| window_pid(*h) == pid) {
-            return Ok(Some((CaptureTarget::from_config(0, title), pid)));
-        }
-    }
-    Ok(None)
+    let list = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .and_then(|root| {
+            std::process::Command::new(root.join("System32/tasklist.exe"))
+                .creation_flags(0x08000000)
+                .args(["/FO", "CSV", "/NH"])
+                .output()
+                .ok()
+        })
+        .filter(|output| output.status.success())
+        .map(|output| output.stdout)
+        .unwrap_or_default();
+    let windows = visible_windows()
+        .into_iter()
+        .map(|(hwnd, title)| (window_pid(hwnd), title))
+        .collect::<Vec<_>>();
+    Ok(
+        crate::target::apex_pid(&String::from_utf8_lossy(&list), &windows)
+            .map(|(pid, title)| (CaptureTarget::from_config(0, title), pid)),
+    )
 }
 
 /// Sample a WGC BGRA surface on the scene consumer. Never map the encoder input itself.

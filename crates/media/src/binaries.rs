@@ -216,11 +216,23 @@ impl FfmpegBinaries {
         })
     }
 
-    /// Resolve binaries: an explicit directory, then beside the executable, then an installed
-    /// bundle's resources, then a checkout's `binaries/`, then `PATH`.
+    /// Resolve a pair from an explicit directory or the first complete installation
+    /// in [`ffmpeg_candidates`], keeping ffprobe beside ffmpeg.
     pub fn discover(explicit: Option<PathBuf>) -> Result<Self> {
-        let candidates = search_candidates(&exe_dir(), which_dir("ffmpeg"));
-        Self::discover_from(explicit, &candidates)
+        if explicit.is_some() {
+            return Self::discover_from(explicit, &[]);
+        }
+        let files = ffmpeg_candidates(&exe_dir(), std::env::var_os("PATH").as_deref());
+        for ffmpeg in &files {
+            let ffprobe = ffmpeg.with_file_name(exe("ffprobe"));
+            if ffmpeg.is_file() && ffprobe.is_file() {
+                return Ok(Self {
+                    ffmpeg: ffmpeg.clone(),
+                    ffprobe,
+                });
+            }
+        }
+        bail!("ffmpeg and ffprobe pair not found. Searched: {files:?}")
     }
 
     /// Testable core: `candidates` is the list of directories searched. It avoids panics so the
@@ -272,6 +284,46 @@ fn exe(stem: &str) -> String {
     }
 }
 
+/// Resolve a standalone tool for analysis, which does not require ffprobe.
+pub fn ffmpeg_command() -> Result<Command> {
+    let path = ffmpeg_candidates(&exe_dir(), std::env::var_os("PATH").as_deref())
+        .into_iter()
+        .find(|p| p.is_file())
+        .context("ffmpeg not found")?;
+    Ok(sidecar_command(path))
+}
+
+/// Ordered executable paths shared by standalone and paired discovery.
+pub fn ffmpeg_candidates(root: &Path, path: Option<&OsStr>) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for key in ["APEX_FFMPEG", "FFMPEG_PATH"] {
+        if let Some(value) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(value);
+            files.push(if p.is_dir() { p.join(exe("ffmpeg")) } else { p });
+        }
+    }
+    let mut dirs = vec![root.to_owned(), root.join("bin"), root.join("resources")];
+    dirs.extend(search_candidates(root, None));
+    if let Some(path) = path {
+        dirs.extend(std::env::split_paths(path).filter(|p| !p.as_os_str().is_empty()));
+    }
+    #[cfg(windows)]
+    for (key, suffix) in [
+        ("LOCALAPPDATA", "Microsoft/WinGet/Links"),
+        ("SCOOP", "shims"),
+        ("USERPROFILE", "scoop/shims"),
+        ("ChocolateyInstall", "bin"),
+        ("ProgramData", "chocolatey/bin"),
+    ] {
+        if let Some(base) = std::env::var_os(key) {
+            dirs.push(PathBuf::from(base).join(suffix));
+        }
+    }
+    files.extend(dirs.into_iter().map(|dir| dir.join(exe("ffmpeg"))));
+    files
+}
+
+#[cfg(test)]
 /// Directory containing `ffmpeg` on `PATH`, if any.
 fn which_dir(binary: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;

@@ -23,7 +23,7 @@ pub struct RecorderConfig {
 impl Default for RecorderConfig {
     fn default() -> Self {
         Self {
-            target_process: "r5apex.exe".into(),
+            target_process: "r5apex_dx12.exe".into(),
             mode: RecordingMode::PerMatch,
             output_dir: "recordings".into(),
             db_path: "matches.sqlite".into(),
@@ -51,5 +51,30 @@ impl PlatformCapabilities {
             offline_only: !cfg!(windows),
             zero_copy_wgc_mft: available,
         }
+    }
+}
+
+#[test]
+fn ffmpeg_search_order() {
+    use replayed_media::binaries::ffmpeg_candidates;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let path = root.join("tools");
+    let candidates = ffmpeg_candidates(root, Some(path.as_os_str()));
+    for dir in [
+        path,
+        root.join("resources"),
+        root.join("bin"),
+        root.to_owned(),
+    ] {
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&file, b"stub").unwrap();
+        assert_eq!(
+            candidates
+                .iter()
+                .find(|p| p.starts_with(root) && p.is_file()),
+            Some(&file)
+        );
     }
 }

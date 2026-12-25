@@ -14,7 +14,6 @@ use image::{
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 pub struct Analysis<'a> {
@@ -35,7 +34,7 @@ pub fn frames(input: &Path, fps: f64, tmp: &Path) -> Result<Vec<PathBuf>> {
     let dir = if input.is_dir() {
         input
     } else {
-        let status = Command::new("ffmpeg")
+        let status = replayed_media::binaries::ffmpeg_command()?
             .args(["-nostdin", "-v", "error", "-i"])
             .arg(input)
             .args(["-vf", &format!("fps={fps}")])

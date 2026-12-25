@@ -657,7 +657,7 @@ function RecorderPanel({
       <Space direction="vertical" size="middle" style={{ width: "100%" }}>
         <Space wrap>
           <Tag color={s.apex_running ? "green" : "default"}>
-            r5apex.exe · {s.apex_running ? "已检测" : "未检测"}
+            Apex · {s.apex_running ? "已检测" : "未检测"}
           </Tag>
           <Tag color={s.zero_copy_supported ? "cyan" : "default"}>
             硬件编码 · {s.detected_encoders.join(" / ") || "未检测"}

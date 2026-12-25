@@ -39,11 +39,33 @@ jobs:
             .
             apps/desktop/src-tauri
       - run: cargo test -p apex-recorder -p apex-store -p apex-pipeline
-      - run: npm ci && npx tauri build --bundles nsis
+      - name: Stage verified static Windows FFmpeg tools
+        shell: pwsh
+        run: |
+          $release = Invoke-RestMethod https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest
+          $asset = $release.assets | Where-Object name -eq 'ffmpeg-master-latest-win64-gpl.zip'
+          if ($asset.digest -notmatch '^sha256:[a-f0-9]{64}$') { throw 'Missing FFmpeg checksum' }
+          $zip = Join-Path $env:RUNNER_TEMP ffmpeg.zip
+          Invoke-WebRequest $asset.browser_download_url -OutFile $zip
+          if ("sha256:$((Get-FileHash $zip -Algorithm SHA256).Hash)" -ne $asset.digest) {
+            throw 'FFmpeg checksum mismatch'
+          }
+          $dest = Join-Path $env:RUNNER_TEMP ffmpeg
+          Expand-Archive $zip -DestinationPath $dest
+          $tools = New-Item -ItemType Directory -Path apps/desktop/src-tauri/tools -Force
+          foreach ($tool in 'ffmpeg.exe', 'ffprobe.exe') {
+            Copy-Item "$dest/*/bin/$tool" $tools.FullName
+            & "$tools/$tool" -version
+            if ($LASTEXITCODE -ne 0) { throw "$tool failed" }
+          }
+      - run: npm ci && npx tauri build --bundles nsis --config src-tauri/ffmpeg.conf.json
         working-directory: apps/desktop
       - name: Audit PE imports
         continue-on-error: false
         run: |
+          foreach ($tool in 'ffmpeg.exe', 'ffprobe.exe') {
+            if (!(Test-Path "$env:RELEASE_DIR/$tool")) { throw "Missing bundled $tool" }
+          }
           python -u scripts/check-pe-imports.py --list "$env:RELEASE_DIR/apex-desktop.exe" 2>&1 |
             Tee-Object -FilePath pe-audit.txt
           $code = $LASTEXITCODE
@@ -54,7 +76,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: windows-desktop
-          path: ${{ env.RELEASE_DIR }}/apex-desktop.exe
+          path: |
+            ${{ env.RELEASE_DIR }}/apex-desktop.exe
+            ${{ env.RELEASE_DIR }}/ffmpeg.exe
+            ${{ env.RELEASE_DIR }}/ffprobe.exe
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
