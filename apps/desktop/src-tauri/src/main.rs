@@ -1,0 +1,207 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+use apex_store::{Filter, HeatPoint, Match, Review, Stats, Store};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, path::PathBuf};
+use tauri::{AppHandle, Manager};
+type Result<T> = std::result::Result<T, String>;
+fn run<T>(app: &AppHandle, f: impl FnOnce(&mut Store, PathBuf) -> anyhow::Result<T>) -> Result<T> {
+    (|| -> anyhow::Result<T> {
+        let dir = app.path().app_local_data_dir()?;
+        std::fs::create_dir_all(&dir)?;
+        f(&mut Store::open(dir.join("review.sqlite"))?, dir)
+    })()
+    .map_err(|e| format!("{e:#}"))
+}
+#[derive(Deserialize, Default)]
+struct Query {
+    map_name: Option<String>,
+    legend: Option<String>,
+    mode: Option<String>,
+}
+#[derive(Serialize)]
+struct Row {
+    game: Match,
+    stats: Option<Stats>,
+    deaths: usize,
+}
+#[tauri::command]
+fn list_matches(app: AppHandle, filter: Option<Query>) -> Result<Vec<Row>> {
+    let q = filter.unwrap_or_default();
+    run(&app, |db, _| {
+        db.list(Filter {
+            map_name: q.map_name.as_deref(),
+            legend: q.legend.as_deref(),
+            mode: q.mode.as_deref(),
+        })?
+        .into_iter()
+        .map(|game| {
+            let deaths = db
+                .review(&game.id)?
+                .unwrap_or_default()
+                .combat_events
+                .iter()
+                .filter(|e| e.counted && e.kind == "death")
+                .count();
+            Ok(Row {
+                stats: db.stats(&game.id)?,
+                game,
+                deaths,
+            })
+        })
+        .collect()
+    })
+}
+#[tauri::command]
+fn get_stats_overview(app: AppHandle) -> Result<serde_json::Value> {
+    let rows = list_matches(app, None)?;
+    let (mut legends, mut maps) = (BTreeMap::new(), BTreeMap::new());
+    let (mut kills, mut deaths, mut wins, mut damage, mut rp, mut n, mut ranked) =
+        (0, 0, 0, 0, 0, 0, 0);
+    for r in &rows {
+        *legends.entry(&r.game.legend).or_insert(0) += 1;
+        *maps.entry(&r.game.map_name).or_insert(0) += 1;
+        if let Some(s) = &r.stats {
+            n += 1;
+            kills += s.kills;
+            damage += s.damage;
+            rp += s.rp_delta.unwrap_or_default();
+            if let Some(p) = s.placement {
+                ranked += 1;
+                wins += i64::from(p == 1);
+            }
+            deaths += r
+                .deaths
+                .max(usize::from(s.placement.is_some_and(|p| p > 1)));
+        }
+    }
+    Ok(
+        serde_json::json!({"total":rows.len(),"kd":kills as f64/deaths.max(1) as f64,"damage":damage as f64/n.max(1) as f64,"win":100.*wins as f64/ranked.max(1) as f64,"rp":rp,"legends":legends,"maps":maps}),
+    )
+}
+#[tauri::command]
+fn get_match_review(app: AppHandle, match_id: String) -> Result<Review> {
+    run(&app, |db, _| {
+        let r = db
+            .review(&match_id)?
+            .ok_or_else(|| anyhow::anyhow!("未找到对局"))?;
+        if let Some(path) = &r.game.video_path {
+            app.asset_protocol_scope().allow_file(path)?;
+        }
+        Ok(r)
+    })
+}
+#[tauri::command]
+fn get_heatmap(
+    app: AppHandle,
+    map_name: String,
+    kind_filter: Option<String>,
+) -> Result<Vec<HeatPoint>> {
+    run(&app, |db, _| {
+        let mut pts = db.heatmap(&map_name)?;
+        for game in db.list(Filter {
+            map_name: Some(&map_name),
+            ..Default::default()
+        })? {
+            if let Some(p) = db
+                .review(&game.id)?
+                .and_then(|r| r.track_points.into_iter().next())
+            {
+                pts.push(HeatPoint {
+                    kind: "drop".into(),
+                    map_x: p.map_x,
+                    map_y: p.map_y,
+                    count: 1,
+                });
+            }
+        }
+        pts.retain(|p| {
+            kind_filter
+                .as_ref()
+                .is_none_or(|k| k == "all" || k == &p.kind || (k == "elim" && p.kind == "kill"))
+        });
+        Ok(pts)
+    })
+}
+#[tauri::command]
+fn seed_demo_data(app: AppHandle) -> Result<()> {
+    run(&app, |db, _| {
+        for r in serde_json::from_str::<Vec<Review>>(include_str!("../../src/demo.json"))? {
+            db.save(&r)?;
+        }
+        Ok(())
+    })
+}
+#[derive(Deserialize)]
+struct Request {
+    input: PathBuf,
+    map: PathBuf,
+    pack: PathBuf,
+    map_name: String,
+    legend: String,
+    summary: Option<PathBuf>,
+    fps: f64,
+}
+#[tauri::command]
+async fn analyze_match(app: AppHandle, req: Request) -> Result<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run(&app, |db, dir| {
+            let pack = serde_json::from_slice(&std::fs::read(req.pack)?)?;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+            let id = format!("local-{}", now.as_nanos());
+            let game = Match {
+                id: id.clone(),
+                started_at: now.as_millis() as i64,
+                map_name: req.map_name,
+                legend: req.legend,
+                mode: "Ranked".into(),
+                ..Default::default()
+            };
+            let (w, h) = image::image_dimensions(&req.map)?;
+            let input = req.input.canonicalize()?;
+            let mut r = apex_pipeline::analyze(
+                &mut Store::open(":memory:")?,
+                game,
+                &apex_pipeline::Analysis {
+                    input: &input,
+                    map: &req.map,
+                    pack: &pack,
+                    fps: req.fps,
+                    window_ms: 2000,
+                    summary: req.summary.filter(|p| !p.as_os_str().is_empty()).as_deref(),
+                    ocr: &apex_vision::summary_ocr::Tesseract,
+                    rings: vec![],
+                    deaths_ms: vec![],
+                    out: &dir.join(&id),
+                    overlay: false,
+                },
+            )?;
+            // Desktop coordinates use a common 1000-unit grid. Keep the exported JSON in source pixels.
+            let scale = 1000. / w.max(h) as f64;
+            for p in &mut r.track_points {
+                p.map_x *= scale;
+                p.map_y *= scale;
+            }
+            for e in &mut r.combat_events {
+                e.map_x = e.map_x.map(|x| x * scale);
+                e.map_y = e.map_y.map(|y| y * scale);
+            }
+            db.save(&r)?;
+            Ok(id)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+fn main() {
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            list_matches,
+            get_stats_overview,
+            get_match_review,
+            get_heatmap,
+            seed_demo_data,
+            analyze_match
+        ])
+        .run(tauri::generate_context!())
+        .expect("launch desktop")
+}

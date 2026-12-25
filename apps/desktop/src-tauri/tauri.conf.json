@@ -1,0 +1,15 @@
+{
+  "productName": "Apex Replay",
+  "identifier": "local.apex.replay",
+  "build": {
+    "frontendDist": "../dist",
+    "devUrl": "http://localhost:5173",
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build"
+  },
+  "app": {
+    "windows": [{ "title": "Apex Replay", "width": 1360, "height": 900 }],
+    "security": { "assetProtocol": { "enable": true, "scope": [] } }
+  },
+  "bundle": { "icon": ["icon.png"] }
+}

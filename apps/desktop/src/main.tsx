@@ -1,0 +1,730 @@
+import { useState, useEffect, useRef, ReactNode } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  Layout,
+  Menu,
+  ConfigProvider,
+  theme,
+  Table,
+  Card,
+  Statistic,
+  Progress,
+  Button,
+  Space,
+  Tag,
+  Empty,
+  Select,
+  Segmented,
+  Slider,
+  Checkbox,
+  Form,
+  Input,
+  InputNumber,
+  Alert,
+  message,
+  Tooltip,
+  Typography,
+} from "antd";
+import {
+  Activity,
+  Target,
+  MapPinned,
+  FolderInput,
+  Play,
+  Pause,
+  ShieldCheck,
+  ChevronsUp,
+} from "lucide-react";
+import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import {
+  aggregate,
+  desktop,
+  list,
+  review,
+  heat,
+  position,
+  seek,
+  Row,
+  Review,
+  Hit,
+  Heat,
+} from "./data";
+import "./style.css";
+const options = (values: string[]) =>
+  values.map((value) => ({ value, label: value }));
+const signed = (n: number) => (n > 0 ? "+" + n : String(n));
+const clock = (ms: number) =>
+  [Math.floor(ms / 60000), Math.floor(ms / 1000) % 60]
+    .map((n) => String(n).padStart(2, "0"))
+    .join(":");
+const pages = ["战绩总览", "战术复盘工作台", "多局热力图", "导入与录制"];
+const fail = (e: unknown) => message.error(String(e));
+function Trend({ rows }: { rows: Row[] }) {
+  let sum = 0;
+  const rp = rows
+    .slice()
+    .reverse()
+    .flatMap((r) =>
+      r.stats?.rp_delta != null ? [(sum += r.stats.rp_delta)] : [],
+    );
+  if (!rp.length) return <Empty />;
+  const max = Math.max(1, ...rp),
+    min = Math.min(0, ...rp);
+  const dots = [0, ...rp].map((v, i) => ({
+    x: 35 + (i * 530) / rp.length,
+    y: 150 - (115 * (v - min)) / (max - min),
+    v,
+  }));
+  const path = dots.map((p) => p.x + "," + p.y).join(" ");
+  return (
+    <svg viewBox="0 0 600 185" width="100%">
+      <defs>
+        <linearGradient id="fill" x2="0" y2="1">
+          <stop stopColor="#ff4545" stopOpacity=".4" />
+          <stop offset="1" stopColor="#ff4545" stopOpacity="0" />
+        </linearGradient>
+      </defs>
+      {[35, 73, 111, 150].map((y) => (
+        <path
+          key={y}
+          stroke="#303541"
+          strokeDasharray="4 5"
+          d={"M35 " + y + "H565"}
+        />
+      ))}
+      <polygon points={"35,160 " + path + " 565,160"} fill="url(#fill)" />
+      <polyline points={path} fill="none" stroke="#ff5151" strokeWidth="3" />
+      {dots.map(({ x, y, v }, i) => (
+        <g key={i}>
+          <circle cx={x} cy={y} r="4" fill="white">
+            <title>{v} RP</title>
+          </circle>
+          {(i % Math.ceil(dots.length / 8) === 0 || i === rp.length) && (
+            <text x={x} y={y - 12} fill="white" textAnchor="middle">
+              {signed(v)}
+            </text>
+          )}
+        </g>
+      ))}
+    </svg>
+  );
+}
+function Overview({ rows, open }: { rows: Row[]; open: (id: string) => void }) {
+  const a = aggregate(rows);
+  const valid = rows.some((r) => r.stats),
+    rated = rows.some((r) => r.stats?.placement != null);
+  const [group, set] = useState("传奇");
+  return (
+    <>
+      <div className="metrics">
+        {Object.entries({
+          总场次: a.total,
+          吃鸡率: rated ? a.win.toFixed(1) + "%" : "—",
+          场均伤害: valid ? Math.round(a.damage) : "—",
+          "K/D": valid ? a.kd.toFixed(2) : "—",
+          排位分净变化: rows.some((r) => r.stats?.rp_delta != null)
+            ? signed(a.rp)
+            : "—",
+        }).map(([title, value]) => (
+          <Card key={title}>
+            <Statistic title={title} value={value} formatter={() => value} />
+          </Card>
+        ))}
+      </div>
+      <div className="split">
+        <Card title="累计 RP 趋势">
+          <Trend rows={rows} />
+        </Card>
+        <Card
+          title="对局分布"
+          extra={
+            <Segmented
+              options={["传奇", "地图"]}
+              value={group}
+              onChange={set}
+            />
+          }
+        >
+          {Object.entries(group === "传奇" ? a.legends : a.maps)
+            .sort((a, b) => b[1] - a[1])
+            .map(([name, n]) => (
+              <div key={name}>
+                {name}
+                <span style={{ float: "right" }}>{n} 场</span>
+                <Progress
+                  percent={(100 * n) / a.total}
+                  size="small"
+                  showInfo={false}
+                />
+              </div>
+            ))}
+        </Card>
+      </div>
+      <Card
+        title="对局历史"
+        extra={
+          <Typography.Text type="secondary">点击对局进入复盘 ↗</Typography.Text>
+        }
+      >
+        <Table<Row>
+          rowKey={(r) => r.game.id}
+          dataSource={rows}
+          pagination={{ pageSize: 8, hideOnSinglePage: true }}
+          scroll={{ x: 680 }}
+          onRow={(r) => ({
+            onClick: () => open(r.game.id),
+            style: { cursor: "pointer" },
+          })}
+          columns={[
+            {
+              title: "时间",
+              render: (_, r) =>
+                new Date(r.game.started_at).toLocaleString("zh-CN"),
+            },
+            ...(["map_name", "legend"] as const).map((key, i) => ({
+              title: i ? "传奇" : "地图",
+              dataIndex: ["game", key],
+              filters: Object.keys(i ? a.legends : a.maps).map((value) => ({
+                value,
+                text: value,
+              })),
+              onFilter: (v: unknown, r: Row) => r.game[key] === v,
+            })),
+            {
+              title: "排名",
+              render: (_, r) => (
+                <Tag color={r.stats?.placement === 1 ? "gold" : undefined}>
+                  {r.stats?.placement ? "#" + r.stats.placement : "—"}
+                </Tag>
+              ),
+            },
+            {
+              title: "击杀 / 助攻",
+              render: (_, r) =>
+                r.stats ? r.stats.kills + " / " + r.stats.assists : "—",
+            },
+            { title: "伤害", render: (_, r) => r.stats?.damage ?? "—" },
+            {
+              title: "RP",
+              render: (_, r) =>
+                r.stats?.rp_delta == null ? (
+                  "—"
+                ) : (
+                  <b
+                    style={{
+                      color: r.stats.rp_delta >= 0 ? "#65dfbc" : "#ff6868",
+                    }}
+                  >
+                    {signed(r.stats.rp_delta)}
+                  </b>
+                ),
+            },
+          ]}
+        />
+      </Card>
+    </>
+  );
+}
+const pois: Record<string, string[]> = {
+  "World's Edge": ["Skyhook", "Fragment", "Lava Siphon"],
+  "Storm Point": ["North Pad", "Cascade Falls", "Barometer"],
+  "Broken Moon": ["The Core", "Terraformer", "The Divide"],
+  "E-District": ["Resort", "City Hall", "Stadium"],
+};
+function Grid({ name, children }: { name: string; children: ReactNode }) {
+  return (
+    <div className="grid">
+      <svg viewBox="0 0 1000 1000">
+        {Array.from({ length: 10 }, (_, i) => (
+          <text key={i} x={40 + i * 100} y={32} fill="#79899c" fontSize={22}>
+            {String.fromCharCode(65 + i)}
+          </text>
+        ))}
+        {(pois[name] ?? []).map((p, i) => (
+          <text
+            key={p}
+            x={[90, 465, 630][i]}
+            y={220 + 287 * i}
+            fontSize="27"
+            fill="#8798ab"
+          >
+            {p}
+          </text>
+        ))}
+      </svg>
+      {children}
+    </div>
+  );
+}
+const colors: Record<string, string> = {
+  knock: "#ffc34e",
+  elim: "#ff5353",
+  kill: "#ff5353",
+  assist: "#59ddc3",
+  death: "#b994ff",
+};
+const label: Record<string, string> = {
+  knock: "击倒",
+  elim: "淘汰",
+  kill: "淘汰",
+  assist: "助攻",
+  death: "阵亡",
+};
+function Replay({ r }: { r: Review }) {
+  const [t, time] = useState(0),
+    [playing, play] = useState(false),
+    [speed, rate] = useState(1),
+    [active, select] = useState(""),
+    [rings, toggle] = useState([1, 2, 3, 4]),
+    [broken, error] = useState(false);
+  const video = useRef<HTMLVideoElement>(null);
+  const path = r.game.video_path;
+  const duration = Math.max(
+    1,
+    (r.game.ended_at ?? r.game.started_at) - r.game.started_at,
+  );
+  useEffect(() => {
+    const v = video.current;
+    if (v) {
+      v.playbackRate = speed;
+      if (playing) v.play().catch(() => play(false));
+      else v.pause();
+      return;
+    }
+    if (!playing) return;
+    let last = performance.now();
+    const timer = setInterval(() => {
+      const now = performance.now(),
+        dt = now - last;
+      last = now;
+      time((x) => Math.min(duration, x + dt * speed));
+    }, 50);
+    return () => clearInterval(timer);
+  }, [playing, speed, broken, duration]);
+  useEffect(() => {
+    if (t >= duration) play(false);
+  }, [t, duration]);
+  function jump(ms: number, id = "") {
+    select(id);
+    time(ms);
+    if (video.current) video.current.currentTime = ms / 1000;
+  }
+  const hit = (e: Hit) => jump(seek(e.timestamp_ms), e.id);
+  const p = position(r.track_points, t);
+  return (
+    <div className="split">
+      <Card
+        title={r.game.map_name}
+        extra={
+          <Checkbox.Group
+            options={[1, 2, 3, 4].map((value) => ({
+              value,
+              label: "R" + value,
+            }))}
+            value={rings}
+            onChange={toggle}
+          />
+        }
+      >
+        <Grid name={r.game.map_name}>
+          <svg viewBox="0 0 1000 1000">
+            {r.ring_zones
+              .filter((z) => rings.includes(z.round))
+              .map((z) => (
+                <circle
+                  key={z.round}
+                  cx={z.center_x}
+                  cy={z.center_y}
+                  r={z.radius}
+                  stroke="#78acf5"
+                  fill="#569bff09"
+                  strokeWidth="3"
+                  strokeDasharray="11 6"
+                />
+              ))}
+            <polyline
+              points={r.track_points
+                .map((q) => q.map_x + "," + q.map_y)
+                .join(" ")}
+              stroke="#ade4ef"
+              strokeWidth="5"
+              strokeLinejoin="round"
+              fill="none"
+            />
+            {r.combat_events.map(
+              (e) =>
+                e.map_x != null &&
+                e.map_y != null && (
+                  <Tooltip
+                    key={e.id}
+                    title={
+                      clock(e.timestamp_ms) + " · " + (label[e.kind] ?? e.kind)
+                    }
+                  >
+                    <circle
+                      className="marker"
+                      cx={e.map_x}
+                      cy={e.map_y}
+                      r={active === e.id ? 23 : 15}
+                      fill={colors[e.kind] ?? "#59ddc3"}
+                      stroke={active === e.id ? "white" : "#151821"}
+                      strokeWidth="5"
+                      onClick={() => hit(e)}
+                    />
+                  </Tooltip>
+                ),
+            )}
+            {p && (
+              <circle
+                className="pulse"
+                cx={p.map_x}
+                cy={p.map_y}
+                r="13"
+                fill="white"
+                stroke="#16bfee"
+                strokeWidth="6"
+                pointerEvents="none"
+              />
+            )}
+          </svg>
+        </Grid>
+      </Card>
+      <Card
+        title="回放时间轴"
+        extra={<Tag>{path && !broken ? "本地视频" : "轨迹模拟"}</Tag>}
+      >
+        {path && !broken && (
+          <video
+            ref={video}
+            src={convertFileSrc(path)}
+            onTimeUpdate={(e) => time(e.currentTarget.currentTime * 1000)}
+            onEnded={() => play(false)}
+            onError={() => {
+              error(true);
+              message.warning("视频无法播放，已切换到模拟回放");
+            }}
+          />
+        )}
+        <Slider
+          value={t}
+          max={duration}
+          onChange={(v) => jump(v)}
+          tooltip={{ formatter: (v) => clock(v ?? 0) }}
+        />
+        <Space wrap>
+          <Button
+            type="primary"
+            aria-label={playing ? "暂停" : "播放"}
+            icon={playing ? <Pause size={16} /> : <Play size={16} />}
+            onClick={() => {
+              if (t >= duration) jump(0);
+              play(!playing);
+            }}
+          />
+          {clock(t)} / {clock(duration)}
+          <Segmented
+            options={[1, 2, 4].map((value) => ({ value, label: value + "×" }))}
+            value={speed}
+            onChange={rate}
+          />
+        </Space>
+        <h3>战斗事件</h3>
+        <div className="events">
+          {!r.combat_events.length && <Empty />}
+          {r.combat_events.map((e) => (
+            <Button
+              block
+              key={e.id}
+              type={active === e.id ? "primary" : "text"}
+              onClick={() => hit(e)}
+            >
+              {clock(e.timestamp_ms)}{" "}
+              <Tag color={colors[e.kind] ?? "cyan"}>
+                {label[e.kind] ?? e.kind}
+              </Tag>
+              {e.map_x == null ? "未定位" : "↗"}
+            </Button>
+          ))}
+        </div>
+      </Card>
+    </div>
+  );
+}
+function Density({ maps }: { maps: string[] }) {
+  const [map, choose] = useState(maps[0]),
+    [kind, filter] = useState("all"),
+    [points, set] = useState<Heat[]>([]);
+  const canvas = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    let live = true;
+    set([]);
+    heat(map, kind)
+      .then((p) => live && set(p))
+      .catch(fail);
+    return () => {
+      live = false;
+    };
+  }, [map, kind]);
+  useEffect(() => {
+    const c = canvas.current!.getContext("2d")!;
+    c.clearRect(0, 0, 1000, 1000);
+    const peak = Math.max(1, ...points.map((p) => p.count));
+    c.globalCompositeOperation = "lighter";
+    for (const { map_x: x, map_y: y, count } of points) {
+      const g = c.createRadialGradient(x, y, 0, x, y, 115);
+      g.addColorStop(0, "#ffcb65");
+      g.addColorStop(0.36, "#fa4036ac");
+      g.addColorStop(1, "#aa103000");
+      c.globalAlpha = Math.sqrt(count / peak);
+      c.fillStyle = g;
+      c.fillRect(x - 115, y - 115, 230, 230);
+    }
+  }, [points]);
+  const cells: Record<string, number> = {};
+  for (const p of points) {
+    const key =
+      String.fromCharCode(65 + Math.floor(p.map_x / 100)) +
+      (1 + Math.floor(p.map_y / 100));
+    cells[key] = (cells[key] ?? 0) + p.count;
+  }
+  return (
+    <>
+      <Space wrap>
+        <Select
+          style={{ width: 180 }}
+          options={options(maps)}
+          value={map}
+          onChange={choose}
+        />
+        <Segmented
+          value={kind}
+          onChange={filter}
+          options={["all", "elim", "knock", "death", "drop"].map(
+            (value, i) => ({
+              value,
+              label: ["全部", "淘汰", "击倒", "阵亡", "落点"][i],
+            }),
+          )}
+        />
+      </Space>
+      <div className="split">
+        <Card>
+          <Grid name={map}>
+            <canvas width={1000} height={1000} ref={canvas} />
+          </Grid>
+        </Card>
+        <Card title="热点排行">
+          <Table
+            rowKey="key"
+            dataSource={Object.entries(cells)
+              .map(([key, count]) => ({ key, count }))
+              .sort((a, b) => b.count - a.count)}
+            columns={[
+              { title: "网格", dataIndex: "key" },
+              { title: "次数", dataIndex: "count" },
+            ]}
+            pagination={{ pageSize: 8, hideOnSinglePage: true }}
+          />
+          落点取首个有效定位。
+        </Card>
+      </div>
+    </>
+  );
+}
+function ImportView({ reload }: { reload: (id?: string) => void }) {
+  const [busy, set] = useState(false);
+  async function run(req?: unknown) {
+    set(true);
+    try {
+      const id = desktop
+        ? await invoke<string>(req ? "analyze_match" : "seed_demo_data", {
+            req,
+          })
+        : undefined;
+      reload(id);
+    } catch (e) {
+      fail(e);
+    } finally {
+      set(false);
+    }
+  }
+  return (
+    <div className="split">
+      <Card title="分析本地对局">
+        <Form
+          layout="vertical"
+          disabled={!desktop || busy}
+          initialValues={{ fps: 4 }}
+          onFinish={run}
+        >
+          {Object.entries({
+            input: "MP4 文件或帧目录",
+            pack: "地图包 JSON",
+            map: "参考地图 PNG / JPG",
+            map_name: "地图名称",
+            legend: "传奇",
+            summary: "结算截图（可选）",
+          }).map(([name, title]) => (
+            <Form.Item
+              key={name}
+              name={name}
+              label={title}
+              rules={[{ required: name !== "summary", whitespace: true }]}
+            >
+              <Input />
+            </Form.Item>
+          ))}
+          <Form.Item name="fps" label="采样帧率" rules={[{ required: true }]}>
+            <InputNumber min={4} max={1000} />
+          </Form.Item>
+          <Button type="primary" htmlType="submit" loading={busy}>
+            开始分析
+          </Button>
+          <p>请填写绝对路径。视频需要 FFmpeg，结算识别需要 Tesseract。</p>
+        </Form>
+      </Card>
+      <Card title="运行状态">
+        <Space direction="vertical" size="large">
+          <Tag color="cyan">
+            {!desktop
+              ? "浏览器 · 内存演示"
+              : navigator.platform.includes("Win")
+                ? "Windows · 零拷贝录制（独立工具）"
+                : "macOS · 离线复盘"}
+          </Tag>
+          <Alert
+            showIcon
+            icon={<ShieldCheck />}
+            type="success"
+            message="零注入 · 本地分析"
+            description="仅处理本地文件，不读取游戏内存，不向游戏注入代码或叠加层。"
+          />
+          <Button disabled={busy} onClick={() => run()}>
+            载入演示数据
+          </Button>
+          四场排位对局，含移动轨迹、缩圈和战斗事件。重复载入会刷新演示对局。
+        </Space>
+      </Card>
+    </div>
+  );
+}
+function App() {
+  const [page, go] = useState("0"),
+    [rows, set] = useState<Row[]>([]),
+    [id, choose] = useState(""),
+    [r, show] = useState<Review>();
+  function open(id: string) {
+    choose(id);
+    go("1");
+  }
+  function reload(id?: string) {
+    list()
+      .then((data) => {
+        set(data);
+        if (id) open(id);
+        else {
+          choose(data[0]?.game.id ?? "");
+          go("0");
+        }
+      })
+      .catch(fail);
+  }
+  useEffect(() => reload(), []);
+  useEffect(() => {
+    let live = true;
+    show(undefined);
+    if (page === "1" && id)
+      review(id)
+        .then((data) => live && show(data))
+        .catch(fail);
+    return () => {
+      live = false;
+    };
+  }, [page, id]);
+  return (
+    <Layout>
+      <Layout.Sider width={212} breakpoint="lg" collapsedWidth={64}>
+        <div className="brand">
+          <ChevronsUp size={34} />
+          <span>APEX REPLAY</span>
+        </div>
+        <Menu
+          mode="inline"
+          selectedKeys={[page]}
+          onClick={(e) => go(e.key)}
+          items={[Activity, Target, MapPinned, FolderInput].map((Icon, i) => ({
+            key: String(i),
+            icon: <Icon size={18} />,
+            label: pages[i],
+          }))}
+        />
+      </Layout.Sider>
+      <Layout.Content>
+        <header>
+          <div>
+            <small>APEX REPLAY　 /　 0{+page + 1}</small>
+            <h1>{pages[+page]}</h1>
+          </div>
+          <Tag color={desktop ? "cyan" : "orange"}>
+            {desktop ? "本地数据库" : "浏览器演示"}
+          </Tag>
+        </header>
+        {page === "3" ? (
+          <ImportView reload={reload} />
+        ) : !rows.length ? (
+          <Empty description="暂无对局">
+            <Button type="primary" onClick={() => go("3")}>
+              导入或载入演示数据
+            </Button>
+          </Empty>
+        ) : page === "0" ? (
+          <Overview rows={rows} open={open} />
+        ) : page === "2" ? (
+          <Density maps={[...new Set(rows.map((r) => r.game.map_name))]} />
+        ) : (
+          <>
+            <Select
+              style={{ width: "min(100%,440px)" }}
+              value={id}
+              onChange={choose}
+              options={rows.map(({ game: g }) => ({
+                value: g.id,
+                label: [
+                  g.map_name,
+                  g.legend,
+                  new Date(g.started_at).toLocaleString(),
+                ].join(" · "),
+              }))}
+            />
+            {r && <Replay key={r.game.id} r={r} />}
+          </>
+        )}
+      </Layout.Content>
+    </Layout>
+  );
+}
+createRoot(document.getElementById("root")!).render(
+  <ConfigProvider
+    theme={{
+      algorithm: theme.darkAlgorithm,
+      token: {
+        colorPrimary: "#DA292A",
+        colorBgLayout: "#0c0e13",
+        colorBgContainer: "#161a22",
+        colorBorderSecondary: "#282f3a",
+        borderRadius: 8,
+      },
+      components: {
+        Layout: { siderBg: "#11141b" },
+        Menu: {
+          itemBg: "transparent",
+          itemSelectedBg: "#361d24",
+          itemSelectedColor: "#ff6868",
+          itemHeight: 46,
+        },
+      },
+    }}
+  >
+    <App />
+  </ConfigProvider>,
+);

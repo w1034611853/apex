@@ -1,0 +1,141 @@
+body {
+  margin: 0;
+  background: #0c0e13;
+  color: #eef2fa;
+  font: 14px system-ui;
+}
+#root > .ant-layout {
+  min-height: 100vh;
+}
+.ant-layout-content {
+  padding: 30px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  max-width: 1700px;
+  margin: auto auto 0;
+  margin-top: 0;
+}
+.brand,
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.brand {
+  height: 100px;
+  justify-content: center;
+  gap: 6px;
+  font-weight: 900;
+  letter-spacing: 1px;
+  font-size: 17px;
+  font-style: italic;
+}
+.brand svg,
+small {
+  color: #fa4747;
+}
+small {
+  letter-spacing: 2px;
+  font-weight: 700;
+}
+h1 {
+  margin: 6px 0 0;
+  font-size: 26px;
+}
+.ant-menu {
+  padding: 8px;
+}
+.metrics,
+.split {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 16px;
+}
+.split {
+  grid-template-columns: minmax(0, 1.55fr) minmax(330px, 1fr);
+}
+.metrics .ant-statistic-content {
+  font-weight: 700;
+  font-size: 28px;
+}
+.metrics .ant-card:first-child {
+  background: linear-gradient(120deg, #421f28, #181a22);
+  border-color: #71323a;
+}
+.grid {
+  position: relative;
+  aspect-ratio: 1;
+  background:
+    linear-gradient(#34435280 1px, transparent 1px),
+    linear-gradient(90deg, #34435280 1px, transparent 1px),
+    radial-gradient(#213040, #0b151f);
+  background-size:
+    10% 10%,
+    10% 10%,
+    cover;
+  border: 1px solid #344352;
+}
+.grid > * {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.marker {
+  cursor: pointer;
+}
+.pulse {
+  animation: pulse 1.3s infinite;
+}
+@keyframes pulse {
+  50% {
+    stroke-width: 20;
+    stroke-opacity: 0.35;
+  }
+}
+.events {
+  max-height: 390px;
+  overflow: auto;
+}
+.events .ant-btn {
+  justify-content: space-between;
+  height: 43px;
+  font-variant-numeric: tabular-nums;
+}
+video {
+  width: 100%;
+  background: black;
+}
+@media (max-width: 1100px) {
+  .metrics {
+    grid-template-columns: repeat(3, 1fr);
+  }
+  .split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ant-layout-content {
+    padding: 16px;
+  }
+}
+@media (max-width: 991px) {
+  .brand span {
+    display: none;
+  }
+  .ant-menu {
+    padding: 0;
+  }
+}
+@media (max-width: 620px) {
+  .metrics {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .metrics .ant-card-body {
+    padding: 10px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pulse {
+    animation: none;
+  }
+}

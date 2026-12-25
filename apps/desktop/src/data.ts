@@ -1,0 +1,91 @@
+import { invoke } from "@tauri-apps/api/core";
+import demos from "./demo.json";
+export const desktop =
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+type Demo = (typeof demos)[number];
+export type Row = {
+  game: Omit<Demo["game"], "video_path" | "ended_at"> & {
+    video_path: string | null;
+    ended_at: number | null;
+  };
+  stats:
+    | (Omit<Demo["stats"], "placement" | "rp_delta"> & {
+        placement: number | null;
+        rp_delta: number | null;
+      })
+    | null;
+  deaths: number;
+};
+export type Point = { map_x: number; map_y: number };
+export type Hit = {
+  timestamp_ms: number;
+  kind: string;
+  id: string;
+  map_x: number | null;
+  map_y: number | null;
+};
+export type Review = Pick<Row, "game" | "stats"> &
+  Pick<Demo, "track_points" | "ring_zones"> & { combat_events: Hit[] };
+export type Heat = Point & { kind: string; count: number };
+export function position(
+  points: (Point & { timestamp_ms: number })[],
+  t: number,
+) {
+  const i = points.findIndex((p) => p.timestamp_ms >= t);
+  if (i <= 0) return i === 0 ? points[0] : points.at(-1);
+  const a = points[i - 1],
+    b = points[i],
+    f = (t - a.timestamp_ms) / (b.timestamp_ms - a.timestamp_ms);
+  return {
+    map_x: a.map_x + (b.map_x - a.map_x) * f,
+    map_y: a.map_y + (b.map_y - a.map_y) * f,
+  };
+}
+export const seek = (ms: number) => Math.max(0, ms - 5000);
+export function aggregate(rows: Row[]) {
+  const stats = rows.flatMap((r) => (r.stats ? [r.stats] : []));
+  const ranked = stats.filter((s) => s.placement != null);
+  const deaths = rows.reduce(
+    (n, r) =>
+      n +
+      (r.stats ? Math.max(r.deaths, Number((r.stats.placement ?? 0) > 1)) : 0),
+    0,
+  );
+  const groups = (field: "map_name" | "legend") => {
+    const obj: Record<string, number> = Object.create(null);
+    for (const { game } of rows) obj[game[field]] = (obj[game[field]] ?? 0) + 1;
+    return obj;
+  };
+  return {
+    total: rows.length,
+    win:
+      (100 * ranked.filter((s) => s.placement === 1).length) /
+      (ranked.length || 1),
+    kd: stats.reduce((n, s) => n + s.kills, 0) / (deaths || 1),
+    damage: stats.reduce((n, s) => n + s.damage, 0) / (stats.length || 1),
+    rp: stats.reduce((n, s) => n + (s.rp_delta ?? 0), 0),
+    maps: groups("map_name"),
+    legends: groups("legend"),
+  };
+}
+export const sample = demos.map((r) => ({
+  ...r,
+  deaths: r.combat_events.filter((e) => e.kind === "death").length,
+}));
+export const list = async () =>
+  desktop ? invoke<Row[]>("list_matches", { filter: {} }) : sample;
+export const review = async (matchId: string) =>
+  desktop
+    ? invoke<Review>("get_match_review", { matchId })
+    : sample.find((r) => r.game.id === matchId)!;
+export const heat = async (mapName: string, kindFilter: string) =>
+  desktop
+    ? invoke<Heat[]>("get_heatmap", { mapName, kindFilter })
+    : sample
+        .filter((r) => r.game.map_name === mapName)
+        .flatMap((r) => [
+          ...r.combat_events,
+          { ...r.track_points[0], kind: "drop" },
+        ])
+        .filter((p) => kindFilter === "all" || p.kind === kindFilter)
+        .map((p) => ({ ...p, count: 1 }));

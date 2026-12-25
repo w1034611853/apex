@@ -1,5 +1,6 @@
 [workspace]
 # Includes crates/apex-recorder via the crates wildcard.
+exclude = ["apps/desktop/src-tauri"]
 members=["crates/*","apps/apex-probe"]
 resolver="3"
 
