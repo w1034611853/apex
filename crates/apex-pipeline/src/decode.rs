@@ -46,22 +46,39 @@ impl Reader {
             Ok(Self(r, runtime))
         }
     }
-    fn meta(&self) -> Result<(u32, u32, u64)> {
+    fn layout(&self) -> Result<(u32, u32, i32)> {
         unsafe {
-            let size = self
-                .0
-                .GetCurrentMediaType(VIDEO)?
-                .GetUINT64(&MF_MT_FRAME_SIZE)?;
+            let media = self.0.GetCurrentMediaType(VIDEO)?;
+            ensure!(
+                media.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_RGB32,
+                "expected RGB32 output"
+            );
+            let size = media.GetUINT64(&MF_MT_FRAME_SIZE)?;
+            let (w, h) = ((size >> 32) as u32, size as u32);
+            ensure!(
+                w > 0 && h > 0 && w <= i32::MAX as u32 / 4,
+                "invalid RGB32 dimensions"
+            );
+            // MF stores the signed row stride as a UINT32. Negative means bottom-up.
+            let stride = media.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(w * 4) as i32;
+            ensure!(stride.unsigned_abs() >= w * 4, "invalid RGB32 stride");
+            Ok((w, h, stride))
+        }
+    }
+    fn duration(&self) -> Result<u64> {
+        unsafe {
             let duration = self
                 .0
                 .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)?;
-            Ok(((size >> 32) as u32, size as u32, u64::try_from(&duration)?))
+            Ok(u64::try_from(&duration)?)
         }
     }
 }
 /// Width, height and duration in 100 ns units.
 pub fn probe_mp4_meta(path: &Path) -> Result<(u32, u32, u64)> {
-    Reader::open(path)?.meta()
+    let reader = Reader::open(path)?;
+    let (w, h, _) = reader.layout()?;
+    Ok((w, h, reader.duration()?))
 }
 pub fn decode_mp4_frames(path: &Path, fps: f64, out: &Path, checkpoint: impl Fn()) -> Result<()> {
     ensure!(
@@ -69,7 +86,8 @@ pub fn decode_mp4_frames(path: &Path, fps: f64, out: &Path, checkpoint: impl Fn(
         "invalid sample rate"
     );
     let r = Reader::open(path)?;
-    let (w, h, duration) = r.meta()?;
+    let duration = r.duration()?;
+    let (mut w, mut h, mut stride) = r.layout()?;
     let mut rgb = image::RgbImage::new(w, h);
     for i in 0u64.. {
         let target = (i as f64 * 10_000_000. / fps).round() as i64;
@@ -90,12 +108,17 @@ pub fn decode_mp4_frames(path: &Path, fps: f64, out: &Path, checkpoint: impl Fn(
                     Some(&mut sample),
                 )?;
                 ensure!(
-                    flags
-                        & (MF_SOURCE_READERF_ERROR.0 | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0)
-                            as u32
-                        == 0,
-                    "video format changed or decoder failed"
+                    flags & MF_SOURCE_READERF_ERROR.0 as u32 == 0,
+                    "video decoder failed (flags {flags:#x})"
                 );
+                // H.264 sequence headers can update the output layout before the
+                // first frame, or together with a sample already in the new layout.
+                if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                    (w, h, stride) = r.layout()?;
+                    if rgb.dimensions() != (w, h) {
+                        rgb = image::RgbImage::new(w, h);
+                    }
+                }
                 if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                     return Ok(());
                 }
@@ -112,15 +135,9 @@ pub fn decode_mp4_frames(path: &Path, fps: f64, out: &Path, checkpoint: impl Fn(
                     std::ptr::copy_nonoverlapping(ptr, bytes.as_mut_ptr(), read as usize);
                 }
                 buf.Unlock()?;
-                let stride =
-                    r.0.GetCurrentMediaType(VIDEO)?
-                        .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-                        .unwrap_or(w * 4) as i32;
                 let pitch = stride.unsigned_abs() as usize;
                 ensure!(
-                    pitch >= w as usize * 4
-                        && pitch * h as usize <= read as usize
-                        && read as usize <= bytes.len(),
+                    pitch <= read as usize / h as usize && read as usize <= bytes.len(),
                     "invalid RGB32 buffer"
                 );
                 for (y, row) in rgb.rows_mut().enumerate() {
