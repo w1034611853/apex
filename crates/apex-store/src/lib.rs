@@ -32,11 +32,11 @@ fn decode_match(row: &rusqlite::Row) -> Result<Match> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Stats {
     pub placement: Option<i64>,
-    pub kills: i64,
-    pub assists: i64,
-    pub participations: i64,
-    pub damage: i64,
-    pub survival_secs: i64,
+    pub kills: Option<i64>,
+    pub assists: Option<i64>,
+    pub participations: Option<i64>,
+    pub damage: Option<i64>,
+    pub survival_secs: Option<i64>,
     pub rp_delta: Option<i64>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -95,8 +95,12 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         match tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? {
-            0 => tx.execute_batch(include_str!("001.sql"))?,
-            1 => (),
+            0 => {
+                tx.execute_batch(include_str!("001.sql"))?;
+                tx.execute_batch(include_str!("002.sql"))?
+            }
+            1 => tx.execute_batch(include_str!("002.sql"))?,
+            2 => (),
             v => {
                 return Err(rusqlite::Error::InvalidParameterName(format!(
                     "unsupported schema version {v}"

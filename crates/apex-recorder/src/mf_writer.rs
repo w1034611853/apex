@@ -350,6 +350,7 @@ impl MfMp4Writer {
             self.fill_silence(1_000_000)?;
         }
         unsafe { self.writer.Finalize()? }
+        drop(self);
         Ok(())
     }
 }
@@ -401,6 +402,14 @@ fn native_mp4_round_trip() -> Result<()> {
     assert!(duration >= 9_000_000);
     decode_mp4_frames(&path, 2., tmp.path(), || {})?;
     assert!(tmp.path().join("000000001.png").is_file());
+    let db = tmp.path().join("review.sqlite");
+    let review = apex_pipeline::analyze_match_auto(&path, &db, None, None)?;
+    assert_eq!(review.game.video_path.as_deref(), path.to_str());
+    assert!(
+        apex_store::Store::open(db)?
+            .review(&review.game.id)?
+            .is_some()
+    );
     Ok(())
 }
 

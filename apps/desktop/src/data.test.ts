@@ -20,3 +20,13 @@ test("career totals", () =>
     damage: 1442,
     legends: { Wraith: 2 },
   }));
+test("partial OCR excludes unknown damage and kills from averages", () => {
+  const row = {
+    ...sample[0],
+    stats: { ...sample[0].stats, kills: null, damage: null, placement: 2 },
+  };
+  expect(aggregate([...sample, row])).toMatchObject({
+    damage: 1442,
+    kd: 10 / 3,
+  });
+});

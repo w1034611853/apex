@@ -183,6 +183,7 @@ pub async fn analyze_match_auto(
     app: AppHandle,
     video_path: PathBuf,
     overrides: Option<Overrides>,
+    recorded: Option<bool>,
 ) -> Result<String> {
     let db = app
         .path()
@@ -190,7 +191,7 @@ pub async fn analyze_match_auto(
         .map_err(|e| e.to_string())?
         .join("review.sqlite");
     tauri::async_runtime::spawn_blocking(move || {
-        let opts = overrides.map(|o| apex_pipeline::AutoOverrides {
+        let mut opts = overrides.map(|o| apex_pipeline::AutoOverrides {
             pack_path: o.pack_path,
             map_image: o.map_image,
             map_name: o.map_name,
@@ -199,6 +200,16 @@ pub async fn analyze_match_auto(
             fps: o.fps,
             ..Default::default()
         });
+        if recorded == Some(true) {
+            let options = opts.get_or_insert_with(Default::default);
+            options.started_at = video_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix("apex-"))
+                .and_then(|s| s.parse().ok());
+            let snapshot = video_path.with_extension("summary.png");
+            options.summary = snapshot.is_file().then_some(snapshot);
+        }
         apex_pipeline::analyze_match_auto(&video_path, &db, None, opts)
             .map(|r| r.game.id)
             .map_err(|e| format!("{e:#}"))

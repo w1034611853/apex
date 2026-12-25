@@ -66,7 +66,7 @@ pub fn analyze_match_auto(
     )
 }
 
-fn summary_frame(files: &[PathBuf], checkpoint: &impl Fn()) -> Option<PathBuf> {
+pub(super) fn summary_frame(files: &[PathBuf], checkpoint: &impl Fn()) -> Option<PathBuf> {
     let matcher = apex_events::SceneMatcher::new(None).ok()?;
     for file in files.iter().rev().take(240).step_by(4) {
         checkpoint();
@@ -107,6 +107,9 @@ fn analyze_candidates(
     checkpoint: impl Fn(),
     packs: Vec<PathBuf>,
 ) -> Result<Review> {
+    // Keep COM initialized on the worker through WinRT OCR, after Reader drops.
+    #[cfg(windows)]
+    let _runtime = decode::Runtime::start()?;
     let tmp = tempfile::tempdir()?;
     let fps = o.fps.unwrap_or(4.);
     anyhow::ensure!((4.0..=60.0).contains(&fps), "采样帧率应为 4–60");
@@ -206,7 +209,10 @@ fn analyze_candidates(
         legend: o.legend.unwrap_or_else(|| "未知传奇".into()),
         ..Default::default()
     };
-    let summary = o.summary.or_else(|| summary_frame(&files, &checkpoint));
+    let summary = o
+        .summary
+        .filter(|p| p.is_file())
+        .or_else(|| summary_frame(&files, &checkpoint));
     let opts = Analysis {
         input: files[0].parent().unwrap(),
         map: map.as_deref().unwrap_or(Path::new("")),

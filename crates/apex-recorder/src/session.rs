@@ -125,6 +125,13 @@ impl<S: RecordingSink> Session<S> {
         scene: &SceneFrame,
         summary: Option<PathBuf>,
     ) -> Result<Option<CompletedRecording>> {
+        // Scene samples may arrive just inside the tracker debounce interval.
+        if scene.match_context
+            && summary.is_some()
+            && matches!(self.state, State::InMatch | State::TentativeEnd)
+        {
+            self.summary = summary;
+        }
         if !self.due(t) {
             return Ok(None);
         }
@@ -132,9 +139,6 @@ impl<S: RecordingSink> Session<S> {
         self.last = Some(t);
         let done = self.apply(events)?;
         if matches!(self.state, State::InMatch | State::TentativeEnd) {
-            if scene.match_context && summary.is_some() {
-                self.summary = summary
-            }
             if scene.kind == "lobby" || scene.match_context {
                 self.state = State::TentativeEnd
             } else if scene.kind == "in_match_hud" {

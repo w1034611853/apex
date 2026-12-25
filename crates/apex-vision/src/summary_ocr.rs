@@ -114,6 +114,56 @@ impl OcrBackend for Templates {
         Ok(result)
     }
 }
+fn parse_value(name: &str, text: &str) -> Option<i64> {
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
+            '：' => ':',
+            '−' | '－' => '-',
+            '＋' => '+',
+            '／' => '/',
+            _ => c,
+        })
+        .collect();
+    let s = text.trim_matches(|c: char| c.is_alphabetic() || matches!(c, '#' | '＃' | ':' | '|'));
+    if name == "survival_time" {
+        let (m, s) = s.split_once(':')?;
+        let sec = s.parse::<i64>().ok()?;
+        let min = m.parse::<i64>().ok()?;
+        (min >= 0 && (0..60).contains(&sec)).then_some(())?;
+        return min.checked_mul(60)?.checked_add(sec);
+    }
+    let s = if name == "placement" {
+        s.split('/').next()?
+    } else {
+        s
+    };
+    let n = s.replace([',', '，'], "").parse::<i64>().ok()?;
+    match name {
+        "placement" => (1..=60).contains(&n).then_some(n),
+        "rp_delta" => Some(n),
+        "legend" => None,
+        _ => (n >= 0).then_some(n),
+    }
+}
+#[test]
+fn localized_fields() {
+    for (key, text, n) in [
+        ("placement", "排名 #3", 3),
+        ("placement", "3/20", 3),
+        ("kills", "击杀：４", 4),
+        ("assists", "助攻 2", 2),
+        ("participations", "參與 3", 3),
+        ("damage", "Damage 1,203", 1203),
+        ("survival_time", "存活时间 12：34", 754),
+        ("rp_delta", "排位分 −42 RP", -42),
+        ("kills", "Kills 5", 5),
+    ] {
+        assert_eq!(parse_value(key, text), Some(n), "{text}");
+    }
+}
 pub fn parse(
     img: &GrayImage,
     pack: &Pack,
@@ -124,17 +174,10 @@ pub fn parse(
         .map(|(name, &roi)| {
             let field =
                 crop(img, roi).ok_or_else(|| io::Error::other(format!("invalid ROI {name}")))?;
-            let s = backend.read(&field)?;
-            let value = if name == "survival_time" {
-                s.split_once(':').and_then(|(m, s)| {
-                    let sec = s.parse::<i64>().ok()?;
-                    let min = m.parse::<i64>().ok()?;
-                    (min >= 0 && (0..60).contains(&sec)).then_some(())?;
-                    min.checked_mul(60)?.checked_add(sec)
-                })
-            } else {
-                s.parse().ok()
-            };
+            let value = backend
+                .read(&field)
+                .ok()
+                .and_then(|s| parse_value(name, &s));
             Ok((name.clone(), value))
         })
         .collect()
@@ -182,7 +225,7 @@ impl OcrBackend for WindowsOcrBackend {
             img.height() as i32,
         )
         .map_err(io::Error::other)?;
-        for tag in ["en-US", "zh-Hans", "zh-Hant"] {
+        for tag in ["zh-Hans", "zh-Hant", "en-US"] {
             let Ok(lang) = Language::CreateLanguage(&tag.into()) else {
                 continue;
             };

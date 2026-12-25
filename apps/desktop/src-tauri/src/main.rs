@@ -63,17 +63,21 @@ fn get_stats_overview(app: AppHandle) -> Result<serde_json::Value> {
         *legends.entry(&r.game.legend).or_insert(0) += 1;
         *maps.entry(&r.game.map_name).or_insert(0) += 1;
         if let Some(s) = &r.stats {
-            n += 1;
-            kills += s.kills;
-            damage += s.damage;
+            if let Some(d) = s.damage {
+                n += 1;
+                damage += d;
+            }
             rp += s.rp_delta.unwrap_or_default();
             if let Some(p) = s.placement {
                 ranked += 1;
                 wins += i64::from(p == 1);
             }
-            deaths += r
-                .deaths
-                .max(usize::from(s.placement.is_some_and(|p| p > 1)));
+            if let Some(k) = s.kills {
+                kills += k;
+                deaths += r
+                    .deaths
+                    .max(usize::from(s.placement.is_some_and(|p| p > 1)));
+            }
         }
     }
     Ok(
@@ -197,11 +201,16 @@ async fn analyze_match(app: AppHandle, req: Request) -> Result<String> {
 use apex_recorder::{RecorderConfig, RecorderController, RecorderStatus};
 type Recorder<'a> = tauri::State<'a, RecorderController>;
 #[tauri::command]
-fn get_recorder_status(recorder: Recorder<'_>) -> RecorderStatus {
-    recorder.status()
+fn get_recorder_status(recorder: Recorder<'_>, passive: Option<bool>) -> RecorderStatus {
+    if passive == Some(true) {
+        recorder.status_snapshot()
+    } else {
+        recorder.status()
+    }
 }
 fn config(app: &AppHandle, mut config: RecorderConfig) -> Result<RecorderConfig> {
     let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     config.db_path = dir.join("review.sqlite");
     if config.output_dir.as_os_str().is_empty() {
         config.output_dir = dir.join("recordings")

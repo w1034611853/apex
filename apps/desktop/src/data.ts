@@ -8,12 +8,7 @@ export type Row = {
     video_path: string | null;
     ended_at: number | null;
   };
-  stats:
-    | (Omit<Demo["stats"], "placement" | "rp_delta"> & {
-        placement: number | null;
-        rp_delta: number | null;
-      })
-    | null;
+  stats: { [K in keyof Demo["stats"]]: number | null } | null;
   deaths: number;
 };
 export type Point = { map_x: number; map_y: number };
@@ -48,7 +43,9 @@ export function aggregate(rows: Row[]) {
   const deaths = rows.reduce(
     (n, r) =>
       n +
-      (r.stats ? Math.max(r.deaths, Number((r.stats.placement ?? 0) > 1)) : 0),
+      (r.stats?.kills != null
+        ? Math.max(r.deaths, Number((r.stats.placement ?? 0) > 1))
+        : 0),
     0,
   );
   const groups = (field: "map_name" | "legend") => {
@@ -61,8 +58,10 @@ export function aggregate(rows: Row[]) {
     win:
       (100 * ranked.filter((s) => s.placement === 1).length) /
       (ranked.length || 1),
-    kd: stats.reduce((n, s) => n + s.kills, 0) / (deaths || 1),
-    damage: stats.reduce((n, s) => n + s.damage, 0) / (stats.length || 1),
+    kd: stats.reduce((n, s) => n + (s.kills ?? 0), 0) / (deaths || 1),
+    damage:
+      stats.reduce((n, s) => n + (s.damage ?? 0), 0) /
+      (stats.filter((s) => s.damage != null).length || 1),
     rp: stats.reduce((n, s) => n + (s.rp_delta ?? 0), 0),
     maps: groups("map_name"),
     legends: groups("legend"),

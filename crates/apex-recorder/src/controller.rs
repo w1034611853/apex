@@ -57,7 +57,15 @@ pub struct RecorderToast {
     pub detail: String,
 }
 #[derive(Clone, Default, Serialize)]
+pub struct QueueStatus {
+    pub queued_count: usize,
+    pub active_video: Option<PathBuf>,
+    pub last_analyzed_match_id: Option<String>,
+    pub last_analysis_error: Option<String>,
+}
+#[derive(Clone, Default, Serialize)]
 pub struct RecorderStatus {
+    pub queue_status: QueueStatus,
     pub scene_kind: String,
     pub match_state: String,
     pub actual_fps: f32,
@@ -232,19 +240,31 @@ fn queue(c: &RecorderConfig, s: &Shared) -> Queue {
         for e in events {
             let mut i = s.lock().unwrap();
             i.status.analysis = match e {
-                Status::Queued => "排队中",
-                Status::Analyzing => {
+                Status::Queued => {
+                    i.status.queue_status.queued_count += 1;
+                    "排队中"
+                }
+                Status::Analyzing(path) => {
+                    let q = &mut i.status.queue_status;
+                    q.queued_count = q.queued_count.saturating_sub(1);
+                    q.active_video = Some(path);
                     i.status
                         .toast("analysis_started", "正在分析", String::new());
                     "分析中"
                 }
                 Status::Completed { match_id } => {
+                    let q = &mut i.status.queue_status;
+                    q.active_video = None;
+                    q.last_analysis_error = None;
+                    q.last_analyzed_match_id = Some(match_id.clone());
                     i.status.toast("analysis_ready", "复盘已就绪", match_id);
                     "已完成"
                 }
                 Status::Failed { error } => {
+                    i.status.queue_status.active_video = None;
+                    i.status.queue_status.last_analysis_error = Some(error.clone());
                     i.status.toast("error", "分析失败", error.clone());
-                    i.status.last_error = Some(error);
+
                     "失败"
                 }
             }
@@ -441,7 +461,9 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
     session.auto_analyze = c.auto_analyze;
     let status = s.clone();
     session.before_enqueue = Some(Box::new(move |job| {
-        markers(&status, &job.path, (job.ended_at - job.started_at) as u64)?;
+        if let Err(error) = markers(&status, &job.path, (job.ended_at - job.started_at) as u64) {
+            status.lock().unwrap().status.last_error = Some(format!("书签保存失败: {error:#}"));
+        }
         Ok(())
     }));
 
@@ -456,7 +478,8 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
                         Layout::from_ratio(img.width as f64 / img.height as f64),
                         false,
                     )?;
-                    if tx.send((t, scene)).is_err() {
+                    let summary = scene.match_context.then_some(img);
+                    if tx.send((t, scene, summary)).is_err() {
                         break;
                     }
                 }
@@ -471,8 +494,31 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         }
         Ok(())
     });
-    let mut feed = |t, scene: apex_events::SceneFrame| -> Result<()> {
-        session.feed(t, &scene, None)?;
+    let mut feed = |t, scene: apex_events::SceneFrame, summary: Option<Image<u8>>| -> Result<()> {
+        let snapshot = summary.and_then(|mut img| {
+            if !matches!(session.state(), State::InMatch | State::TentativeEnd) {
+                return None;
+            }
+            let path = c.output_dir.join(format!(
+                "apex-{}.summary.png",
+                ts + session.start_ms() as i64
+            ));
+            for pixel in img.data.chunks_exact_mut(3) {
+                pixel.swap(0, 2)
+            }
+            if let Err(e) = image::save_buffer(
+                &path,
+                &img.data,
+                img.width as u32,
+                img.height as u32,
+                image::ColorType::Rgb8,
+            ) {
+                s.lock().unwrap().status.last_error = Some(format!("结算截图失败: {e}"));
+                return None;
+            }
+            Some(path)
+        });
+        session.feed(t, &scene, snapshot)?;
         if matches!(session.state(), State::InMatch | State::TentativeEnd)
             && s.lock().unwrap().start.is_none()
         {
@@ -511,8 +557,8 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
                 }
             }
             pump(&mut live, s)?;
-            for (t, scene) in rx.try_iter() {
-                feed(t, scene)?;
+            for (t, scene, summary) in rx.try_iter() {
+                feed(t, scene, summary)?;
             }
             ensure!(!consumer.is_finished(), "scene worker stopped");
         }
@@ -527,8 +573,8 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         // Salvage any accepted samples without enqueueing a failed recording.
         return crate::mf_writer::after_cleanup(Err(error), sink.finish(0).map(|_| ()));
     }
-    for (t, scene) in rx {
-        feed(t, scene)?;
+    for (t, scene, summary) in rx {
+        feed(t, scene, summary)?;
     }
     session.finish(start.elapsed().as_millis() as u64)?;
 
@@ -551,7 +597,7 @@ fn auto_match_toasts() -> Result<()> {
     use apex_events::SceneFrame;
     let d = tempfile::tempdir()?;
     let config = RecorderConfig {
-        db_path: d.path().join("games.db"),
+        db_path: d.path().join("review.sqlite"),
         output_dir: d.path().into(),
         ..Default::default()
     };
@@ -573,11 +619,17 @@ fn auto_match_toasts() -> Result<()> {
     begin(&shared, path, Instant::now());
     let event = || shared.lock().unwrap().status.last_event.clone().unwrap();
     assert_eq!(event().kind, "match_started");
-    for t in 3..6 {
+    let mut summary = SceneFrame::new("other");
+    summary.match_context = true;
+    let snapshot = d.path().join("summary.png");
+    image::GrayImage::new(640, 360).save(&snapshot)?;
+    session.feed(3000, &summary, Some(snapshot.clone()))?;
+    for t in 4..7 {
         session.feed(t * 1000, &SceneFrame::new("lobby"), None)?;
     }
     let status = shared.clone();
     session.before_enqueue = Some(Box::new(move |job| {
+        assert_eq!(job.summary.as_ref(), Some(&snapshot));
         markers(&status, &job.path, 2000)?;
         assert_eq!(
             status
@@ -593,7 +645,7 @@ fn auto_match_toasts() -> Result<()> {
         Ok(())
     }));
     session
-        .feed(6000, &SceneFrame::new("lobby"), None)?
+        .feed(7000, &SceneFrame::new("lobby"), None)?
         .unwrap();
 
     assert_eq!(session.state(), State::Idle);
@@ -604,5 +656,21 @@ fn auto_match_toasts() -> Result<()> {
         thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(event().seq, 4);
+    let id = event().detail;
+    assert_eq!(
+        shared
+            .lock()
+            .unwrap()
+            .status
+            .queue_status
+            .last_analyzed_match_id
+            .as_ref(),
+        Some(&id)
+    );
+    assert!(
+        apex_store::Store::open(config.db_path)?
+            .review(&id)?
+            .is_some()
+    );
     Ok(())
 }

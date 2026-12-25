@@ -86,10 +86,18 @@ fn hud(img: &RgbImage, [x, y, w, h]: [i32; 4]) -> Result<Image<u8>> {
     }
     Image::new(w as usize, h as usize, 3, rgb.into_raw())
 }
-fn stats(path: &Path, opts: &Analysis) -> Result<Stats> {
+fn stats(path: &Path, opts: &Analysis, partial: bool) -> Result<Stats> {
     let fields = summary_ocr::parse(&image::open(path)?.to_luma8(), opts.pack, opts.ocr)?;
     let get = |key: &str| fields.get(key).copied().flatten();
-    let required = |key: &str| get(key).with_context(|| format!("missing summary field {key}"));
+    ensure!(
+        fields.iter().any(|(k, v)| k != "legend" && v.is_some()),
+        "no summary fields"
+    );
+    let required = |key: &str| -> Result<Option<i64>> {
+        let value = get(key);
+        ensure!(partial || value.is_some(), "missing summary field {key}");
+        Ok(value)
+    };
     Ok(Stats {
         placement: get("placement"),
         kills: required("kills")?,
@@ -157,7 +165,8 @@ fn analyze_inner(
     let mut death = apex_vision::death::Detector::default();
     let mut ring_zones = Vec::new();
     let mut next_scan = 0;
-    for (i, file) in frames(opts.input, fps, tmp.path())?.iter().enumerate() {
+    let files = frames(opts.input, fps, tmp.path())?;
+    for (i, file) in files.iter().enumerate() {
         checkpoint();
         let img = image::open(file).with_context(|| file.display().to_string())?;
         let rgb = img.to_rgb8();
@@ -271,14 +280,26 @@ fn analyze_inner(
     let review = Review {
         game,
         stats: if auto {
-            opts.summary.and_then(|p| stats(p, opts).ok())
+            opts.summary
+                .and_then(|p| stats(p, opts, true).ok())
+                .or_else(|| {
+                    let snapshot = opts.summary?;
+                    if snapshot.parent() == Some(opts.input) {
+                        return None;
+                    }
+                    let file = auto::summary_frame(&files, &checkpoint)?;
+                    stats(&file, opts, true).ok()
+                })
         } else {
-            opts.summary.map(|p| stats(p, opts)).transpose()?
+            opts.summary.map(|p| stats(p, opts, false)).transpose()?
         },
         combat_events,
         track_points,
         ring_zones,
     };
+    if auto {
+        store.save(&review)?;
+    }
     fs::create_dir_all(opts.out)?;
     let staging = tempfile::tempdir_in(opts.out)?;
     let json = "match_review.json";
@@ -305,7 +326,9 @@ fn analyze_inner(
         }
         canvas.save(staging.path().join(png))?;
     }
-    store.save(&review)?;
+    if !auto {
+        store.save(&review)?;
+    }
     for name in [json, png]
         .into_iter()
         .take(if opts.overlay { 2 } else { 1 })

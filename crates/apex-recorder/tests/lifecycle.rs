@@ -25,12 +25,13 @@ fn fixture() -> Result<(tempfile::TempDir, Session<FileSink>, Receiver<Status>)>
     Ok((d, Session::new(sink, 100000, q)?, rx))
 }
 fn complete(rx: &Receiver<Status>, id: &str) -> Result<()> {
-    for status in [
-        Status::Analyzing,
-        Status::Completed {
-            match_id: id.into(),
-        },
-    ] {
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(15))?,
+        Status::Analyzing(_)
+    ));
+    for status in [Status::Completed {
+        match_id: id.into(),
+    }] {
         assert_eq!(rx.recv_timeout(Duration::from_secs(15))?, status)
     }
     Ok(())
@@ -152,4 +153,23 @@ fn scene_sampling_and_hud_resume() -> Result<()> {
     assert_eq!(job.bookmarks, [3234]);
     assert_eq!(rx.recv()?, Status::Queued);
     complete(&rx, "apex-102000")
+}
+
+#[test]
+fn empty_decode_keeps_recording_and_reports_failure() -> Result<()> {
+    let (dir, mut session, rx) = fixture()?;
+    std::fs::remove_file(dir.path().join("one/000.png"))?;
+    session.feed(0, &SceneFrame::new("in_match_hud"), None)?;
+    let job = session.finish(2000)?.unwrap();
+    assert_eq!(rx.recv()?, Status::Queued);
+    assert!(matches!(rx.recv()?, Status::Analyzing(_)));
+    assert!(
+        matches!(rx.recv_timeout(Duration::from_secs(5))?,Status::Failed{error} if error.contains("no frames"))
+    );
+    let saved = apex_store::Store::open(dir.path().join("games.db"))?
+        .review("apex-100000")?
+        .unwrap();
+    assert_eq!(saved.game.status, "failed");
+    assert_eq!(saved.game.video_path.as_deref(), job.path.to_str());
+    Ok(())
 }

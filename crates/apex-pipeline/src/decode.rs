@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use std::path::Path;
 use windows::{
     Win32::{Media::MediaFoundation::*, System::Com::*},
-    core::{GUID, HSTRING},
+    core::HSTRING,
 };
 pub struct Runtime(std::marker::PhantomData<std::rc::Rc<()>>);
 impl Runtime {
@@ -86,17 +86,15 @@ pub fn decode_mp4_frames(path: &Path, fps: f64, out: &Path, checkpoint: impl Fn(
         "invalid sample rate"
     );
     let r = Reader::open(path)?;
-    let duration = r.duration()?;
+
     let (mut w, mut h, mut stride) = r.layout()?;
     let mut rgb = image::RgbImage::new(w, h);
     for i in 0u64.. {
         let target = (i as f64 * 10_000_000. / fps).round() as i64;
-        if target as u64 >= duration {
-            break;
-        }
+
         checkpoint();
         unsafe {
-            r.0.SetCurrentPosition(&GUID::zeroed(), &target.into())?;
+            // Decode forward to EOS. Seeking each sample repeatedly decodes the same GOP.
             loop {
                 let (mut flags, mut time, mut sample) = (0, 0, None);
                 r.0.ReadSample(

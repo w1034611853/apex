@@ -17,7 +17,7 @@ use std::{
 #[derive(Debug, PartialEq, Eq)]
 pub enum Status {
     Queued,
-    Analyzing,
+    Analyzing(std::path::PathBuf),
     Completed { match_id: String },
     Failed { error: String },
 }
@@ -43,7 +43,7 @@ pub struct Queue {
 }
 impl Queue {
     pub fn spawn(config: RecorderConfig) -> (Self, Receiver<Status>) {
-        let (jobs, rx) = mpsc::channel();
+        let (jobs, rx) = mpsc::channel::<CompletedRecording>();
         let (events, status) = mpsc::channel();
         let queue = Self {
             jobs,
@@ -55,8 +55,13 @@ impl Queue {
         std::thread::spawn(move || {
             for job in rx {
                 gate.wait();
-                let _ = events.send(Status::Analyzing);
-                let result = run(&config, job, &gate);
+                let _ = events.send(Status::Analyzing(job.path.clone()));
+                let result = run(&config, &job, &gate).map_err(|err| {
+                    if let Err(save) = save_failed(&config, &job) {
+                        return err.context(format!("无法保存录像记录: {save:#}"));
+                    }
+                    err
+                });
                 let _ = events.send(match result {
                     Ok(match_id) => Status::Completed { match_id },
                     Err(e) => Status::Failed {
@@ -149,7 +154,28 @@ fn decode(input: &Path, out: &Path, gate: &Gate) -> Result<()> {
     ensure!(status.success(), "ffmpeg failed: {status}");
     Ok(())
 }
-fn run(c: &RecorderConfig, job: CompletedRecording, gate: &Gate) -> Result<String> {
+fn save_failed(c: &RecorderConfig, job: &CompletedRecording) -> Result<()> {
+    use apex_store::{Match, Review, Store};
+    let mut db = Store::open(&c.db_path)?;
+    let id = format!("apex-{}", job.started_at);
+    if db.review(&id)?.is_none() {
+        db.save(&Review {
+            game: Match {
+                id,
+                started_at: job.started_at,
+                ended_at: Some(job.ended_at),
+                video_path: Some(job.path.display().to_string()),
+                map_name: "未知地图".into(),
+                legend: "未知传奇".into(),
+                status: "failed".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })?;
+    }
+    Ok(())
+}
+fn run(c: &RecorderConfig, job: &CompletedRecording, gate: &Gate) -> Result<String> {
     let id = format!("apex-{}", job.started_at);
     let tmp = tempfile::tempdir()?;
     let input = if job.path.is_dir() {
@@ -166,7 +192,7 @@ fn run(c: &RecorderConfig, job: CompletedRecording, gate: &Gate) -> Result<Strin
         AutoOverrides {
             pack_path: c.map_pack.is_file().then(|| c.map_pack.clone()),
             map_image: c.reference_map.is_file().then(|| c.reference_map.clone()),
-            summary: job.summary,
+            summary: job.summary.clone(),
             started_at: Some(job.started_at),
             recording: Some((job.path.clone(), job.ended_at)),
             ..Default::default()

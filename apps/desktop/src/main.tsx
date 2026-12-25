@@ -112,9 +112,18 @@ function Trend({ rows }: { rows: Row[] }) {
     </svg>
   );
 }
-function Overview({ rows, open }: { rows: Row[]; open: (id: string) => void }) {
-  const a = aggregate(rows);
-  const valid = rows.some((r) => r.stats),
+type Totals = ReturnType<typeof aggregate>;
+function Overview({
+  rows,
+  open,
+  totals,
+}: {
+  rows: Row[];
+  open: (id: string) => void;
+  totals?: Totals;
+}) {
+  const a = totals ?? aggregate(rows);
+  const valid = rows.some((r) => r.stats?.damage != null),
     rated = rows.some((r) => r.stats?.placement != null);
   const [group, set] = useState("传奇");
   return (
@@ -124,7 +133,9 @@ function Overview({ rows, open }: { rows: Row[]; open: (id: string) => void }) {
           总场次: a.total,
           吃鸡率: rated ? a.win.toFixed(1) + "%" : "—",
           场均伤害: valid ? Math.round(a.damage) : "—",
-          "K/D": valid ? a.kd.toFixed(2) : "—",
+          "K/D": rows.some((r) => r.stats?.kills != null)
+            ? a.kd.toFixed(2)
+            : "—",
           排位分净变化: rows.some((r) => r.stats?.rp_delta != null)
             ? signed(a.rp)
             : "—",
@@ -204,7 +215,9 @@ function Overview({ rows, open }: { rows: Row[]; open: (id: string) => void }) {
             {
               title: "击杀 / 助攻",
               render: (_, r) =>
-                r.stats ? r.stats.kills + " / " + r.stats.assists : "—",
+                r.stats
+                  ? (r.stats.kills ?? "—") + " / " + (r.stats.assists ?? "—")
+                  : "—",
             },
             { title: "伤害", render: (_, r) => r.stats?.damage ?? "—" },
             {
@@ -570,6 +583,12 @@ type LiveStatus = {
   output?: string;
   bookmark_count: number;
   analysis: string;
+  queue_status?: {
+    queued_count: number;
+    active_video?: string;
+    last_analyzed_match_id?: string;
+    last_analysis_error?: string;
+  };
   last_error?: string;
 };
 function RecorderPanel({
@@ -577,7 +596,7 @@ function RecorderPanel({
   refresh,
 }: {
   visible: boolean;
-  refresh: () => void;
+  refresh: (id?: string) => void;
 }) {
   const [s, set] = useState<LiveStatus>({
     state: "idle",
@@ -615,26 +634,49 @@ function RecorderPanel({
     [busy, lock] = useState(false);
   const active = s.state !== "idle",
     recording = s.state === "recording",
-    pending = s.analysis === "排队中" || s.analysis === "分析中";
+    pending =
+      !!s.queue_status?.active_video ||
+      !!s.queue_status?.queued_count ||
+      s.analysis === "排队中" ||
+      s.analysis === "分析中";
   useEffect(() => {
-    if (!desktop || (!visible && !active && !pending)) return;
+    if (!desktop) return;
     let live = true;
     const poll = () =>
-      invoke<LiveStatus>("get_recorder_status")
+      invoke<LiveStatus>("get_recorder_status", { passive: !visible })
         .then((v) => {
           if (live) set(v);
         })
         .catch(fail);
     poll();
-    const id = setInterval(poll, 1500);
+    const id = setInterval(poll, visible || active || pending ? 1500 : 4000);
     return () => {
       live = false;
       clearInterval(id);
     };
   }, [visible, active, pending]);
   useEffect(() => {
-    if (s.analysis === "已完成") refresh();
-  }, [s.analysis]);
+    const id = s.queue_status?.last_analyzed_match_id;
+    if (id || s.queue_status?.last_analysis_error) refresh(id);
+  }, [
+    s.queue_status?.last_analyzed_match_id,
+    s.queue_status?.last_analysis_error,
+  ]);
+  async function retry() {
+    lock(true);
+    try {
+      refresh(
+        await invoke<string>("analyze_match_auto", {
+          videoPath: s.output,
+          recorded: true,
+        }),
+      );
+    } catch (e) {
+      fail(e);
+    } finally {
+      lock(false);
+    }
+  }
   async function act(command: string) {
     lock(true);
     try {
@@ -644,7 +686,11 @@ function RecorderPanel({
           label,
           runAnalysis: settings.auto_analyze,
         });
-        set(await invoke<LiveStatus>("get_recorder_status"));
+        set(
+          await invoke<LiveStatus>("get_recorder_status", {
+            passive: !visible,
+          }),
+        );
       } else if (command === "add_bookmark")
         set({ ...s, bookmark_count: s.bookmark_count + 1 });
       else if (command === "stop_recording") set({ ...s, state: "idle" });
@@ -666,15 +712,22 @@ function RecorderPanel({
     }
   }
   if (!visible)
-    return active ? (
-      <Button
-        danger={recording}
-        onClick={() => act("stop_recording")}
-        disabled={busy || s.state === "stopping"}
-      >
-        {phases[s.state]} · 停止
-      </Button>
-    ) : null;
+    return (
+      <>
+        {s.queue_status?.last_analysis_error && (
+          <Alert type="error" message={s.queue_status.last_analysis_error} />
+        )}
+        {active ? (
+          <Button
+            danger={recording}
+            onClick={() => act("stop_recording")}
+            disabled={busy || s.state === "stopping"}
+          >
+            {phases[s.state]} · 停止
+          </Button>
+        ) : null}
+      </>
+    );
   return (
     <Card
       style={{ marginBottom: 20 }}
@@ -694,8 +747,16 @@ function RecorderPanel({
           <Tag color={s.zero_copy_supported ? "cyan" : "default"}>
             硬件编码 · {s.detected_encoders.join(" / ") || "未检测"}
           </Tag>
-          <Tag color={s.native_media_foundation || s.ffmpeg_available ? "green" : "default"}>
-            {s.native_media_foundation ? "原生引擎 · 就绪 (零外部依赖)" : `FFmpeg · ${s.ffmpeg_available ? "就绪" : "未检测"}`}
+          <Tag
+            color={
+              s.native_media_foundation || s.ffmpeg_available
+                ? "green"
+                : "default"
+            }
+          >
+            {s.native_media_foundation
+              ? "原生引擎 · 就绪 (零外部依赖)"
+              : `FFmpeg · ${s.ffmpeg_available ? "就绪" : "未检测"}`}
           </Tag>
           <Tag color={s.templates_loaded ? "green" : "default"}>
             {s.templates_loaded ? "模板就绪" : "模板未加载"}
@@ -709,7 +770,8 @@ function RecorderPanel({
             场景 · {s.scene_kind || "等待"} / 对局 · {s.match_state || "空闲"}
           </Tag>
           <span>
-            书签 {s.bookmark_count}　分析队列 · {s.analysis || "空闲"}
+            书签 {s.bookmark_count}　分析队列 · {s.analysis || "空闲"} · 等待{" "}
+            {s.queue_status?.queued_count ?? 0} {s.queue_status?.active_video}
           </span>
         </Space>
         <Alert
@@ -799,7 +861,9 @@ function RecorderPanel({
               <Switch
                 disabled={!loaded || active}
                 checked={settings.microphone ?? false}
-                onChange={(microphone) => configure({ ...settings, microphone })}
+                onChange={(microphone) =>
+                  configure({ ...settings, microphone })
+                }
               />
               混入麦克风（本次会话）
             </Space>
@@ -834,7 +898,27 @@ function RecorderPanel({
             </Button>
           </Space.Compact>
         </Space>
-        {s.output && <Typography.Text copyable>{s.output}</Typography.Text>}
+        {s.output && (
+          <Space>
+            <Typography.Text copyable>{s.output}</Typography.Text>
+            <Button
+              disabled={
+                !desktop ||
+                busy ||
+                recording ||
+                pending ||
+                s.state === "stopping"
+              }
+              onClick={retry}
+            >
+              分析此录像
+            </Button>
+          </Space>
+        )}
+        {s.queue_status?.last_analysis_error &&
+          s.queue_status.last_analysis_error !== s.last_error && (
+            <Alert type="error" message={s.queue_status.last_analysis_error} />
+          )}
         {s.last_error && <Alert showIcon type="error" message={s.last_error} />}
       </Space>
     </Card>
@@ -956,14 +1040,28 @@ function ImportView({ reload }: { reload: (id?: string) => void }) {
 function App() {
   const [page, go] = useState("0"),
     [rows, set] = useState<Row[]>([]),
+    [totals, setTotals] = useState<Totals>(),
     [id, choose] = useState(""),
     [r, show] = useState<Review>();
   function open(id: string) {
     choose(id);
     go("1");
   }
+  async function loadRows() {
+    const [data, summary] = await Promise.all([
+      list(),
+      desktop
+        ? invoke<Totals>("get_stats_overview").catch((e) => {
+            fail(e);
+            return undefined;
+          })
+        : undefined,
+    ]);
+    setTotals(summary || undefined);
+    return data;
+  }
   function reload(id?: string) {
-    list()
+    loadRows()
       .then((data) => {
         set(data);
         if (id) open(id);
@@ -985,7 +1083,7 @@ function App() {
     return () => {
       live = false;
     };
-  }, [page, id]);
+  }, [page, id, rows]);
   return (
     <Layout>
       <Layout.Sider width={212} breakpoint="lg" collapsedWidth={64}>
@@ -1016,7 +1114,14 @@ function App() {
         </header>
         <RecorderPanel
           visible={page === "3"}
-          refresh={() => list().then(set).catch(fail)}
+          refresh={(ready) => {
+            loadRows()
+              .then((data) => {
+                set(data);
+                choose((current) => current || ready || data[0]?.game.id || "");
+              })
+              .catch(fail);
+          }}
         />
         {page === "3" ? (
           <ImportView reload={reload} />
@@ -1027,7 +1132,7 @@ function App() {
             </Button>
           </Empty>
         ) : page === "0" ? (
-          <Overview rows={rows} open={open} />
+          <Overview rows={rows} open={open} totals={totals} />
         ) : page === "2" ? (
           <Density maps={[...new Set(rows.map((r) => r.game.map_name))]} />
         ) : (

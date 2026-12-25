@@ -10,7 +10,7 @@ fn sample(id: &str, map: &str) -> Review {
             ..Default::default()
         },
         stats: Some(Stats {
-            kills: 3,
+            kills: Some(3),
             rp_delta: Some(-5),
             ..Default::default()
         }),
@@ -94,6 +94,33 @@ fn filters_and_counts() -> rusqlite::Result<()> {
             .map(|p| (p.kind.as_str(), p.count))
             .collect::<Vec<_>>(),
         [("combat", 1), ("death", 1), ("drop", 2)]
+    );
+    Ok(())
+}
+
+#[test]
+fn upgrade_keeps_existing_stats() -> rusqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("review.sqlite");
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute_batch(include_str!("../src/001.sql"))?;
+    db.execute_batch(
+        "INSERT INTO matches(id,started_at,status,map_name,mode,legend) VALUES('old',123,'complete','map','ranked','Ash');
+ INSERT INTO match_stats VALUES('old',3,4,2,1,1024,60,-5);",
+    )?;
+    drop(db);
+    let db = Store::open(path)?;
+    assert_eq!(
+        db.stats("old")?,
+        Some(Stats {
+            placement: Some(3),
+            kills: Some(4),
+            assists: Some(2),
+            participations: Some(1),
+            damage: Some(1024),
+            survival_secs: Some(60),
+            rp_delta: Some(-5)
+        })
     );
     Ok(())
 }

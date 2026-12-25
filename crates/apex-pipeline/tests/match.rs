@@ -102,7 +102,7 @@ fn real_detector_through_store_and_exports() -> anyhow::Result<()> {
             overlay: true,
         },
     )?;
-    assert_eq!(review.stats.as_ref().unwrap().kills, 1);
+    assert_eq!(review.stats.as_ref().unwrap().kills, Some(1));
     assert_eq!(review.track_points.len(), 2);
     assert!((review.ring_zones[0].radius - 54.).abs() < 1.);
     let kill = &review.combat_events[0];
