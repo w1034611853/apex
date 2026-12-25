@@ -1,0 +1,13 @@
+[package]
+name="apex-probe"
+version="0.1.0"
+edition.workspace=true
+license.workspace=true
+
+[dependencies]
+image.workspace=true
+serde_json.workspace=true
+apex-vision={path="../../crates/apex-vision"}
+clap={version="4",features=["derive"]}
+tempfile="3"
+anyhow="1"
