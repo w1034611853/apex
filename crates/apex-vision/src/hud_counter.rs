@@ -11,6 +11,7 @@ pub struct HudDeltaEvent {
 #[derive(Default)]
 pub struct HudCounterTracker {
     confirmed: [Option<i64>; 3],
+    damage_seen_ms: Option<i64>,
     pending: [Option<(i64, i64)>; 3],
 }
 pub fn read(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<[i64; 3]> {
@@ -84,7 +85,10 @@ pub fn read(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<[i64; 3]> {
         {
             return Some([k, a, d]);
         }
-        if let [k @ 0..=60, a @ 0..=60, d @ 0..=30000] = values[..] {
+        if let [k @ 0..=60, a @ 0..=60, d @ 0..=9999] = values[..]
+            && (0.45..0.75).contains(&(row.y + row.h / 2.))
+            && (img.height() < 720 || row.x < 0.55 && row.x + row.w <= 0.78)
+        {
             return Some([k, a, d]);
         }
     }
@@ -110,6 +114,20 @@ impl HudCounterTracker {
         };
         for i in [2, 0, 1] {
             let v = values[i];
+            // A leading digit error can persist across multiple frames. Allow
+            // burst damage and widen the budget after a gap in matching reads.
+            if i == 2
+                && let Some(old) = self.damage()
+            {
+                if old == v {
+                    self.damage_seen_ms = Some(t);
+                } else if let Some(at) = self.damage_seen_ms
+                    && v - old > 600 + (t - at).clamp(0, 60000) / 10
+                {
+                    self.pending[i] = None;
+                    continue;
+                }
+            }
             // A single bad digit must not synthesize a whole squad of events.
             if i < 2 && self.confirmed[i].is_some_and(|old| v - old > 3) {
                 self.pending[i] = None;
@@ -124,6 +142,9 @@ impl HudCounterTracker {
                 && (1..=2500).contains(&(t - at))
             {
                 self.pending[i] = None;
+                if i == 2 {
+                    self.damage_seen_ms = Some(t);
+                }
                 if let Some(old) = self.confirmed[i].replace(v)
                     && i < 2
                 {
@@ -183,4 +204,13 @@ fn repeated_ocr_spike_cannot_create_eight_assists() {
     }
     assert_eq!(tracker.elims(), Some(0));
     assert_eq!(tracker.damage(), Some(100));
+}
+
+#[test]
+fn repeated_damage_digit_error_does_not_poison_later_reads() {
+    let mut h = HudCounterTracker::default();
+    for (i, d) in [568, 568, 7568, 7568, 601, 601].into_iter().enumerate() {
+        h.update(i as i64 * 1000, Some([0, 0, d]), false);
+    }
+    assert_eq!(h.damage(), Some(601));
 }

@@ -149,8 +149,9 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
     let top = || boxes.iter().filter(|b| b.y < 0.30);
     if top().any(|b| has(&b.key(), WIN)) {
         stats.placement = Some(1)
-    } else if let Some(p) = top().find(|b| has(&b.key(), PLACE)) {
-        stats.placement = nearby(p, top(), |s| {
+    } else if let Some(p) = top().find(|b| has(&b.key(), PLACE) || b.key().starts_with(['第', '#']))
+    {
+        stats.placement = nearby(p, top().filter(|v| (v.y - p.y).abs() < 0.045), |s| {
             semantic(s)
                 .placement
                 .or_else(|| s.parse().ok())
@@ -172,6 +173,14 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
                 .find_map(|b| semantic(&format!("{}RP", b.key())).rp_delta);
             return stats;
         }
+        // SC progress bars show the current division fraction and next tier cost.
+        if boxes.iter().any(|b| b.key().contains("排位") && b.y < 0.18)
+            && boxes
+                .iter()
+                .any(|b| b.key().contains("RP") && (0.26..0.4).contains(&b.y))
+        {
+            return stats;
+        }
         let fees: Vec<_> = boxes
             .iter()
             .filter(|b| b.key().contains("ENTRYCOST"))
@@ -187,6 +196,7 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
             let key = b.key();
             let parsed = semantic(&b.text);
             if has(&key, RP) || parsed.rank_tier.is_some() {
+                let tier_anchor = parsed.rank_tier.is_some();
                 stats.rank_tier = parsed.rank_tier.or(stats.rank_tier);
                 stats.rp_delta = parsed.rp_delta.or(stats.rp_delta).or_else(|| {
                     nearby(b, boxes.iter().filter(eligible), |v| {
@@ -194,11 +204,13 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
                         semantic(&format!("{}RP", &v[start..])).rp_delta
                     })
                 });
-                stats.rank_points = stats.rank_points.max(parsed.rank_points).max(nearby(
-                    b,
-                    boxes.iter().filter(eligible),
-                    |v| v.parse::<u32>().ok().filter(|n| *n >= 100).map(i64::from),
-                ));
+                if tier_anchor || has(&key, &["TOTALRP", "总排位分", "当前积分"]) {
+                    stats.rank_points = stats.rank_points.max(parsed.rank_points).max(nearby(
+                        b,
+                        boxes.iter().filter(eligible),
+                        |v| v.parse::<u32>().ok().filter(|n| *n >= 100).map(i64::from),
+                    ));
+                }
             }
         }
         return stats;
@@ -268,7 +280,15 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
         if has(&key, D) {
             stats.damage = s
                 .damage
-                .or_else(|| nearby(b, card(), |v| v.parse::<u32>().ok().map(i64::from)))
+                .or_else(|| {
+                    nearby(
+                        b,
+                        card().filter(|v| {
+                            (v.x - b.x).abs() < 0.045 && (-0.01..0.08).contains(&(v.y - b.y))
+                        }),
+                        |v| v.parse::<u32>().ok().map(i64::from),
+                    )
+                })
                 .or(stats.damage)
         }
         if has(
@@ -292,6 +312,26 @@ fn spatial() {
         w: 0.08,
         h: 0.02,
     };
+    for text in ["14", "14/20", "#14"] {
+        assert_eq!(
+            parse_spatial_summary(
+                &[
+                    bx(0.65, 0.12, "小队排名"),
+                    bx(0.73, 0.12, "第"),
+                    bx(0.78, 0.12, text)
+                ],
+                None
+            )
+            .placement,
+            Some(14)
+        );
+    }
+    for text in ["5 RP", "7 RP", "9 RP"] {
+        assert_eq!(
+            parse_spatial_summary(&[bx(0.4, 0.3, text)], None).rank_points,
+            None
+        );
+    }
     let change = parse_spatial_summary(
         &[
             bx(0.44, 0.20, "-16"),

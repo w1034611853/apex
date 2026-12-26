@@ -424,6 +424,7 @@ fn semantic(raw: &str) -> SummaryStats {
     let rank_points = POINTS
         .captures_iter(&unsigned)
         .filter_map(|m| num(m.get(1).or(m.get(2)).map(|v| v.as_str())))
+        .filter(|n| *n >= 100)
         .max();
     let survival_secs =
         capture!(r"(?:存活时间|存活時間|生存时间|生存時間|survived):?([0-9]+:[0-9]{2})")

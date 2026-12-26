@@ -373,13 +373,13 @@ fn replay_png_sequence() -> Result<()> {
     };
     let lobby = build(&[("ready_border", 247, 297), ("mode_border", 0, 268)])?;
     let mut hud = build(&[("health_border", 37, 313), ("control_objectives", 287, 24)])?;
-    let tile = imageops::crop_imm(&map, 12, 18, 82, 82).to_image();
+    let tile = imageops::crop_imm(&map, 12, 18, 93, 93).to_image();
     imageops::replace(
         &mut hud,
-        &image::DynamicImage::ImageLuma8(imageops::resize(&tile, 240, 240, imageops::Nearest))
+        &image::DynamicImage::ImageLuma8(imageops::resize(&tile, 224, 198, imageops::Nearest))
             .into_rgb8(),
-        51,
-        51,
+        58,
+        60,
     );
     let skull = image::load_from_memory(include_bytes!("../../../templates/apex/icons/skull.png"))?
         .into_rgb8();

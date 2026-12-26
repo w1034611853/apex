@@ -129,21 +129,35 @@ impl SceneMatcher {
             }
         }
         // SC 2026 tabs score lower. Require all three bright card tops over dark panels.
-        let match_context = kind == "other" && {
-            let tabs = score("summary_tabs")?;
-            tabs >= 0.8
-                || tabs >= 0.55
-                    && [80, 255, 435].into_iter().all(|x| {
-                        let row = |y: usize| {
-                            image.data[y * 640 + x..y * 640 + x + 35]
-                                .iter()
-                                .map(|&v| v as usize)
-                                .sum::<usize>()
-                                / 35
-                        };
-                        (98..=101).any(|y| row(y) > 90 && row(y + 3) < 45 && row(y - 3) < 50)
-                    })
+        // The active SC results tab is teal over a dark navigation strip.
+        // The spectate tab leaves the right side of the strip dark.
+        let results = frame.channels == 3 && frame.width * 9 == frame.height * 16 && {
+            let pixel = |x: usize| {
+                let i = 3 * ((45 * frame.height / 1080) * frame.width + x * frame.width / 1920);
+                &frame.data[i..i + 3]
+            };
+            [30, 1070, 1200].into_iter().all(|x| {
+                let [b, g, r] = pixel(x) else { return false };
+                *g > r.saturating_add(25) && g > b && b > r && (65..130).contains(g)
+            }) && pixel(450)[1] < 65
+                && (55..100).contains(&pixel(240)[1])
         };
+        let match_context = results
+            || kind == "other" && {
+                let tabs = score("summary_tabs")?;
+                tabs >= 0.8
+                    || tabs >= 0.55
+                        && [80, 255, 435].into_iter().all(|x| {
+                            let row = |y: usize| {
+                                image.data[y * 640 + x..y * 640 + x + 35]
+                                    .iter()
+                                    .map(|&v| v as usize)
+                                    .sum::<usize>()
+                                    / 35
+                            };
+                            (98..=101).any(|y| row(y) > 90 && row(y + 3) < 45 && row(y - 3) < 50)
+                        })
+            };
         if match_context {
             kind = "summary";
         }

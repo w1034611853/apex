@@ -331,13 +331,13 @@ fn selects_matching_backdrop() -> Result<()> {
         let stem = pack.file_stem().unwrap();
         map.save(maps.join(stem).with_extension("png"))?;
         if stem == "e_district" {
-            let tile = imageops::crop_imm(&map, 42, 24, 20, 20).to_image();
+            let tile = imageops::crop_imm(&map, 42, 24, 27, 27).to_image();
             let mut frame = image::GrayImage::new(640, 360);
             imageops::replace(
                 &mut frame,
-                &imageops::resize(&tile, 80, 80, imageops::Nearest),
-                17,
-                17,
+                &imageops::resize(&tile, 75, 66, imageops::Nearest),
+                19,
+                20,
             );
             frame.save(frames.join("000.png"))?;
         }

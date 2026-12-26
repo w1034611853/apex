@@ -64,8 +64,7 @@ impl Snapshot {
                         && e.timestamp_ms.abs_diff(d.timestamp_ms) <= 4000
                         && matches!(
                             (d.kind, e.kind.as_str()),
-                            ("elim", "kill" | "elim")
-                                | ("assist", "assist" | "assist_elim" | "assist_knock")
+                            ("elim", "kill" | "elim") | ("assist", "assist" | "assist_elim")
                         )
                 })
                 .min_by_key(|(_, e)| e.timestamp_ms.abs_diff(d.timestamp_ms))
@@ -121,7 +120,7 @@ impl Snapshot {
             match e.kind.as_str() {
                 "kill" | "elim" => c.kills += 1,
                 "knock" => c.knocks += 1,
-                "assist_knock" | "assist_elim" | "assist" => c.assists += 1,
+                "assist_elim" | "assist" => c.assists += 1,
                 "death" => c.deaths += 1,
                 _ => (),
             }
@@ -165,6 +164,14 @@ impl Snapshot {
         let mut combat_events = self.events;
         combat_events.extend(self.extra);
         combat_events.extend(missing);
+        // Keep provisional knock markers for replay, outside the final assist count.
+        for event in &mut combat_events {
+            if event.kind == "assist_knock"
+                || (s.assists == Some(0) && matches!(event.kind.as_str(), "assist" | "assist_elim"))
+            {
+                event.counted = false;
+            }
+        }
         combat_events.sort_by_key(|e| e.timestamp_ms);
         for e in &mut combat_events {
             (e.map_x, e.map_y) = align::position(&track_points, e.timestamp_ms, 2000).unzip();
@@ -406,6 +413,7 @@ impl LiveMatchAnalyzer {
             let matcher = crate::session::bundled_matcher().ok();
             let mut counters = HudCounterTracker::default();
             let mut next_full = 0;
+            let mut pending_rp = None;
             for (t, img, post, spec) in ocr_rx {
                 // Green 2026 summary tab stays visible across recap, stats and RP.
                 // These pages can each last less than the normal four-second interval.
@@ -421,7 +429,13 @@ impl LiveMatchAnalyzer {
                         && tab(30)
                         && tab(1070)
                         && tab(1200));
-                if !post && !spec {
+                // The elimination banner precedes the animated squad ribbon.
+                // Detect the three large white glyphs of 排名第 before reading digits.
+                let recap = img.width() * 9 == img.height() * 16 && img.height() >= 720 && tab(30);
+                if recap && let Some(place) = elimination_place(&img, &ocr) {
+                    data.lock().unwrap().summary.placement = Some(place);
+                }
+                if !post && !spec && !recap {
                     let sample = hud_counter::read(&img, &ocr);
                     let jumps = counters.update(t, sample, false);
                     let mut snapshot = data.lock().unwrap();
@@ -462,8 +476,14 @@ impl LiveMatchAnalyzer {
                     recognized.then(|| summary_ocr::parse_spatial_summary(&boxes, hint.as_deref()));
                 // Full-frame OCR can join the damage digits to adjacent card art.
                 // Require the SC squad labels and preserve an explicit side-card match.
+                let squad_label = |b: &summary_ocr::OcrBox| {
+                    let key = b.text.replace(' ', "");
+                    ["击杀", "伤害", "击倒"]
+                        .iter()
+                        .any(|label| key.contains(label))
+                };
                 if post
-                    && boxes.iter().any(|b| b.text.contains("击倒"))
+                    && boxes.iter().any(squad_label)
                     && !hint.as_deref().filter(|h| !h.is_empty()).is_some_and(|h| {
                         boxes.iter().any(|b| {
                             b.y >= 0.22
@@ -484,23 +504,95 @@ impl LiveMatchAnalyzer {
                         imageops::CatmullRom,
                     );
                     if let Ok(lines) = ocr.recognize_boxes(&card)
-                        && lines.iter().any(|b| b.text.contains("击倒"))
-                        && let Some(damage) = lines
-                            .iter()
-                            .find(|b| (0.57..0.64).contains(&b.y))
-                            .and_then(|b| b.text.trim().parse::<u32>().ok())
-                            .filter(|v| *v <= 9999)
+                        && lines.iter().any(squad_label)
                     {
-                        parsed.get_or_insert_with(Default::default).damage =
-                            Some(i64::from(damage));
+                        let stats = parsed.get_or_insert_with(Default::default);
+                        let row = |lo, hi| {
+                            lines
+                                .iter()
+                                .find(|b| b.x < 0.12 && (lo..hi).contains(&b.y))
+                                .map(|b| b.text.trim())
+                        };
+                        if let Some(damage) = row(0.57, 0.64)
+                            .and_then(|v| v.parse::<u32>().ok())
+                            .filter(|v| *v <= 9999)
+                        {
+                            stats.damage = Some(damage.into());
+                        }
+                        if let Some((m, s)) = row(0.78, 0.86).and_then(|v| v.split_once(':'))
+                            && let (Ok(m), Ok(s)) = (m.parse::<u32>(), s.parse::<u32>())
+                            && m < 60
+                            && s < 60
+                        {
+                            stats.survival_secs = Some((60 * m + s).into());
+                        }
                     }
                 }
-                let mut snap = data.lock().unwrap();
-                if let Some(stats) = parsed {
+                if post
+                    && let Some(stats) = &mut parsed
+                    && img.width() * 9 == img.height() * 16
+                {
+                    stats.placement = gold_placement(&img, &ocr).or(stats.placement);
+                }
+                if let Some(mut stats) = parsed {
+                    // A gameplay badge or a spectator's RP is not a final balance.
+                    if !post {
+                        stats.placement = None;
+                        stats.rank_points = None;
+                        stats.rank_tier = None;
+                        stats.rp_delta = None;
+                    }
+                    if post
+                        && img.width() * 9 == img.height() * 16
+                        && boxes
+                            .iter()
+                            .any(|b| b.text.replace(' ', "").contains("排位点数"))
+                    {
+                        let amount = imageops::crop_imm(
+                            &*img,
+                            842 * img.width() / 1920,
+                            210 * img.height() / 1080,
+                            108 * img.width() / 1920,
+                            34 * img.height() / 1080,
+                        )
+                        .to_image();
+                        let digits = imageops::grayscale(&imageops::resize(
+                            &amount,
+                            324,
+                            102,
+                            imageops::CatmullRom,
+                        ));
+                        if let Ok(raw) = ocr.read(&digits)
+                            && raw.trim().starts_with(['+', '-', '−'])
+                            && let Ok(delta) = raw.trim().replace('−', "-").parse::<i64>()
+                        {
+                            stats.rp_delta = Some(delta);
+                        }
+                        // The SC change animates through many signed amounts. Only
+                        // persist a reading repeated on a later sample of this panel.
+                        let current = stats.rp_delta.take();
+                        if let Some(value) = current
+                            && pending_rp
+                                .is_some_and(|(at, v)| t > at && t - at <= 2500 && v == value)
+                        {
+                            stats.rp_delta = Some(value);
+                        }
+                        pending_rp = current.map(|v| (t, v));
+                    }
+                    let mut snap = data.lock().unwrap();
+                    if snap.summary.placement.is_some()
+                        && stats.placement == Some(1)
+                        && !boxes
+                            .iter()
+                            .any(|b| b.text.contains("捍卫者") || b.text.contains("CHAMPION"))
+                    {
+                        stats.placement = None;
+                    }
                     snap.summary.merge_from(&stats);
                 }
                 // Keep raw post-match text even when OCR missed the screen label.
                 if replay {
+                    let mut snap = data.lock().unwrap();
                     for b in boxes {
                         if snap.lines.len() >= 80 {
                             break;
@@ -631,9 +723,9 @@ fn live_without_media() -> Result<()> {
         }
         let tile = imageops::crop_imm(&map, if t == 0 { 12 } else { 22 }, 18, 80, 80).to_image();
         let tile =
-            image::DynamicImage::ImageLuma8(imageops::resize(&tile, 240, 240, imageops::Nearest))
+            image::DynamicImage::ImageLuma8(imageops::resize(&tile, 224, 198, imageops::Nearest))
                 .to_rgb8();
-        imageops::replace(&mut img, &tile, 51, 51);
+        imageops::replace(&mut img, &tile, 58, 60);
         img.put_pixel(
             0,
             0,
@@ -779,4 +871,68 @@ fn hud_banner_overlap() {
         s.review(0, 12000, Path::new("test")).stats.unwrap().damage,
         Some(500)
     );
+}
+
+// The gold 第 glyph precedes the placement on the red squad ribbon.
+// Its left edge moves when the number grows to two digits.
+fn gold_placement(img: &RgbImage, ocr: &dyn summary_ocr::OcrBackend) -> Option<i64> {
+    let gold = |x, y| {
+        let [r, g, b] = img
+            .get_pixel(
+                (1420u32 + x) * img.width() / 1920,
+                (148u32 + y) * img.height() / 1080,
+            )
+            .0;
+        r > 180 && g > 110 && b < 100
+    };
+    let start = (0u32..65).find(|&x| (0u32..59).filter(|&y| gold(x, y)).count() >= 3)?;
+    if (start..start + 60)
+        .filter(|&x| (0u32..59).any(|y| gold(x, y)))
+        .count()
+        < 42
+    {
+        return None;
+    }
+    let left = start + 70;
+    let mask = image::GrayImage::from_fn((185 - left + 12) * 3, 71 * 3, |x, y| {
+        let ink = x >= 18
+            && x < 18 + (185 - left) * 3
+            && (18..195).contains(&y)
+            && gold(left + x / 3 - 6, y / 3 - 6);
+        image::Luma([if ink { 0 } else { 255 }])
+    });
+    ocr.read(&mask)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|n| (1..=20).contains(n))
+}
+
+fn elimination_place(img: &RgbImage, ocr: &dyn summary_ocr::OcrBackend) -> Option<i64> {
+    let white = |x: u32, y: u32| {
+        img.get_pixel(x * img.width() / 1920, y * img.height() / 1080)
+            .0
+            .iter()
+            .all(|v| *v > 180)
+    };
+    for x in [770, 862, 958] {
+        let count = (455..534)
+            .step_by(3)
+            .flat_map(|y| (x..x + 85).step_by(3).map(move |x| (x, y)))
+            .filter(|&(x, y)| white(x, y))
+            .count();
+        if !(155..350).contains(&count) {
+            return None;
+        }
+    }
+    let mask = image::GrayImage::from_fn(114, 90, |x, y| {
+        image::Luma([if white(1056 + x, 450 + y) { 0 } else { 255 }])
+    });
+    ocr.read(&mask)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|n| (1..=20).contains(n))
 }
