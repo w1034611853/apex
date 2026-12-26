@@ -4,6 +4,7 @@ use crate::mf_writer::Recording;
 use crate::*;
 use anyhow::{Context, Result};
 use apex_events::cv::Image;
+use apex_vision::geometry::AspectMode;
 use replayed_capture::{
     AudioBackend, CaptureBackend as Video, GpuTexture, platform, target::CaptureTarget,
     wgc::WgcCapture,
@@ -22,6 +23,7 @@ struct AnalysisSlot {
 pub struct NativeSink {
     pub dir: PathBuf,
     pub epoch: i64,
+    aspect_mode: AspectMode,
     analysis: Rc<RefCell<AnalysisSlot>>,
     active: Rc<RefCell<Option<(PathBuf, Recording)>>>,
 }
@@ -32,10 +34,11 @@ impl NativeSink {
     pub(crate) fn completed(&self) -> Option<LiveMatchAnalyzer> {
         self.analysis.borrow_mut().completed.take()
     }
-    pub fn new(dir: PathBuf, epoch: i64) -> Self {
+    pub fn new(dir: PathBuf, epoch: i64, aspect_mode: AspectMode) -> Self {
         Self {
             dir,
             epoch,
+            aspect_mode,
             ..Default::default()
         }
     }
@@ -52,7 +55,10 @@ impl RecordingSink for NativeSink {
         } else {
             *active = Some((path, Recording::default()));
             let mut a = self.analysis.borrow_mut();
-            a.active = Some(LiveMatchAnalyzer::new(self.epoch + t as i64));
+            a.active = Some(LiveMatchAnalyzer::new(
+                self.epoch + t as i64,
+                self.aspect_mode,
+            ));
             a.origin = None;
             a.next = 0;
             a.post = false;

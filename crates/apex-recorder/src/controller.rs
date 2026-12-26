@@ -451,7 +451,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
     fs::create_dir_all(&c.output_dir)?;
     let _runtime = apex_pipeline::decode::Runtime::start()?;
     let ts = epoch();
-    let mut sink = windows::NativeSink::new(c.output_dir.clone(), ts);
+    let mut sink = windows::NativeSink::new(c.output_dir.clone(), ts, c.aspect_mode);
     let (mut live, mut samples) = windows::LiveCapture::open(
         c,
         target,

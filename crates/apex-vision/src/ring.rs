@@ -91,12 +91,34 @@ pub fn detect(img: &RgbImage) -> Option<Ring> {
 
 /// Require a square viewport with a sustained contrast step on both sides.
 pub fn is_big_map_frame(img: &RgbImage, layout: &crate::layout::Pack) -> bool {
-    let Some((x, y, w, h)) = crate::layout::bounds(img.width(), img.height(), layout.big_map)
-    else {
+    let Some(rect) = crate::layout::bounds(img.width(), img.height(), layout.big_map) else {
         return false;
     };
+    is_big_map_region(img, rect, rect.2)
+}
+
+pub fn is_big_map_frame_with_geometry(
+    img: &RgbImage,
+    layout: &crate::layout::Pack,
+    geometry: crate::geometry::FrameGeometry,
+) -> bool {
+    if geometry.horizontal_stretch_factor == 1.0 {
+        return is_big_map_frame(img, layout);
+    }
+    let Some(rect) = crate::layout::bounds_with_geometry(geometry, layout.big_map) else {
+        return false;
+    };
+    let logical_width = (rect.2 as f32 / geometry.horizontal_stretch_factor).round() as u32;
+    is_big_map_region(img, rect, logical_width)
+}
+
+fn is_big_map_region(
+    img: &RgbImage,
+    (x, y, w, h): (u32, u32, u32, u32),
+    logical_width: u32,
+) -> bool {
     let d = (w / 50).max(1);
-    if w < 32 || w.abs_diff(h) > 1 || x < d || x + w + d > img.width() {
+    if logical_width < 32 || logical_width.abs_diff(h) > 1 || x < d || x + w + d > img.width() {
         return false;
     }
     let light = |u, v| img.get_pixel(u, v).0.iter().map(|&c| c as i32).sum::<i32>() / 3;
@@ -193,6 +215,22 @@ pub fn shaded_first_zone(img: &RgbImage) -> Option<Ring> {
         }
     }
     result
+}
+
+#[test]
+fn stretched_map_edges_use_logical_square() {
+    use crate::geometry::{AspectMode, FrameGeometry};
+    let pack = crate::layout::Pack::default();
+    let geometry = FrameGeometry::new(640, 360, AspectMode::Stretch4x3);
+    let (x, y, w, h) = crate::layout::bounds_with_geometry(geometry, pack.big_map).unwrap();
+    let mut img = RgbImage::new(640, 360);
+    image::imageops::replace(
+        &mut img,
+        &RgbImage::from_pixel(w, h, image::Rgb([100; 3])),
+        x as i64,
+        y as i64,
+    );
+    assert!(is_big_map_frame_with_geometry(&img, &pack, geometry));
 }
 
 #[test]

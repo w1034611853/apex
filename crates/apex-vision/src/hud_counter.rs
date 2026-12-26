@@ -1,5 +1,9 @@
 //! Confirm each counter independently so ongoing damage cannot mask a kill.
-use crate::{layout, summary_ocr::OcrBackend};
+use crate::{
+    geometry::{FrameGeometry, unstretch_roi_rgb},
+    layout,
+    summary_ocr::OcrBackend,
+};
 use image::{RgbImage, imageops};
 #[derive(Debug, Clone)]
 pub struct HudDeltaEvent {
@@ -19,9 +23,41 @@ pub struct HudCounterTracker {
 pub fn read(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<[i64; 3]> {
     let (x, y, w, h) = layout::bounds(img.width(), img.height(), [0.72, 0.02, 0.27, 0.12])?;
     let strip = imageops::crop_imm(img, x, y, w, h).to_image();
+    read_strip(strip, img.width(), img.height(), ocr)
+}
+
+pub fn read_with_geometry(
+    img: &RgbImage,
+    ocr: &dyn OcrBackend,
+    geometry: FrameGeometry,
+) -> Option<[i64; 3]> {
+    if geometry.horizontal_stretch_factor == 1.0 {
+        return read(img, ocr);
+    }
+    let (x, y, w, h) = layout::bounds_with_geometry(geometry, [0.72, 0.02, 0.27, 0.12])?;
+    let (pixels, width, height) = unstretch_roi_rgb(
+        img.as_raw(),
+        img.width(),
+        (x, y, w, h),
+        geometry.horizontal_stretch_factor,
+    );
+    read_strip(
+        RgbImage::from_raw(width, height, pixels)?,
+        img.width(),
+        img.height(),
+        ocr,
+    )
+}
+
+fn read_strip(
+    strip: RgbImage,
+    source_width: u32,
+    source_height: u32,
+    ocr: &dyn OcrBackend,
+) -> Option<[i64; 3]> {
     // Ranked HUD at 1080p. Damage has a separate outlined plate even
     // when the skull/handshake/participation strip is entirely hidden.
-    if img.width() * 9 == img.height() * 16 && img.height() >= 720 {
+    if source_width * 9 == source_height * 16 && source_height >= 720 {
         let roi = imageops::resize(&strip, 519, 129, imageops::Triangle);
         let gray = imageops::grayscale(&roi);
         let bright = |x, y| gray.get_pixel(x, y)[0] > 190;
@@ -89,7 +125,7 @@ pub fn read(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<[i64; 3]> {
         }
         if let [k @ 0..=60, a @ 0..=60, d @ 0..=9999] = values[..]
             && (0.45..0.75).contains(&(row.y + row.h / 2.))
-            && (img.height() < 720 || row.x < 0.55 && row.x + row.w <= 0.78)
+            && (source_height < 720 || row.x < 0.55 && row.x + row.w <= 0.78)
         {
             return Some([k, a, d]);
         }

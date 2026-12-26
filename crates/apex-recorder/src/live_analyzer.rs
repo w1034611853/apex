@@ -6,13 +6,14 @@ use apex_events::{
 use apex_pipeline::{align, hud, zone};
 use apex_store::{CombatEvent, Match, Review, Stats, Store, TrackPoint};
 use apex_vision::{
+    geometry::{AspectMode, FrameGeometry, unstretch_gray, unstretch_roi_rgb},
     hud_counter::{self, HudCounterTracker, HudDeltaEvent},
     layout::{self, Pack},
     minimap, ring,
     summary_ocr::{self, SummaryStats},
 };
 use image::{
-    RgbImage,
+    GrayImage, RgbImage,
     imageops::{self, Triangle},
 };
 use std::{
@@ -242,6 +243,45 @@ impl Snapshot {
     }
 }
 
+fn gray_roi(img: &GrayImage, roi: layout::Roi, geometry: FrameGeometry) -> Option<GrayImage> {
+    if geometry.horizontal_stretch_factor == 1.0 {
+        return layout::crop(img, roi);
+    }
+    let rect = layout::bounds_with_geometry(geometry, roi)?;
+    let (pixels, width, height) = unstretch_gray(
+        img.as_raw(),
+        img.width(),
+        rect,
+        geometry.horizontal_stretch_factor,
+    );
+    GrayImage::from_raw(width, height, pixels)
+}
+
+fn rgb_roi(img: &RgbImage, roi: layout::Roi, geometry: FrameGeometry) -> Option<RgbImage> {
+    let rect = layout::bounds_with_geometry(geometry, roi)?;
+    if geometry.horizontal_stretch_factor == 1.0 {
+        let (x, y, w, h) = rect;
+        return Some(imageops::crop_imm(img, x, y, w, h).to_image());
+    }
+    let (pixels, width, height) = unstretch_roi_rgb(
+        img.as_raw(),
+        img.width(),
+        rect,
+        geometry.horizontal_stretch_factor,
+    );
+    RgbImage::from_raw(width, height, pixels)
+}
+
+fn unstretch_frame(img: &RgbImage, geometry: FrameGeometry) -> RgbImage {
+    let (pixels, width, height) = unstretch_roi_rgb(
+        img.as_raw(),
+        img.width(),
+        (0, 0, img.width(), img.height()),
+        geometry.horizontal_stretch_factor,
+    );
+    RgbImage::from_raw(width, height, pixels).expect("validated full-frame ROI")
+}
+
 struct MapTracker {
     pack: Pack,
     tracker: minimap::Tracker,
@@ -272,8 +312,12 @@ impl MapTracker {
             fallback,
         })
     }
-    fn locate(&mut self, img: &image::GrayImage) -> Option<(minimap::Fix, u32)> {
-        let tile = layout::crop(img, self.pack.minimap)?;
+    fn locate(
+        &mut self,
+        img: &image::GrayImage,
+        geometry: FrameGeometry,
+    ) -> Option<(minimap::Fix, u32)> {
+        let tile = gray_roi(img, self.pack.minimap, geometry)?;
         if let Some(fix) = self
             .tracker
             .locate(&imageops::resize(&tile, self.side, self.side, Triangle))
@@ -286,19 +330,28 @@ impl MapTracker {
             .map(|fix| (fix, *side))
     }
 }
-fn scan_map(maps: &mut [MapTracker], state: &Shared, t: i64, img: &RgbImage, locate: bool) {
+fn scan_map(
+    maps: &mut [MapTracker],
+    state: &Shared,
+    t: i64,
+    img: &RgbImage,
+    locate: bool,
+    geometry: FrameGeometry,
+) {
     let Some(first) = maps.first() else { return };
     let pack = &first.pack;
-    if let Some(r) = ring::shaded_first_zone(img) {
+    if geometry.horizontal_stretch_factor == 1.0
+        && let Some(r) = ring::shaded_first_zone(img)
+    {
         let mut s = state.lock().unwrap();
         if s.rings.is_empty() {
             s.rings.push(zone(&r, 1000. / 240., t, 0));
         }
-    } else if ring::is_big_map_frame(img, pack) {
-        if let Some((x, y, w, h)) = layout::bounds(img.width(), img.height(), pack.big_map)
-            && let Some(r) = ring::detect(&imageops::crop_imm(img, x, y, w, h).to_image())
+    } else if ring::is_big_map_frame_with_geometry(img, pack, geometry) {
+        if let Some(map) = rgb_roi(img, pack.big_map, geometry)
+            && let Some(r) = ring::detect(&map)
         {
-            let scale = 1000. / w as f64;
+            let scale = 1000. / map.width() as f64;
             let mut s = state.lock().unwrap();
             let n = s.rings.len();
             if r.confidence >= 0.25
@@ -313,7 +366,7 @@ fn scan_map(maps: &mut [MapTracker], state: &Shared, t: i64, img: &RgbImage, loc
         let gray = imageops::grayscale(img);
         let mut best: Option<(usize, minimap::Fix, u32)> = None;
         for (i, m) in maps.iter_mut().enumerate() {
-            if let Some((fix, side)) = m.locate(&gray)
+            if let Some((fix, side)) = m.locate(&gray, geometry)
                 && best
                     .as_ref()
                     .is_none_or(|(_, old, _)| fix.confidence > old.confidence)
@@ -398,20 +451,37 @@ pub(crate) struct LiveMatchAnalyzer {
 }
 impl LiveMatchAnalyzer {
     #[cfg(windows)]
-    pub fn new(start: i64) -> Self {
-        Self::spawn(start, summary_ocr::default_ocr_backend(), || {
-            apex_pipeline::bundled_packs()
-                .iter()
-                .filter_map(|p| MapTracker::load(p))
-                .collect()
-        })
+    pub fn new(start: i64, aspect_mode: AspectMode) -> Self {
+        Self::launch(
+            start,
+            summary_ocr::default_ocr_backend(),
+            || {
+                apex_pipeline::bundled_packs()
+                    .iter()
+                    .filter_map(|p| MapTracker::load(p))
+                    .collect()
+            },
+            false,
+            None,
+            aspect_mode,
+        )
     }
+    #[cfg(test)]
     fn spawn(
         start: i64,
         ocr: impl summary_ocr::OcrBackend + Send + 'static,
         load: impl FnOnce() -> Vec<MapTracker> + Send + 'static,
     ) -> Self {
-        Self::launch(start, ocr, load, false, None)
+        Self::spawn_with_aspect(start, ocr, load, AspectMode::Auto)
+    }
+    #[cfg(test)]
+    fn spawn_with_aspect(
+        start: i64,
+        ocr: impl summary_ocr::OcrBackend + Send + 'static,
+        load: impl FnOnce() -> Vec<MapTracker> + Send + 'static,
+        aspect_mode: AspectMode,
+    ) -> Self {
+        Self::launch(start, ocr, load, false, None, aspect_mode)
     }
     pub(crate) fn replay(hint: Option<String>, packs: Vec<std::path::PathBuf>) -> Self {
         Self::launch(
@@ -420,6 +490,7 @@ impl LiveMatchAnalyzer {
             move || packs.iter().filter_map(|p| MapTracker::load(p)).collect(),
             true,
             hint,
+            AspectMode::Auto,
         )
     }
     pub(crate) fn push(&self, t: i64, img: RgbImage, post: bool) -> Result<()> {
@@ -450,6 +521,7 @@ impl LiveMatchAnalyzer {
         load: impl FnOnce() -> Vec<MapTracker> + Send + 'static,
         replay: bool,
         hint: Option<String>,
+        aspect_mode: AspectMode,
     ) -> Self {
         fn enqueue<T>(tx: &SyncSender<T>, v: T, replay: bool) -> bool {
             if replay {
@@ -460,16 +532,16 @@ impl LiveMatchAnalyzer {
         }
         let state = Shared::default();
         let (tx, rx) = sync_channel::<(i64, ReadFrame, bool)>(1);
-        let (map_tx, map_rx) = sync_channel::<(i64, Arc<RgbImage>, bool)>(1);
-        let (ocr_tx, ocr_rx) = sync_channel::<(i64, Arc<RgbImage>, bool, bool)>(1);
+        let (map_tx, map_rx) = sync_channel::<(i64, Arc<RgbImage>, bool, FrameGeometry)>(1);
+        let (ocr_tx, ocr_rx) = sync_channel::<(i64, Arc<RgbImage>, bool, bool, FrameGeometry)>(1);
         let data = state.clone();
         let maps_worker = thread::spawn(move || {
             if !replay {
                 low_priority();
             }
             let mut maps = load();
-            for (t, img, locate) in map_rx {
-                scan_map(&mut maps, &data, t, &img, locate)
+            for (t, img, locate, geometry) in map_rx {
+                scan_map(&mut maps, &data, t, &img, locate, geometry)
             }
         });
         let data = state.clone();
@@ -484,7 +556,14 @@ impl LiveMatchAnalyzer {
             let mut next_full = 0;
             let mut pending_rp = None;
             let mut damage_votes = DamageVotes::default();
-            for (t, img, post, spec) in ocr_rx {
+            for (t, source, post, spec, geometry) in ocr_rx {
+                let normalized;
+                let img = if geometry.horizontal_stretch_factor == 1.0 {
+                    source.as_ref()
+                } else {
+                    normalized = unstretch_frame(&source, geometry);
+                    &normalized
+                };
                 // Green 2026 summary tab stays visible across recap, stats and RP.
                 // These pages can each last less than the normal four-second interval.
                 let tab = |x: u32| {
@@ -501,12 +580,13 @@ impl LiveMatchAnalyzer {
                         && tab(1200));
                 // The elimination banner precedes the animated squad ribbon.
                 // Detect the three large white glyphs of 排名第 before reading digits.
-                let recap = img.width() * 9 == img.height() * 16 && img.height() >= 720 && tab(30);
-                if recap && let Some(place) = elimination_place(&img, &ocr) {
+                let recap =
+                    source.width() * 9 == source.height() * 16 && source.height() >= 720 && tab(30);
+                if recap && let Some(place) = elimination_place(img, &ocr) {
                     data.lock().unwrap().summary.placement = Some(place);
                 }
                 if !post && !spec && !recap {
-                    let sample = hud_counter::read(&img, &ocr);
+                    let sample = hud_counter::read_with_geometry(&source, &ocr, geometry);
                     let jumps = counters.update(t, sample, false);
                     let mut snapshot = data.lock().unwrap();
                     snapshot.deltas.extend(jumps);
@@ -520,7 +600,7 @@ impl LiveMatchAnalyzer {
                 }
                 next_full = t + 4000;
                 if !post && let Some(m) = &matcher {
-                    let gray = imageops::grayscale(&*img);
+                    let gray = imageops::grayscale(img);
                     let thumb = imageops::resize(&gray, 640, 360, Triangle);
                     let layout = apex_events::layout::Layout::from_ratio(
                         img.width() as f64 / img.height() as f64,
@@ -532,7 +612,7 @@ impl LiveMatchAnalyzer {
                         continue;
                     }
                 }
-                let Ok(boxes) = ocr.recognize_boxes(&img) else {
+                let Ok(boxes) = ocr.recognize_boxes(img) else {
                     continue;
                 };
                 let kind = summary_ocr::classify_ocr_screen(&boxes);
@@ -554,7 +634,7 @@ impl LiveMatchAnalyzer {
                                 && b.text.to_lowercase().contains(&h.to_lowercase())
                         })
                     })
-                    && let Some(card) = summary_ocr::player_card_image(&img)
+                    && let Some(card) = summary_ocr::player_card_image(img)
                     && let Ok(lines) = ocr.recognize_boxes(&card)
                 {
                     let stats = parsed.get_or_insert_with(Default::default);
@@ -592,9 +672,9 @@ impl LiveMatchAnalyzer {
                 }
                 if post
                     && let Some(stats) = &mut parsed
-                    && img.width() * 9 == img.height() * 16
+                    && source.width() * 9 == source.height() * 16
                 {
-                    stats.placement = gold_placement(&img, &ocr).or(stats.placement);
+                    stats.placement = gold_placement(img, &ocr).or(stats.placement);
                 }
                 if let Some(mut stats) = parsed {
                     // A gameplay badge or a spectator's RP is not a final balance.
@@ -605,13 +685,13 @@ impl LiveMatchAnalyzer {
                         stats.rp_delta = None;
                     }
                     if post
-                        && img.width() * 9 == img.height() * 16
+                        && source.width() * 9 == source.height() * 16
                         && boxes
                             .iter()
                             .any(|b| b.text.replace(' ', "").contains("排位点数"))
                     {
                         let amount = imageops::crop_imm(
-                            &*img,
+                            img,
                             842 * img.width() / 1920,
                             210 * img.height() / 1080,
                             108 * img.width() / 1920,
@@ -691,8 +771,17 @@ impl LiveMatchAnalyzer {
             let mut next_map = 0;
             let mut previous = None;
             let mut wipe = -5000;
+            let mut auto_stretch = 1.0;
             for (t, read, post) in rx {
                 let Ok(img) = read() else { continue };
+                let mut geometry =
+                    FrameGeometry::from_frame(img.as_raw(), img.width(), img.height(), aspect_mode);
+                if aspect_mode == AspectMode::Auto {
+                    if geometry.horizontal_stretch_factor > 1.0 {
+                        auto_stretch = geometry.horizontal_stretch_factor;
+                    }
+                    geometry.horizontal_stretch_factor = auto_stretch;
+                }
                 let img = Arc::new(img);
                 let mut spec = false;
                 if let Ok((b, sp)) = hud(&img, &profile)
@@ -720,10 +809,12 @@ impl LiveMatchAnalyzer {
                     if let Some(at) = death.confirm(t, spec || cue == Some(Signal::Recap)) {
                         data.lock().unwrap().extra(at, "death")
                     }
-                    if enqueue(&map_tx, (t, img.clone(), t >= next_map), replay) && t >= next_map {
+                    if enqueue(&map_tx, (t, img.clone(), t >= next_map, geometry), replay)
+                        && t >= next_map
+                    {
                         next_map = (t / 2000 + 1) * 2000;
                     }
-                    let _ = enqueue(&ocr_tx, (t, img, post, spec), replay);
+                    let _ = enqueue(&ocr_tx, (t, img, post, spec, geometry), replay);
                 }
             }
         });
@@ -758,6 +849,93 @@ fn summary_damage_requires_agreement_when_it_diverges_from_hud() {
     assert!(votes.accept(2000, 2200, Some(2337)));
     assert!(!votes.accept(2500, 5000, Some(1681)));
     assert!(votes.accept(3000, 5000, Some(1681)));
+}
+
+#[test]
+fn stretched_frame_feeds_minimap_and_hud_extraction() -> Result<()> {
+    struct StretchedHud;
+    impl summary_ocr::OcrBackend for StretchedHud {
+        fn read(&self, _: &image::GrayImage) -> std::io::Result<String> {
+            Ok(String::new())
+        }
+        fn recognize_boxes(&self, img: &RgbImage) -> std::io::Result<Vec<summary_ocr::OcrBox>> {
+            if img.height() != 43 {
+                return Ok(vec![]);
+            }
+            assert_eq!(img.width(), 173);
+            Ok(["3", "2", "500"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| summary_ocr::OcrBox {
+                    text: text.into(),
+                    x: 0.1 + i as f32 * 0.2,
+                    y: 0.5,
+                    w: 0.1,
+                    h: 0.1,
+                })
+                .collect())
+        }
+    }
+
+    let pack = Pack::default();
+    let mut map = image::GrayImage::from_fn(128, 128, |x, y| {
+        image::Luma([((x * 317 + y * 53 + x * y * 27) % 251) as u8])
+    });
+    for y in 18..98 {
+        for x in 12..92 {
+            if x < 14 || x >= 90 || y < 20 || y >= 96 {
+                map.put_pixel(x, y, image::Luma([235]));
+            }
+        }
+    }
+    let engine = LiveMatchAnalyzer::spawn_with_aspect(0, StretchedHud, Vec::new, AspectMode::Auto);
+    let geometry = FrameGeometry::new(640, 360, AspectMode::Stretch4x3);
+    assert!((geometry.horizontal_stretch_factor - 4.0 / 3.0).abs() < 1e-6);
+    let native = FrameGeometry::new(640, 360, AspectMode::Native);
+    assert_eq!(
+        layout::bounds_with_geometry(native, pack.minimap),
+        layout::bounds(640, 360, pack.minimap)
+    );
+    let (x, y, w, h) = layout::bounds_with_geometry(geometry, pack.minimap).unwrap();
+    let tile = imageops::crop_imm(&map, 12, 18, 80, 80).to_image();
+    let logical = imageops::resize(&tile, 86, 86, imageops::Nearest);
+    let physical =
+        image::DynamicImage::ImageLuma8(imageops::resize(&logical, w, h, imageops::Nearest))
+            .to_rgb8();
+    let mut frame = RgbImage::from_pixel(640, 360, image::Rgb([12; 3]));
+    imageops::replace(&mut frame, &physical, x as i64, y as i64);
+    let detected = FrameGeometry::from_frame(frame.as_raw(), 640, 360, AspectMode::Auto);
+    assert!((detected.horizontal_stretch_factor - 4.0 / 3.0).abs() < 1e-6);
+    assert_eq!(
+        hud_counter::read_with_geometry(&frame, &StretchedHud, detected),
+        Some([3, 2, 500])
+    );
+    let minimap = gray_roi(&imageops::grayscale(&frame), pack.minimap, detected).unwrap();
+    assert_eq!(minimap.dimensions(), (87, 87));
+    assert!(minimap.as_raw().iter().any(|v| *v > 200));
+    engine.push(0, frame.clone(), false)?;
+    engine.push(1000, frame, false)?;
+    let start = std::time::Instant::now();
+    loop {
+        {
+            let state = engine.state.lock().unwrap();
+            if state.elims == Some(3) && state.live_damage == Some(500) {
+                break;
+            }
+        }
+        if start.elapsed().as_secs() >= 5 {
+            let state = engine.state.lock().unwrap();
+            panic!(
+                "stretched sample timed out: elims={:?} damage={:?}",
+                state.elims, state.live_damage
+            );
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let snapshot = engine.drain(0, 1000, Path::new("stretched.mp4"))?;
+    assert_eq!(snapshot.elims, Some(3));
+    assert_eq!(snapshot.damage, Some(500));
+    Ok(())
 }
 
 #[test]
