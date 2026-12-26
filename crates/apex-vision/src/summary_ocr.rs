@@ -190,7 +190,7 @@ fn parse_value(name: &str, text: &str) -> Option<i64> {
     let n = s.replace([',', '，'], "").parse::<i64>().ok()?;
     match name {
         "placement" => (1..=60).contains(&n).then_some(n),
-        "rp_delta" => Some(n),
+        "rp_delta" => (-150..=1000).contains(&n).then_some(n),
         "legend" => None,
         _ => (n >= 0).then_some(n),
     }
@@ -366,6 +366,24 @@ impl SummaryStats {
         );
     }
 }
+pub fn player_card_image(img: &RgbImage) -> Option<RgbImage> {
+    let (x, y, w, h) = crate::layout::bounds(
+        img.width(),
+        img.height(),
+        [756. / 1920., 314. / 1080., 180. / 1920., 292. / 1080.],
+    )?;
+    let card = imageops::resize(
+        &imageops::crop_imm(img, x, y, w, h).to_image(),
+        w * 3,
+        h * 3,
+        imageops::CatmullRom,
+    );
+    Some(RgbImage::from_fn(card.width(), card.height(), |x, y| {
+        let ink = card.get_pixel(x, y).0.into_iter().max().unwrap_or(0) > 115;
+        image::Rgb([if ink { 0 } else { 255 }; 3])
+    }))
+}
+
 pub fn parse_summary_from_full_frame(
     img: &GrayImage,
     backend: &dyn OcrBackend,
@@ -403,7 +421,7 @@ fn semantic(raw: &str) -> SummaryStats {
         .filter(|v| (1..=60).contains(v))
         .or_else(|| capture!("(冠军|冠軍|捍卫者|捍衛者|champion)").map(|_| 1));
     let rank_tier = capture!(
-        "(菜鸟|菜鳥|青铜|青銅|白银|白銀|黄金|黃金|铂金|鉑金|钻石|鑽石|大师|大師|猎杀|獵殺|Rookie|Bronze|Silver|Gold|Platinum|Diamond|Master|Predator)"
+        "(菜鸟|菜鳥|青铜|青銅|白银|白銀|黄金|黃金|白金|铂金|鉑金|钻石|鑽石|大师|大師|猎杀|獵殺|Rookie|Bronze|Silver|Gold|Platinum|Diamond|Master|Predator)"
     ).map(|tier| {
         let rest = text.split_once(tier).unwrap().1.to_ascii_uppercase();
         ["IV","III","II","I","Ⅱ","Ⅲ","Ⅳ"].into_iter()
@@ -411,7 +429,8 @@ fn semantic(raw: &str) -> SummaryStats {
             .map_or_else(||tier.to_owned(),|v|format!("{tier} {v}"))
     });
     let rp_delta = num(capture!(r"([+-][0-9]+)(?:RP|排位分|積分|积分|点数|點數)"))
-        .or_else(|| num(capture!(r"(?:RP|排位分|積分|积分|点数|點數):?([+-][0-9]+)")));
+        .or_else(|| num(capture!(r"(?:RP|排位分|積分|积分|点数|點數):?([+-][0-9]+)")))
+        .filter(|v| (-150..=1000).contains(v));
     // A signed entry fee or bonus must never become the unsigned RP balance.
     static SIGNED: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"[+-][0-9]+").unwrap());
@@ -499,6 +518,11 @@ fn localized_screens() {
         Some("Wraith")
     );
     assert_eq!(semantic("入口费 -45 RP").rank_points, None);
+    assert_eq!(
+        semantic("白金 II +104 RP").rank_tier.as_deref(),
+        Some("白金 II")
+    );
+    assert_eq!(semantic("-435 RP").rp_delta, None);
 }
 
 #[test]

@@ -12,6 +12,8 @@ pub struct HudDeltaEvent {
 pub struct HudCounterTracker {
     confirmed: [Option<i64>; 3],
     damage_seen_ms: Option<i64>,
+    damage_jump: Option<(i64, i64, u8)>,
+    damage_drop: Option<(i64, i64, u8)>,
     pending: [Option<(i64, i64)>; 3],
 }
 pub fn read(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<[i64; 3]> {
@@ -110,23 +112,58 @@ impl HudCounterTracker {
         let mut events = vec![];
         let Some(values) = sample.filter(|_| !spectating) else {
             self.pending = [None; 3];
+            self.damage_jump = None;
+            self.damage_drop = None;
             return events;
         };
         for i in [2, 0, 1] {
             let v = values[i];
-            // A leading digit error can persist across multiple frames. Allow
-            // burst damage and widen the budget after a gap in matching reads.
             if i == 2
                 && let Some(old) = self.damage()
             {
-                if old == v {
-                    self.damage_seen_ms = Some(t);
-                } else if let Some(at) = self.damage_seen_ms
-                    && v - old > 600 + (t - at).clamp(0, 60000) / 10
-                {
+                if (1..old).contains(&v) && old - v > 450 {
                     self.pending[i] = None;
+                    self.damage_jump = None;
+                    let streak = match self.damage_drop {
+                        Some((prev, last, n)) if prev == v && (1..=2500).contains(&(t - last)) => {
+                            n + 1
+                        }
+                        _ => 1,
+                    };
+                    self.damage_drop = Some((v, t, streak));
+                    if streak >= 3 {
+                        self.confirmed[i] = Some(v);
+                        self.damage_seen_ms = Some(t);
+                        self.damage_drop = None;
+                    }
                     continue;
                 }
+                self.damage_drop = None;
+                if old == v {
+                    self.damage_seen_ms = Some(t);
+                    self.damage_jump = None;
+                } else if let Some(at) = self.damage_seen_ms {
+                    let dt = (t - at).clamp(0, 60000) / 1000;
+                    if v - old > (600 * dt).max(450) {
+                        self.pending[i] = None;
+                        let streak = match self.damage_jump {
+                            Some((prev, last, n))
+                                if prev == v && (1..=2500).contains(&(t - last)) =>
+                            {
+                                n + 1
+                            }
+                            _ => 1,
+                        };
+                        self.damage_jump = Some((v, t, streak));
+                        if streak >= 3 {
+                            self.confirmed[i] = Some(v);
+                            self.damage_seen_ms = Some(t);
+                            self.damage_jump = None;
+                        }
+                        continue;
+                    }
+                }
+                self.damage_jump = None;
             }
             // A single bad digit must not synthesize a whole squad of events.
             if i < 2 && self.confirmed[i].is_some_and(|old| v - old > 3) {
@@ -213,4 +250,27 @@ fn repeated_damage_digit_error_does_not_poison_later_reads() {
         h.update(i as i64 * 1000, Some([0, 0, d]), false);
     }
     assert_eq!(h.damage(), Some(601));
+}
+
+#[test]
+fn damage_spike_needs_three_consecutive_ticks() {
+    let mut h = HudCounterTracker::default();
+    for (i, d) in [3398, 3398, 6495, 6495, 3398, 3398].into_iter().enumerate() {
+        h.update(i as i64 * 1000, Some([0, 0, d]), false);
+    }
+    assert_eq!(h.damage(), Some(3398));
+    for t in 6..=7 {
+        h.update(t * 1000, Some([0, 0, 5403]), false);
+    }
+    h.update(8000, Some([0, 0, 3398]), false);
+    assert_eq!(h.damage(), Some(3398));
+    for t in 9..=10 {
+        h.update(t * 1000, Some([0, 0, 5403]), false);
+    }
+    h.update(11000, Some([0, 0, 5403]), false);
+    assert_eq!(h.damage(), Some(5403));
+    for t in 12..=14 {
+        h.update(t * 1000, Some([0, 0, 4001]), false);
+    }
+    assert_eq!(h.damage(), Some(4001));
 }

@@ -106,9 +106,8 @@ pub fn classify_ocr_screen(boxes: &[OcrBox]) -> OcrScreenKind {
         OcrScreenKind::Ranked
     } else if has(&s, WIN)
         || has(&s, PLACE)
-        || has(&s, D)
-        || has(&s, K)
         || has(&s, &["生存时间", "生存時間", "TIMESURVIVED"])
+        || has(&s, &["击杀/助攻/击倒", "擊殺/助攻/擊倒", "KILLS/ASSISTS"])
     {
         OcrScreenKind::Summary
     } else if has(&s, &["LOBBY", "大厅", "大廳", "准备就绪", "READY"]) {
@@ -161,24 +160,19 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
     if classify_ocr_screen(boxes) == OcrScreenKind::Ranked {
         // The SC progress panel also shows the next tier and its cost.
         // Only the signed amount above the change label is the match result.
-        if let Some(label) = boxes
-            .iter()
-            .find(|b| has(&b.key(), &["失去的排位点数", "获得的排位点数"]))
-        {
+        if let Some(label) = boxes.iter().find(|b| {
+            has(
+                &b.key(),
+                &["失去的排位点数", "获得的排位点数", "赢得的排位点数"],
+            )
+        }) {
             stats.rp_delta = boxes
                 .iter()
                 .filter(|b| {
                     (b.x - label.x).abs() < 0.045 && (0.0..0.055).contains(&(label.y - b.y))
                 })
                 .find_map(|b| semantic(&format!("{}RP", b.key())).rp_delta);
-            return stats;
-        }
-        // SC progress bars show the current division fraction and next tier cost.
-        if boxes.iter().any(|b| b.key().contains("排位") && b.y < 0.18)
-            && boxes
-                .iter()
-                .any(|b| b.key().contains("RP") && (0.26..0.4).contains(&b.y))
-        {
+            stats.rank_tier = boxes.iter().find_map(|b| semantic(&b.text).rank_tier);
             return stats;
         }
         let fees: Vec<_> = boxes
@@ -344,7 +338,7 @@ fn spatial() {
     );
     assert_eq!(
         (change.rp_delta, change.rank_tier, change.rank_points),
-        (Some(-16), None, None)
+        (Some(-16), Some("钻石 IV".into()), None)
     );
     assert_eq!(
         parse_spatial_summary(&[bx(0.95, 0.10, "-48 RP")], None).rp_delta,

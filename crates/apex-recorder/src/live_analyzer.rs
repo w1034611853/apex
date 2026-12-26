@@ -25,6 +25,35 @@ use std::{
 };
 
 #[derive(Default)]
+struct DamageVotes {
+    pending: Option<(i64, i64, u8)>,
+}
+impl DamageVotes {
+    fn accept(&mut self, t: i64, value: i64, hud: Option<i64>) -> bool {
+        if !(0..=30000).contains(&value) {
+            return false;
+        }
+        if hud.is_none_or(|old| {
+            let tolerance = if value < old {
+                (old / 10).max(100)
+            } else {
+                (old / 5).max(450)
+            } as u64;
+            old.abs_diff(value) <= tolerance
+        }) {
+            self.pending = None;
+            return true;
+        }
+        let streak = match self.pending {
+            Some((old, last, n)) if old == value && t - last <= 5000 => n + 1,
+            _ => 1,
+        };
+        self.pending = Some((value, t, streak));
+        streak >= 2
+    }
+}
+
+#[derive(Default)]
 struct Snapshot {
     summary: SummaryStats,
     lines: Vec<String>,
@@ -35,6 +64,8 @@ struct Snapshot {
     extra: Vec<CombatEvent>,
     path: Vec<(i64, Option<minimap::Fix>)>,
     map: Option<(String, String, u32)>,
+    map_candidate: Option<String>,
+    map_hits: u8,
     rings: Vec<apex_store::RingZone>,
 }
 type Shared = Arc<Mutex<Snapshot>>;
@@ -215,7 +246,7 @@ struct MapTracker {
     pack: Pack,
     tracker: minimap::Tracker,
     side: u32,
-    score: f32,
+    fallback: Option<(minimap::Tracker, u32)>,
 }
 impl MapTracker {
     fn load(path: &Path) -> Option<Self> {
@@ -226,20 +257,33 @@ impl MapTracker {
             .ok()?
             .thumbnail(512, 512)
             .to_luma8();
+        let fallback = (pack.season == "s2026-ranked/worlds_edge"
+            && (pack.map_width_fraction - 0.05).abs() > f64::EPSILON)
+            .then(|| {
+                (
+                    minimap::Tracker::new(&img),
+                    (img.width() as f64 * 0.05).round() as u32,
+                )
+            });
         Some(Self {
             side: (img.width() as f64 * pack.map_width_fraction).round() as u32,
             tracker: minimap::Tracker::new(&img),
             pack,
-            score: 0.,
+            fallback,
         })
     }
-    fn locate(&mut self, img: &image::GrayImage) -> Option<minimap::Fix> {
+    fn locate(&mut self, img: &image::GrayImage) -> Option<(minimap::Fix, u32)> {
         let tile = layout::crop(img, self.pack.minimap)?;
-        let fix = self
+        if let Some(fix) = self
             .tracker
-            .locate(&imageops::resize(&tile, self.side, self.side, Triangle))?;
-        self.score += fix.confidence;
-        Some(fix)
+            .locate(&imageops::resize(&tile, self.side, self.side, Triangle))
+        {
+            return Some((fix, self.side));
+        }
+        let (tracker, side) = self.fallback.as_mut()?;
+        tracker
+            .locate(&imageops::resize(&tile, *side, *side, Triangle))
+            .map(|fix| (fix, *side))
     }
 }
 fn scan_map(maps: &mut [MapTracker], state: &Shared, t: i64, img: &RgbImage, locate: bool) {
@@ -267,20 +311,45 @@ fn scan_map(maps: &mut [MapTracker], state: &Shared, t: i64, img: &RgbImage, loc
         }
     } else if locate {
         let gray = imageops::grayscale(img);
-        let mut best = None;
-        for m in maps {
-            let fix = m.locate(&gray);
-            if m.score > 0. && best.as_ref().is_none_or(|(score, _, _)| m.score > *score) {
-                best = Some((m.score, (&m.pack, m.side), fix))
+        let mut best: Option<(usize, minimap::Fix, u32)> = None;
+        for (i, m) in maps.iter_mut().enumerate() {
+            if let Some((fix, side)) = m.locate(&gray)
+                && best
+                    .as_ref()
+                    .is_none_or(|(_, old, _)| fix.confidence > old.confidence)
+            {
+                best = Some((i, fix, side))
             }
         }
-        if let Some((_, (pack, side), fix)) = best {
-            let mut s = state.lock().unwrap();
-            if s.map.as_ref().is_some_and(|(_, id, _)| id != &pack.season) {
-                s.path.clear()
+        let mut s = state.lock().unwrap();
+        if let Some((i, fix, side)) = best {
+            let m = &maps[i];
+            if s.map.is_some() {
+                let same = s
+                    .map
+                    .as_ref()
+                    .is_some_and(|(_, id, _)| id == &m.pack.season);
+                s.path.push((t, same.then_some(fix)));
+            } else {
+                if s.map_candidate.as_deref() != Some(&m.pack.season) {
+                    s.map_candidate = Some(m.pack.season.clone());
+                    s.map_hits = 0;
+                    s.path.clear();
+                }
+                s.path.push((t, Some(fix)));
+                s.map_hits = s.map_hits.saturating_add(1);
+                if s.map_hits >= 3 {
+                    s.map = Some((m.pack.name_zh.clone(), m.pack.season.clone(), side));
+                }
             }
-            s.map = Some((pack.name_zh.clone(), pack.season.clone(), side));
-            s.path.push((t, fix));
+        } else {
+            if s.map.is_none() {
+                s.map_candidate = None;
+                s.map_hits = 0;
+                s.path.clear();
+            } else {
+                s.path.push((t, None));
+            }
         }
     }
 }
@@ -414,6 +483,7 @@ impl LiveMatchAnalyzer {
             let mut counters = HudCounterTracker::default();
             let mut next_full = 0;
             let mut pending_rp = None;
+            let mut damage_votes = DamageVotes::default();
             for (t, img, post, spec) in ocr_rx {
                 // Green 2026 summary tab stays visible across recap, stats and RP.
                 // These pages can each last less than the normal four-second interval.
@@ -465,8 +535,9 @@ impl LiveMatchAnalyzer {
                 let Ok(boxes) = ocr.recognize_boxes(&img) else {
                     continue;
                 };
+                let kind = summary_ocr::classify_ocr_screen(&boxes);
                 let recognized = matches!(
-                    summary_ocr::classify_ocr_screen(&boxes),
+                    &kind,
                     summary_ocr::OcrScreenKind::Summary | summary_ocr::OcrScreenKind::Ranked
                 );
                 if !recognized && !(replay && post) {
@@ -474,16 +545,8 @@ impl LiveMatchAnalyzer {
                 }
                 let mut parsed =
                     recognized.then(|| summary_ocr::parse_spatial_summary(&boxes, hint.as_deref()));
-                // Full-frame OCR can join the damage digits to adjacent card art.
-                // Require the SC squad labels and preserve an explicit side-card match.
-                let squad_label = |b: &summary_ocr::OcrBox| {
-                    let key = b.text.replace(' ', "");
-                    ["击杀", "伤害", "击倒"]
-                        .iter()
-                        .any(|label| key.contains(label))
-                };
                 if post
-                    && boxes.iter().any(squad_label)
+                    && matches!(&kind, summary_ocr::OcrScreenKind::Summary)
                     && !hint.as_deref().filter(|h| !h.is_empty()).is_some_and(|h| {
                         boxes.iter().any(|b| {
                             b.y >= 0.22
@@ -491,41 +554,40 @@ impl LiveMatchAnalyzer {
                                 && b.text.to_lowercase().contains(&h.to_lowercase())
                         })
                     })
-                    && let Some((x, y, w, h)) = apex_vision::layout::bounds(
-                        img.width(),
-                        img.height(),
-                        [756. / 1920., 314. / 1080., 180. / 1920., 292. / 1080.],
-                    )
+                    && let Some(card) = summary_ocr::player_card_image(&img)
+                    && let Ok(lines) = ocr.recognize_boxes(&card)
                 {
-                    let card = imageops::resize(
-                        &imageops::crop_imm(&*img, x, y, w, h).to_image(),
-                        540,
-                        876,
-                        imageops::CatmullRom,
-                    );
-                    if let Ok(lines) = ocr.recognize_boxes(&card)
-                        && lines.iter().any(squad_label)
+                    let stats = parsed.get_or_insert_with(Default::default);
+                    let row = |lo, hi| {
+                        lines
+                            .iter()
+                            .find(|b| b.x < 0.12 && (lo..hi).contains(&b.y))
+                            .map(|b| b.text.trim())
+                    };
+                    if let Some(values) = row(0.32, 0.44).map(|v| {
+                        v.replace(' ', "")
+                            .split('/')
+                            .filter_map(|n| n.parse::<i64>().ok())
+                            .filter(|n| (0..=30).contains(n))
+                            .collect::<Vec<_>>()
+                    }) && values.len() == 3
                     {
-                        let stats = parsed.get_or_insert_with(Default::default);
-                        let row = |lo, hi| {
-                            lines
-                                .iter()
-                                .find(|b| b.x < 0.12 && (lo..hi).contains(&b.y))
-                                .map(|b| b.text.trim())
-                        };
-                        if let Some(damage) = row(0.57, 0.64)
-                            .and_then(|v| v.parse::<u32>().ok())
-                            .filter(|v| *v <= 9999)
-                        {
-                            stats.damage = Some(damage.into());
-                        }
-                        if let Some((m, s)) = row(0.78, 0.86).and_then(|v| v.split_once(':'))
-                            && let (Ok(m), Ok(s)) = (m.parse::<u32>(), s.parse::<u32>())
-                            && m < 60
-                            && s < 60
-                        {
-                            stats.survival_secs = Some((60 * m + s).into());
-                        }
+                        stats.kills = Some(values[0]);
+                        stats.assists = Some(values[1]);
+                        stats.knocks = Some(values[2]);
+                    }
+                    if let Some(damage) = row(0.55, 0.66)
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .filter(|v| *v <= 30000)
+                    {
+                        stats.damage = stats.damage.or(Some(damage.into()));
+                    }
+                    if let Some((m, s)) = row(0.74, 0.88).and_then(|v| v.split_once(':'))
+                        && let (Ok(m), Ok(s)) = (m.parse::<u32>(), s.parse::<u32>())
+                        && m < 60
+                        && s < 60
+                    {
+                        stats.survival_secs = Some((60 * m + s).into());
                     }
                 }
                 if post
@@ -565,6 +627,7 @@ impl LiveMatchAnalyzer {
                         if let Ok(raw) = ocr.read(&digits)
                             && raw.trim().starts_with(['+', '-', '−'])
                             && let Ok(delta) = raw.trim().replace('−', "-").parse::<i64>()
+                            && (-150..=1000).contains(&delta)
                         {
                             stats.rp_delta = Some(delta);
                         }
@@ -588,7 +651,13 @@ impl LiveMatchAnalyzer {
                     {
                         stats.placement = None;
                     }
+                    let damage = stats.damage.take();
                     snap.summary.merge_from(&stats);
+                    if let Some(value) = damage
+                        && damage_votes.accept(t, value, snap.live_damage)
+                    {
+                        snap.summary.damage = Some(value);
+                    }
                 }
                 // Keep raw post-match text even when OCR missed the screen label.
                 if replay {
@@ -680,12 +749,24 @@ impl LiveMatchAnalyzer {
 }
 
 #[test]
+fn summary_damage_requires_agreement_when_it_diverges_from_hud() {
+    let mut votes = DamageVotes::default();
+    assert!(!votes.accept(500, 1721, Some(2018)));
+    assert!(votes.accept(1000, 2103, Some(2018)));
+    assert!(!votes.accept(1000, 5000, Some(1681)));
+    assert!(!votes.accept(2000, 476, Some(2337)));
+    assert!(votes.accept(2000, 2200, Some(2337)));
+    assert!(!votes.accept(2500, 5000, Some(1681)));
+    assert!(votes.accept(3000, 5000, Some(1681)));
+}
+
+#[test]
 fn live_without_media() -> Result<()> {
     struct Screens;
     impl summary_ocr::OcrBackend for Screens {
         fn read(&self, img: &image::GrayImage) -> std::io::Result<String> {
             Ok(match img.get_pixel(0, 0)[0] {
-                100 => "#3 DAMAGE 1620 ASSISTS 2",
+                100 => "SQUAD PLACED #3 DAMAGE 1620 ASSISTS 2",
                 200 => "Platinum II +128 RP Total RP 12450",
                 _ => "",
             }
@@ -704,7 +785,7 @@ fn live_without_media() -> Result<()> {
             .unwrap(),
             tracker,
             side: 80,
-            score: 0.,
+            fallback: None,
         }]
     });
     let wait = |ready: &dyn Fn(&Snapshot) -> bool| {
@@ -741,9 +822,9 @@ fn live_without_media() -> Result<()> {
         match t {
             0 => wait(&|s| !s.path.is_empty()),
             250 => wait(&|s| s.counts().kills == 1),
-            2000 => wait(&|s| s.path.len() == 2),
+            2000 => wait(&|s| s.path.len() == 2 && s.map.is_none()),
             3000 => wait(&|s| s.summary.damage.is_some()),
-            _ => wait(&|s| s.summary.rp_delta.is_some()),
+            _ => wait(&|s| s.summary.rp_delta.is_some() && s.path.len() == 3 && s.map.is_some()),
         }
     }
     assert_eq!(engine.counts().unwrap().kills, 1);
