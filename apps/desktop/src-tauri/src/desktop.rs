@@ -7,6 +7,8 @@ pub struct Preferences {
     output_dir: String,
     auto_analyze: bool,
     overlay_enabled: bool,
+    #[serde(default)]
+    aspect_mode: apex_vision::geometry::AspectMode,
 }
 struct Settings {
     file: PathBuf,
@@ -36,6 +38,7 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
             output_dir: dir.join("recordings").to_string_lossy().into_owned(),
             auto_analyze: true,
             overlay_enabled: true,
+            aspect_mode: Default::default(),
         });
     app.manage(Settings {
         file,
@@ -111,10 +114,12 @@ pub fn save_recording_preferences(
     app: AppHandle,
     output_dir: String,
     auto_analyze: bool,
+    aspect_mode: apex_vision::geometry::AspectMode,
 ) -> Result<()> {
     app.state::<Settings>().update(|p| {
         p.output_dir = output_dir;
-        p.auto_analyze = auto_analyze
+        p.auto_analyze = auto_analyze;
+        p.aspect_mode = aspect_mode;
     })
 }
 #[tauri::command]

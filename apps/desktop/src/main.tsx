@@ -569,11 +569,13 @@ const phases = {
   recording: "录制中",
   stopping: "正在保存",
 };
+type AspectMode = "auto" | "native" | "stretch4x3" | "stretch16x10";
 type Preferences = {
   microphone?: boolean;
   output_dir: string;
   auto_analyze: boolean;
   overlay_enabled: boolean;
+  aspect_mode: AspectMode;
 };
 type LiveStatus = {
   actual_fps?: number;
@@ -630,6 +632,7 @@ function RecorderPanel({
     output_dir: "",
     auto_analyze: true,
     overlay_enabled: true,
+    aspect_mode: "auto",
   });
   const [loaded, markLoaded] = useState(!desktop);
   useEffect(() => {
@@ -645,6 +648,7 @@ function RecorderPanel({
       invoke("save_recording_preferences", {
         outputDir: next.output_dir,
         autoAnalyze: next.auto_analyze,
+        aspectMode: next.aspect_mode,
       }).catch(fail);
   }
   const [label, edit] = useState(""),
@@ -799,6 +803,25 @@ function RecorderPanel({
                 : "录制中实时识别战斗、轨迹与结算，结束即保存，无需导入。未找到 Apex 窗口时，手动录屏将录制主屏幕及系统声音。自动监控仅捕获游戏，按局保存录像。"
           }
         />
+        <Space wrap>
+          <span>画面比例 / 拉伸模式</span>
+          <Select
+            aria-label="画面比例 / 拉伸模式"
+            style={{ width: 310 }}
+            disabled={active || !loaded}
+            value={settings.aspect_mode}
+            onChange={(aspect_mode) => save({ ...settings, aspect_mode })}
+            options={[
+              { value: "auto", label: "自动检测 (推荐)" },
+              {
+                value: "native",
+                label: "原生比例 (16:9 · 16:10 · 21:9)",
+              },
+              { value: "stretch4x3", label: "4:3 全屏拉伸" },
+              { value: "stretch16x10", label: "16:10 全屏拉伸" },
+            ]}
+          />
+        </Space>
         <Space wrap>
           <Input
             style={{ width: 390 }}

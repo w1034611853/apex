@@ -1,7 +1,27 @@
+use crate::geometry::{AspectMode, FrameGeometry, unstretch_gray};
 use image::{GenericImageView, GrayImage};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 pub type Roi = [f64; 4];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Anchor {
+    TopLeft,
+    TopRight,
+    Center,
+}
+
+impl Anchor {
+    pub fn for_roi([x, y, width, _]: Roi) -> Self {
+        if x < 0.1 && y < 0.3 {
+            Self::TopLeft
+        } else if x + width > 0.95 && y < 0.3 {
+            Self::TopRight
+        } else {
+            Self::Center
+        }
+    }
+}
 #[derive(Deserialize)]
 pub struct Pack {
     pub season: String,
@@ -22,7 +42,68 @@ impl Default for Pack {
         serde_json::from_str(include_str!("../../../packs/schema/map-pack.example.json")).unwrap()
     }
 }
-pub fn bounds(w: u32, h: u32, [x, y, a, b]: Roi) -> Option<(u32, u32, u32, u32)> {
+pub fn bounds(w: u32, h: u32, roi: Roi) -> Option<(u32, u32, u32, u32)> {
+    if roi == [0., 0., 1., 1.] {
+        return proportional_bounds(w, h, roi);
+    }
+    bounds_anchored(w, h, roi, Anchor::for_roi(roi), 1.0)
+}
+
+pub fn bounds_with_geometry(geometry: FrameGeometry, roi: Roi) -> Option<(u32, u32, u32, u32)> {
+    bounds_anchored(
+        geometry.frame_width,
+        geometry.frame_height,
+        roi,
+        Anchor::for_roi(roi),
+        geometry.horizontal_stretch_factor,
+    )
+}
+
+pub fn bounds_anchored(
+    w: u32,
+    h: u32,
+    [x, y, a, b]: Roi,
+    anchor: Anchor,
+    stretch_x: f32,
+) -> Option<(u32, u32, u32, u32)> {
+    if !(x >= 0. && y >= 0. && a > 0. && b > 0. && x + a <= 1. && y + b <= 1.) {
+        return None;
+    }
+    let stretch_x = if stretch_x.is_finite() {
+        stretch_x.max(1.0) as f64
+    } else {
+        1.0
+    };
+    if stretch_x == 1.0 && w as u64 * 9 == h as u64 * 16 {
+        return proportional_bounds(w, h, [x, y, a, b]);
+    }
+    let (w, h) = (w as f64, h as f64);
+    let reference_width = 1920. * h / 1080. * stretch_x;
+    let (left, right) = match anchor {
+        Anchor::TopLeft => (x * reference_width, (x + a) * reference_width),
+        Anchor::TopRight => (
+            w - (1. - x) * reference_width,
+            w - (1. - x - a) * reference_width,
+        ),
+        Anchor::Center => (
+            w / 2. + (x - 0.5) * reference_width,
+            w / 2. + (x + a - 0.5) * reference_width,
+        ),
+    };
+    let (left, right) = (left.round(), right.round());
+    let (top, bottom) = ((y * h).round(), ((y + b) * h).round());
+    if left < 0. || top < 0. || right > w || bottom > h || right <= left || bottom <= top {
+        return None;
+    }
+    Some((
+        left as u32,
+        top as u32,
+        (right - left) as u32,
+        (bottom - top) as u32,
+    ))
+}
+
+fn proportional_bounds(w: u32, h: u32, [x, y, a, b]: Roi) -> Option<(u32, u32, u32, u32)> {
     if !(x >= 0. && y >= 0. && a > 0. && b > 0. && x + a <= 1. && y + b <= 1.) {
         return None;
     }
@@ -34,13 +115,114 @@ pub fn bounds(w: u32, h: u32, [x, y, a, b]: Roi) -> Option<(u32, u32, u32, u32)>
     let r = (left(x), top(y), left(x + a) - left(x), top(y + b) - top(y));
     (r.2 > 0 && r.3 > 0).then_some(r)
 }
+
 pub fn crop(i: &GrayImage, r: Roi) -> Option<GrayImage> {
     let (x, y, w, h) = bounds(i.width(), i.height(), r)?;
     Some(i.view(x, y, w, h).to_image())
 }
 
+pub fn crop_with_geometry(i: &GrayImage, r: Roi, aspect_mode: AspectMode) -> Option<GrayImage> {
+    let geometry = FrameGeometry::from_frame(i.as_raw(), i.width(), i.height(), aspect_mode);
+    let (x, y, w, h) = bounds_with_geometry(geometry, r)?;
+    let (pixels, width, height) = unstretch_gray(
+        i.as_raw(),
+        i.width(),
+        (x, y, w, h),
+        geometry.horizontal_stretch_factor,
+    );
+    GrayImage::from_raw(width, height, pixels)
+}
+
 fn default_big_map() -> Roi {
     [0.246875, 0.05, 0.50625, 0.9]
+}
+
+#[test]
+fn minimap_anchors_across_resolutions_and_stretch() {
+    let minimap = Pack::default().minimap;
+    for (w, h, expected) in [
+        (1920, 1080, (48, 43, 259, 259)),
+        (2560, 1440, (64, 58, 346, 345)),
+        (3840, 2160, (96, 86, 518, 519)),
+        (2560, 1600, (71, 64, 384, 384)),
+        (3440, 1440, (64, 58, 346, 345)),
+    ] {
+        assert_eq!(bounds(w, h, minimap), Some(expected), "{w}x{h}");
+    }
+    for (mode, expected) in [
+        (AspectMode::Stretch4x3, (64, 43, 346, 259)),
+        (AspectMode::Stretch16x10, (53, 43, 288, 259)),
+    ] {
+        assert_eq!(
+            bounds_with_geometry(FrameGeometry::new(1920, 1080, mode), minimap),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn right_and_center_anchors_track_frame_edges() {
+    let counter = [0.72, 0.02, 0.27, 0.12];
+    assert_eq!(bounds(3440, 1440, counter), Some((2723, 29, 691, 173)));
+    assert_eq!(bounds(2560, 1600, counter), Some((1764, 32, 768, 192)));
+    assert_eq!(
+        bounds_with_geometry(
+            FrameGeometry::new(1920, 1080, AspectMode::Stretch4x3),
+            counter,
+        ),
+        Some((1203, 22, 691, 129))
+    );
+    let big_map = Pack::default().big_map;
+    assert_eq!(bounds(2560, 1600, big_map), Some((560, 80, 1440, 1440)));
+    assert_eq!(bounds(3440, 1440, big_map), Some((1072, 72, 1296, 1296)));
+    assert_eq!(
+        bounds_with_geometry(
+            FrameGeometry::new(1920, 1080, AspectMode::Stretch16x10),
+            big_map,
+        ),
+        Some((420, 54, 1080, 972))
+    );
+}
+
+#[test]
+fn auto_crop_restores_square_minimap_pixels() {
+    let minimap = Pack::default().minimap;
+    for mode in [
+        AspectMode::Native,
+        AspectMode::Stretch4x3,
+        AspectMode::Stretch16x10,
+    ] {
+        let geometry = FrameGeometry::new(640, 360, mode);
+        let (x, y, w, h) = bounds_with_geometry(geometry, minimap).unwrap();
+        let mut frame = GrayImage::from_pixel(640, 360, image::Luma([12]));
+        for py in y..y + h {
+            for px in x..x + w {
+                if px < x + 2 || px + 2 >= x + w || py < y + 2 || py + 2 >= y + h {
+                    frame.put_pixel(px, py, image::Luma([235]));
+                }
+            }
+        }
+        let cropped = crop_with_geometry(&frame, minimap, AspectMode::Auto).unwrap();
+        assert_eq!(cropped.height(), h);
+        assert_eq!(
+            cropped.width(),
+            (w as f32 / geometry.horizontal_stretch_factor).round() as u32
+        );
+    }
+}
+
+#[test]
+fn native_1080p_is_pixel_equivalent() {
+    let pack = Pack::default();
+    let rois = std::iter::once(pack.minimap)
+        .chain(std::iter::once(pack.big_map))
+        .chain(pack.summary.values().copied());
+    for roi in rois {
+        assert_eq!(
+            bounds(1920, 1080, roi),
+            proportional_bounds(1920, 1080, roi)
+        );
+    }
 }
 
 #[test]

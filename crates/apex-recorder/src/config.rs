@@ -1,3 +1,4 @@
+use apex_vision::geometry::AspectMode;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -18,6 +19,8 @@ pub struct RecorderConfig {
     pub microphone: bool,
     pub fps: u32,
     pub resolution: (u32, u32),
+    #[serde(default)]
+    pub aspect_mode: AspectMode,
     pub auto_analyze: bool,
     pub pre_roll_secs: u32,
     pub pause_analysis_during_match: bool,
@@ -34,6 +37,7 @@ impl Default for RecorderConfig {
             microphone: false,
             fps: 60,
             resolution: (1920, 1080),
+            aspect_mode: AspectMode::Auto,
             auto_analyze: true,
             pre_roll_secs: 5,
             pause_analysis_during_match: true,
