@@ -1,4 +1,5 @@
 pub mod death;
+pub mod hud_counter;
 pub mod layout;
 pub mod minimap;
 pub mod ring;

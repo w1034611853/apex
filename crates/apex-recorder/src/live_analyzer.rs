@@ -6,6 +6,7 @@ use apex_events::{
 use apex_pipeline::{align, hud, zone};
 use apex_store::{CombatEvent, Match, Review, Stats, Store, TrackPoint};
 use apex_vision::{
+    hud_counter::{self, HudCounterTracker, HudDeltaEvent},
     layout::{self, Pack},
     minimap, ring,
     summary_ocr::{self, SummaryStats},
@@ -26,6 +27,8 @@ use std::{
 #[derive(Default)]
 struct Snapshot {
     summary: SummaryStats,
+    live_damage: Option<i64>,
+    deltas: Vec<HudDeltaEvent>,
     events: Vec<CombatEvent>,
     extra: Vec<CombatEvent>,
     path: Vec<(i64, Option<minimap::Fix>)>,
@@ -44,6 +47,41 @@ pub(crate) struct Counts {
     pub rank_points: Option<i64>,
 }
 impl Snapshot {
+    // Reconcile on every snapshot because a banner can arrive after OCR.
+    fn missing(&self) -> Vec<CombatEvent> {
+        let mut used = vec![false; self.events.len()];
+        let mut missing = vec![];
+        for d in &self.deltas {
+            if let Some((i, _)) = self
+                .events
+                .iter()
+                .enumerate()
+                .filter(|(i, e)| {
+                    !used[*i]
+                        && e.counted
+                        && e.timestamp_ms.abs_diff(d.timestamp_ms) <= 4000
+                        && matches!(
+                            (d.kind, e.kind.as_str()),
+                            ("elim", "kill" | "elim")
+                                | ("assist", "assist" | "assist_elim" | "assist_knock")
+                        )
+                })
+                .min_by_key(|(_, e)| e.timestamp_ms.abs_diff(d.timestamp_ms))
+            {
+                used[i] = true;
+            } else {
+                missing.push(CombatEvent {
+                    id: format!("hud-{}-{}", d.kind, d.new_total),
+                    timestamp_ms: d.timestamp_ms,
+                    kind: d.kind.into(),
+                    counted: true,
+                    confidence: 0.8,
+                    ..Default::default()
+                });
+            }
+        }
+        missing
+    }
     fn counts(&self) -> Counts {
         let mut c = Counts {
             rank_tier: self.summary.rank_tier.clone(),
@@ -51,7 +89,13 @@ impl Snapshot {
             summary: self.summary != SummaryStats::default(),
             ..Default::default()
         };
-        for e in self.events.iter().chain(&self.extra).filter(|e| e.counted) {
+        for e in self
+            .events
+            .iter()
+            .chain(&self.extra)
+            .chain(&self.missing())
+            .filter(|e| e.counted)
+        {
             match e.kind.as_str() {
                 "kill" | "elim" => c.kills += 1,
                 "knock" => c.knocks += 1,
@@ -77,6 +121,7 @@ impl Snapshot {
     }
     fn review(self, start: i64, end: i64, video: &Path) -> Review {
         let counts = self.counts();
+        let missing = self.missing();
         let s = self.summary;
         let (name, pack, side) = self
             .map
@@ -97,6 +142,7 @@ impl Snapshot {
             .collect();
         let mut combat_events = self.events;
         combat_events.extend(self.extra);
+        combat_events.extend(missing);
         combat_events.sort_by_key(|e| e.timestamp_ms);
         for e in &mut combat_events {
             (e.map_x, e.map_y) = align::position(&track_points, e.timestamp_ms, 2000).unzip();
@@ -122,7 +168,7 @@ impl Snapshot {
                 placement: s.placement,
                 kills: s.kills.or(Some(counts.kills)),
                 assists: s.assists.or(Some(counts.assists)),
-                damage: s.damage,
+                damage: s.damage.or(self.live_damage),
                 participations: s.participations,
                 survival_secs: s.survival_secs,
                 rp_delta: s.rp_delta,
@@ -258,7 +304,7 @@ impl LiveMatchAnalyzer {
         let state = Shared::default();
         let (tx, rx) = sync_channel::<(i64, ReadFrame, bool)>(1);
         let (map_tx, map_rx) = sync_channel::<(i64, Arc<RgbImage>, bool)>(1);
-        let (ocr_tx, ocr_rx) = sync_channel::<(Arc<RgbImage>, bool)>(1);
+        let (ocr_tx, ocr_rx) = sync_channel::<(i64, Arc<RgbImage>, bool, bool)>(1);
         let data = state.clone();
         thread::spawn(move || {
             low_priority();
@@ -273,9 +319,24 @@ impl LiveMatchAnalyzer {
             #[cfg(windows)]
             let _runtime = apex_pipeline::decode::Runtime::start().ok();
             let matcher = crate::session::bundled_matcher().ok();
-            for (img, post) in ocr_rx {
-                let gray = imageops::grayscale(&*img);
+            let mut counters = HudCounterTracker::default();
+            let mut next_full = 0;
+            for (t, img, post, spec) in ocr_rx {
+                if !post && !spec {
+                    let sample = hud_counter::read(&img, &ocr);
+                    let jumps = counters.update(t, sample, false);
+                    let mut snapshot = data.lock().unwrap();
+                    snapshot.deltas.extend(jumps);
+                    snapshot.live_damage = counters.damage();
+                } else {
+                    counters.update(t, None, true);
+                }
+                if !post && t < next_full {
+                    continue;
+                }
+                next_full = t + 4000;
                 if !post && let Some(m) = &matcher {
+                    let gray = imageops::grayscale(&*img);
                     let thumb = imageops::resize(&gray, 640, 360, Triangle);
                     let layout = apex_events::layout::Layout::from_ratio(
                         img.width() as f64 / img.height() as f64,
@@ -287,13 +348,13 @@ impl LiveMatchAnalyzer {
                         continue;
                     }
                 }
-                if let Ok(s) = summary_ocr::parse_summary_from_full_frame(&gray, &ocr)
-                    && (post
-                        || s.placement.is_some()
-                        || s.rp_delta.is_some()
-                        || s.rank_tier.is_some()
-                        || s.damage.is_some() && s.kills.is_some())
+                if let Ok(boxes) = ocr.recognize_boxes(&img)
+                    && matches!(
+                        summary_ocr::classify_ocr_screen(&boxes),
+                        summary_ocr::OcrScreenKind::Summary | summary_ocr::OcrScreenKind::Ranked
+                    )
                 {
+                    let s = summary_ocr::parse_spatial_summary(&boxes, None);
                     data.lock().unwrap().summary.merge_from(&s);
                 }
             }
@@ -346,7 +407,7 @@ impl LiveMatchAnalyzer {
                     if map_tx.try_send((t, img.clone(), t >= next_map)).is_ok() && t >= next_map {
                         next_map = (t / 2000 + 1) * 2000;
                     }
-                    let _ = ocr_tx.try_send((img, post));
+                    let _ = ocr_tx.try_send((t, img, post, spec));
                 }
             }
         });
@@ -529,4 +590,30 @@ fn bgra_live_banners() -> Result<()> {
         .unwrap();
     assert_eq!((stats.kills, stats.assists), (Some(5), Some(0)));
     Ok(())
+}
+
+#[test]
+fn hud_banner_overlap() {
+    let mut s = Snapshot::default();
+    s.deltas.push(HudDeltaEvent {
+        timestamp_ms: 5000,
+        kind: "elim",
+        new_total: 1,
+        damage: Some(500),
+    });
+    assert_eq!(s.counts().kills, 1);
+    s.events.push(CombatEvent {
+        kind: "kill".into(),
+        counted: true,
+        ..Default::default()
+    });
+    for (t, n) in [(999, 2), (1000, 1), (9000, 1), (9001, 2)] {
+        s.events[0].timestamp_ms = t;
+        assert_eq!(s.counts().kills, n);
+    }
+    s.live_damage = Some(500);
+    assert_eq!(
+        s.review(0, 12000, Path::new("test")).stats.unwrap().damage,
+        Some(500)
+    );
 }

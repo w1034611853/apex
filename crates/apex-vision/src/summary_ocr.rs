@@ -1,11 +1,25 @@
 use crate::layout::{Pack, crop};
-use image::{GrayImage, ImageFormat};
+use image::{GrayImage, ImageFormat, RgbImage, imageops};
 use std::{
     collections::BTreeMap,
     io::{self, Cursor, Write},
     process::{Command, Stdio},
 };
+mod spatial;
+pub use spatial::*;
 pub trait OcrBackend {
+    fn recognize_text(&self, img: &RgbImage) -> io::Result<String> {
+        self.full_frame(&imageops::grayscale(img))
+    }
+    fn recognize_boxes(&self, img: &RgbImage) -> io::Result<Vec<OcrBox>> {
+        Ok(vec![OcrBox {
+            text: self.recognize_text(img)?,
+            x: 0.,
+            y: 0.,
+            w: 1.,
+            h: 1.,
+        }])
+    }
     fn read(&self, img: &GrayImage) -> io::Result<String>;
     fn full_frame(&self, img: &GrayImage) -> io::Result<String> {
         self.read(img)
@@ -13,6 +27,30 @@ pub trait OcrBackend {
 }
 pub struct Tesseract;
 impl OcrBackend for Tesseract {
+    fn recognize_boxes(&self, img: &RgbImage) -> io::Result<Vec<OcrBox>> {
+        let gray = imageops::grayscale(img);
+        let read = |g: &image::DynamicImage| {
+            run_tesseract(g, &["--psm", "6", "-l", "chi_sim+eng", "tsv"])
+                .map(|s| spatial::tsv(&s, img.dimensions()))
+        };
+        let mut boxes = read(&image::DynamicImage::ImageRgb8(img.clone()))?;
+        if classify_ocr_screen(&boxes) == OcrScreenKind::Summary
+            && parse_spatial_summary(&boxes, None).placement.is_none()
+        {
+            // Recover bright headings on gradient banners across the entire top band.
+            let header = GrayImage::from_fn(img.width(), img.height() * 3 / 10, |x, y| {
+                image::Luma([if gray.get_pixel(x, y)[0] >= 210 {
+                    0
+                } else {
+                    255
+                }])
+            });
+            if let Ok(extra) = read(&image::DynamicImage::ImageLuma8(header)) {
+                boxes.extend(extra)
+            }
+        }
+        Ok(boxes)
+    }
     fn read(&self, img: &GrayImage) -> io::Result<String> {
         tesseract(
             img,
@@ -24,6 +62,9 @@ impl OcrBackend for Tesseract {
     }
 }
 fn tesseract(img: &GrayImage, args: &[&str]) -> io::Result<String> {
+    run_tesseract(&image::DynamicImage::ImageLuma8(img.clone()), args)
+}
+fn run_tesseract(img: &image::DynamicImage, args: &[&str]) -> io::Result<String> {
     let mut buf = Cursor::new(vec![]);
     img.write_to(&mut buf, ImageFormat::Png)
         .map_err(io::Error::other)?;
@@ -195,6 +236,13 @@ pub fn default_ocr_backend() -> AutoOcrBackend {
 }
 
 impl OcrBackend for AutoOcrBackend {
+    fn recognize_boxes(&self, img: &RgbImage) -> io::Result<Vec<OcrBox>> {
+        #[cfg(windows)]
+        if let Ok(b) = WindowsOcrBackend.recognize_boxes(img) {
+            return Ok(b);
+        }
+        Tesseract.recognize_boxes(img)
+    }
     fn full_frame(&self, img: &GrayImage) -> io::Result<String> {
         #[cfg(windows)]
         if let Ok(text) = WindowsOcrBackend.read(img)
@@ -223,43 +271,67 @@ pub struct WindowsOcrBackend;
 
 #[cfg(windows)]
 impl OcrBackend for WindowsOcrBackend {
-    fn read(&self, img: &GrayImage) -> io::Result<String> {
-        use windows::{
-            Globalization::Language,
-            Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
-            Media::Ocr::OcrEngine,
-            Security::Cryptography::CryptographicBuffer,
-        };
-        // crop() has already converted the source frame to tightly packed grayscale.
-        let buffer =
-            CryptographicBuffer::CreateFromByteArray(img.as_raw()).map_err(io::Error::other)?;
-        let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
-            &buffer,
-            BitmapPixelFormat::Gray8,
-            img.width() as i32,
-            img.height() as i32,
-        )
-        .map_err(io::Error::other)?;
-        for tag in ["zh-Hans", "zh-Hant", "en-US"] {
-            let Ok(lang) = Language::CreateLanguage(&tag.into()) else {
-                continue;
-            };
-            let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang) else {
-                continue;
-            };
-            let result = engine
-                .RecognizeAsync(&bitmap)
-                .and_then(|op| op.join())
-                .and_then(|r| r.Text());
-            if let Ok(text) = result {
-                let value: String = text.to_string();
-                if !value.is_empty() {
-                    return Ok(value.replace('：', ":"));
-                }
-            }
-        }
-        Err(io::Error::other("No usable Windows OCR result"))
+    fn recognize_boxes(&self, img: &RgbImage) -> io::Result<Vec<OcrBox>> {
+        windows_lines(&imageops::grayscale(img))
     }
+    fn read(&self, img: &GrayImage) -> io::Result<String> {
+        Ok(windows_lines(img)?
+            .into_iter()
+            .map(|b| b.text)
+            .collect::<Vec<_>>()
+            .join(" "))
+    }
+}
+#[cfg(windows)]
+fn windows_lines(img: &GrayImage) -> io::Result<Vec<OcrBox>> {
+    use windows::{
+        Globalization::Language,
+        Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
+        Media::Ocr::OcrEngine,
+        Security::Cryptography::CryptographicBuffer,
+    };
+    // crop() has already converted the source frame to tightly packed grayscale.
+    let buffer =
+        CryptographicBuffer::CreateFromByteArray(img.as_raw()).map_err(io::Error::other)?;
+    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
+        &buffer,
+        BitmapPixelFormat::Gray8,
+        img.width() as i32,
+        img.height() as i32,
+    )
+    .map_err(io::Error::other)?;
+    for tag in ["zh-Hans", "zh-Hant", "en-US"] {
+        let Ok(lang) = Language::CreateLanguage(&tag.into()) else {
+            continue;
+        };
+        let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang) else {
+            continue;
+        };
+        let Ok(result) = engine.RecognizeAsync(&bitmap).and_then(|op| op.join()) else {
+            continue;
+        };
+        let lines = (|| -> windows::core::Result<Vec<OcrBox>> {
+            let mut out = vec![];
+            for line in result.Lines()? {
+                let mut words = vec![];
+                for word in line.Words()? {
+                    let r = word.BoundingRect()?;
+                    words.push(OcrBox::normalized(
+                        word.Text()?.to_string().replace('：', ":"),
+                        [r.X, r.Y, r.Width, r.Height],
+                        img.dimensions(),
+                    ));
+                }
+                spatial::line(&mut out, words);
+            }
+            Ok(out)
+        })()
+        .map_err(io::Error::other)?;
+        if !lines.is_empty() {
+            return Ok(lines);
+        }
+    }
+    Err(io::Error::other("No usable Windows OCR result"))
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -298,30 +370,8 @@ pub fn parse_summary_from_full_frame(
     img: &GrayImage,
     backend: &dyn OcrBackend,
 ) -> io::Result<SummaryStats> {
-    // Three card borders on the 2000x1125 reference. Keep squad totals and
-    // teammates out of the player parser. Ranked breakdowns use the full frame.
-    let roi =
-        |x: f64, y: f64, w: f64, h: f64| crop(img, [x / 2000., y / 1125., w / 2000., h / 1125.]);
-    if [250., 795., 1360.].into_iter().all(|x| {
-        roi(x, 306., 100., 20.).is_some_and(|strip| {
-            let mut rows = strip
-                .rows()
-                .map(|row| row.map(|p| p[0] as u32).sum::<u32>() / strip.width());
-            rows.any(|v| v > 85) && rows.any(|v| v < 50)
-        })
-    }) {
-        let read = |x, y, w, h| {
-            roi(x, y, w, h)
-                .and_then(|c| backend.full_frame(&c).ok())
-                .unwrap_or_default()
-        };
-        let mut stats = semantic(&read(780., 330., 160., 290.));
-        stats.placement = semantic(&read(1410., 150., 230., 70.))
-            .placement
-            .or_else(|| semantic(&read(910., 155., 180., 63.)).placement);
-        return Ok(stats);
-    }
-    Ok(semantic(&backend.full_frame(img)?))
+    let rgb = image::DynamicImage::ImageLuma8(img.clone()).into_rgb8();
+    Ok(parse_spatial_summary(&backend.recognize_boxes(&rgb)?, None))
 }
 fn semantic(raw: &str) -> SummaryStats {
     let text: String = raw
@@ -486,10 +536,9 @@ fn squad_ocr_isolates_player_and_merges_rank() {
     impl OcrBackend for Screens {
         fn read(&self, img: &GrayImage) -> io::Result<String> {
             Ok(match img.dimensions() {
-                (160, 290) if img.get_pixel(0, 0)[0] == 42 => {
-                    "击杀/助攻/击倒 5/5/5 造成伤害 1,800 生存时间 13:08"
+                (2000, 1125) if img.get_pixel(0, 0)[0] == 0 => {
+                    "小队排名 第 1 击杀/助攻/击倒 5/5/5 造成伤害 1,800 生存时间 13:08"
                 }
-                (230, 70) => "小队排名 第 1 小队总击杀 12",
                 (2000, 1125) if img.get_pixel(0, 0)[0] == 1 => {
                     "Platinum II +128 RP Total RP 12,450"
                 }
@@ -498,11 +547,7 @@ fn squad_ocr_isolates_player_and_merges_rank() {
             .into())
         }
     }
-    let mut img = GrayImage::new(2000, 1125);
-    for x in 0..2000 {
-        img.put_pixel(x, 310, image::Luma([160]));
-    }
-    img.put_pixel(780, 330, image::Luma([42]));
+    let img = GrayImage::new(2000, 1125);
     let mut stats = parse_summary_from_full_frame(&img, &Screens).unwrap();
     let rank = GrayImage::from_pixel(2000, 1125, image::Luma([1]));
     stats.merge_from(&parse_summary_from_full_frame(&rank, &Screens).unwrap());

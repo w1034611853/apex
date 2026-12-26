@@ -1,0 +1,343 @@
+use super::{SummaryStats, semantic};
+#[derive(Clone, Debug)]
+pub struct OcrBox {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+impl OcrBox {
+    pub(super) fn normalized(
+        text: String,
+        [x, y, w, h]: [f32; 4],
+        (width, height): (u32, u32),
+    ) -> Self {
+        let (a, b) = (width as f32, height as f32);
+        Self {
+            text,
+            x: x / a,
+            y: y / b,
+            w: w / a,
+            h: h / b,
+        }
+    }
+    fn center(&self) -> f32 {
+        self.x + self.w / 2.
+    }
+    fn key(&self) -> String {
+        self.text
+            .split_whitespace()
+            .collect::<String>()
+            .to_ascii_uppercase()
+            .replace(['，', ','], "")
+    }
+}
+// PSM 6 often returns all three squad cards in one line. Split large gutters
+// before taking the union of the word rectangles.
+pub(super) fn line(out: &mut Vec<OcrBox>, words: Vec<OcrBox>) {
+    let start = out.len();
+    for word in words {
+        if out.len() > start
+            && let Some(last) = out.last_mut()
+            && word.x - last.x - last.w < 0.018
+        {
+            last.w = (last.x + last.w).max(word.x + word.w) - last.x;
+            let bottom = (last.y + last.h).max(word.y + word.h);
+            last.y = last.y.min(word.y);
+            last.h = bottom - last.y;
+            last.text.push(' ');
+            last.text.push_str(&word.text);
+        } else {
+            out.push(word)
+        }
+    }
+}
+pub(super) fn tsv(raw: &str, size: (u32, u32)) -> Vec<OcrBox> {
+    let mut rows = std::collections::BTreeMap::new();
+    for row in raw.lines() {
+        let f: Vec<_> = row.splitn(12, '\t').collect();
+        if f.len() != 12 || f[0] != "5" || f[11].trim().is_empty() {
+            continue;
+        }
+        let Ok(rect) = f[6..10]
+            .iter()
+            .map(|v| v.parse::<f32>())
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            continue;
+        };
+        rows.entry((f[2], f[3], f[4]))
+            .or_insert_with(Vec::new)
+            .push(OcrBox::normalized(
+                f[11].into(),
+                rect.try_into().unwrap(),
+                size,
+            ));
+    }
+    let mut out = vec![];
+    for words in rows.into_values() {
+        line(&mut out, words)
+    }
+    out
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum OcrScreenKind {
+    Summary,
+    Ranked,
+    Lobby,
+    Unknown,
+}
+fn has(s: &str, keys: &[&str]) -> bool {
+    keys.iter().any(|k| s.contains(k))
+}
+const K: &[&str] = &["击杀", "擊殺", "KILLS"];
+const D: &[&str] = &["伤害", "傷害", "DAMAGE"];
+const PLACE: &[&str] = &["小队排名", "小隊排名", "SQUADPLACED"];
+const WIN: &[&str] = &["捍卫者", "捍衛者", "冠军", "冠軍", "CHAMPION"];
+const RP: &[&str] = &["排位", "積分", "积分", "RP", "RANKED"];
+pub fn classify_ocr_screen(boxes: &[OcrBox]) -> OcrScreenKind {
+    let s = boxes.iter().map(OcrBox::key).collect::<Vec<_>>().join(" ");
+    // A breakdown can list kills too. A ranked navigation tab by itself
+    // is weaker evidence than the actual squad card labels.
+    if s.contains("ENTRYCOST") || (has(&s, RP) && semantic(&s).rp_delta.is_some()) {
+        OcrScreenKind::Ranked
+    } else if has(&s, WIN)
+        || has(&s, PLACE)
+        || has(&s, D)
+        || has(&s, K)
+        || has(&s, &["生存时间", "生存時間", "TIMESURVIVED"])
+    {
+        OcrScreenKind::Summary
+    } else if has(&s, &["LOBBY", "大厅", "大廳", "准备就绪", "READY"]) {
+        OcrScreenKind::Lobby
+    } else if has(&s, RP) || (semantic(&s).rank_tier.is_some() && s.contains(['+', '-', '−'])) {
+        OcrScreenKind::Ranked
+    } else {
+        OcrScreenKind::Unknown
+    }
+}
+fn nearby<'a, T>(
+    label: &OcrBox,
+    items: impl Iterator<Item = &'a OcrBox>,
+    parse: impl Fn(&str) -> Option<T>,
+) -> Option<T> {
+    items
+        .filter_map(|v| {
+            let dx = v.x - label.x;
+            let dy = v.y - label.y;
+            if !(dy.abs() < 0.035 && dx >= 0. && dx <= label.w + 0.18
+                || (0.0..=0.14).contains(&dy) && dx.abs() < 0.12)
+            {
+                return None;
+            }
+            Some((dx.hypot(dy), parse(&v.key())?))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|p| p.1)
+}
+pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) -> SummaryStats {
+    if let [b] = boxes
+        && b.w == 1.
+        && b.h == 1.
+    {
+        return semantic(&b.text);
+    }
+    let mut stats = SummaryStats::default();
+    let top = || boxes.iter().filter(|b| b.y < 0.30);
+    if top().any(|b| has(&b.key(), WIN)) {
+        stats.placement = Some(1)
+    } else if let Some(p) = top().find(|b| has(&b.key(), PLACE)) {
+        stats.placement = nearby(p, top(), |s| {
+            semantic(s)
+                .placement
+                .or_else(|| s.parse().ok())
+                .filter(|n| (1..=60).contains(n))
+        });
+    }
+    if classify_ocr_screen(boxes) == OcrScreenKind::Ranked {
+        let fees: Vec<_> = boxes
+            .iter()
+            .filter(|b| b.key().contains("ENTRYCOST"))
+            .collect();
+        let eligible = |b: &&OcrBox| {
+            !fees.iter().any(|fee| {
+                (fee.y - b.y).abs() < 0.02 && (fee.x..=fee.x + fee.w + 0.18).contains(&b.x)
+            })
+        };
+        for b in boxes.iter().filter(eligible) {
+            let key = b.key();
+            let parsed = semantic(&b.text);
+            if has(&key, RP) || parsed.rank_tier.is_some() {
+                stats.rank_tier = parsed.rank_tier.or(stats.rank_tier);
+                stats.rp_delta = parsed.rp_delta.or(stats.rp_delta).or_else(|| {
+                    nearby(b, boxes.iter().filter(eligible), |v| {
+                        let start = v.find(['+', '-', '−', '＋', '－'])?;
+                        semantic(&format!("{}RP", &v[start..])).rp_delta
+                    })
+                });
+                stats.rank_points = stats.rank_points.max(parsed.rank_points).max(nearby(
+                    b,
+                    boxes.iter().filter(eligible),
+                    |v| v.parse::<u32>().ok().map(i64::from),
+                ));
+            }
+        }
+        return stats;
+    }
+    let mut anchors: Vec<_> = boxes
+        .iter()
+        .filter(|b| (0.22..=0.82).contains(&b.y) && (has(&b.key(), K) || has(&b.key(), D)))
+        .map(OcrBox::center)
+        .collect();
+    anchors.sort_by(f32::total_cmp);
+    let mut clusters: Vec<(f32, usize)> = vec![];
+    for x in anchors {
+        if let Some((c, n)) = clusters.last_mut()
+            && x - *c < 0.12
+        {
+            *c = (*c * *n as f32 + x) / (*n + 1) as f32;
+            *n += 1;
+        } else {
+            clusters.push((x, 1))
+        }
+    }
+    clusters.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let mut columns: Vec<_> = clusters.into_iter().take(3).map(|(x, _)| x).collect();
+    columns.sort_by(f32::total_cmp);
+    if columns.is_empty() {
+        return stats;
+    }
+    let nearest = |x: f32| {
+        columns
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (*a - x).abs().total_cmp(&(*b - x).abs()))
+            .unwrap()
+            .0
+    };
+    let chosen = local_player_hint
+        .filter(|s| !s.is_empty())
+        .and_then(|s| {
+            boxes
+                .iter()
+                .find(|b| b.y >= 0.22 && b.key().contains(&s.to_ascii_uppercase()))
+        })
+        .map(|b| nearest(b.center()))
+        .unwrap_or_else(|| if columns.len() == 3 { 1 } else { nearest(0.5) });
+    let card = || {
+        boxes
+            .iter()
+            .filter(|b| b.y >= 0.22 && nearest(b.center()) == chosen)
+    };
+    for b in card() {
+        let key = b.key();
+        let s = semantic(&b.text);
+        stats.legend = stats.legend.or(s.legend);
+        if has(&key, K) {
+            let triple = nearby(b, card(), |v| {
+                let mut vals = v.split('/').map(|x| x.parse::<i64>().ok());
+                Some((vals.next()??, vals.next()??, vals.next()??))
+            });
+            stats.kills = s.kills.or(triple.map(|v| v.0)).or(stats.kills);
+            stats.assists = s.assists.or(triple.map(|v| v.1)).or(stats.assists);
+            if key.contains("PARTICIPATIONS") {
+                stats.participations = s.participations.or(triple.map(|v| v.2))
+            } else {
+                stats.knocks = s.knocks.or(triple.map(|v| v.2))
+            }
+        }
+        if has(&key, D) {
+            stats.damage = s
+                .damage
+                .or_else(|| nearby(b, card(), |v| v.parse::<u32>().ok().map(i64::from)))
+                .or(stats.damage)
+        }
+        if has(
+            &key,
+            &["生存时间", "生存時間", "存活时间", "存活時間", "SURVIVED"],
+        ) {
+            stats.survival_secs = s
+                .survival_secs
+                .or_else(|| nearby(b, card(), |v| super::parse_value("survival_time", v)))
+                .or(stats.survival_secs)
+        }
+    }
+    stats
+}
+#[test]
+fn spatial() {
+    let bx = |x, y, t: &str| OcrBox {
+        x,
+        y,
+        text: t.into(),
+        w: 0.08,
+        h: 0.02,
+    };
+    let mut boxes = vec![bx(0.6, 0.1, "Squad placed"), bx(0.72, 0.1, "#4")];
+    for (x, name, value, expected) in [
+        (0.06, "Alice", "340", 340),
+        (0.32, "Bob", "1,800", 1800),
+        (0.61, "Cat", "500", 1800),
+    ] {
+        boxes.extend([
+            bx(x, 0.3, name),
+            bx(x, 0.4, "Damage dealt"),
+            bx(x, 0.46, value),
+            bx(x, 0.55, "Kills / Assists / Knocks"),
+            bx(x, 0.6, "5 / 5 / 5"),
+            bx(x, 0.7, "Time survived"),
+            bx(x, 0.75, "13:08"),
+        ]);
+        let s = parse_spatial_summary(&boxes, None);
+        assert_eq!(
+            (s.placement, s.damage, s.kills, s.assists, s.survival_secs),
+            (Some(4), Some(expected), Some(5), Some(5), Some(788))
+        );
+        assert_eq!(
+            parse_spatial_summary(&boxes, Some("Alice")).damage,
+            Some(340)
+        );
+    }
+    assert_eq!(
+        classify_ocr_screen(&[bx(0., 0., "Lobby")]),
+        OcrScreenKind::Lobby
+    );
+    assert_eq!(classify_ocr_screen(&[]), OcrScreenKind::Unknown);
+    let ranked = [
+        bx(0.1, 0.2, "Entry cost"),
+        bx(0.22, 0.2, "-45 RP"),
+        bx(0.1, 0.3, "Kills"),
+        bx(0.1, 0.5, "Gold III +128"),
+    ];
+    assert_eq!(parse_spatial_summary(&ranked, None).rp_delta, Some(128));
+    let r = parse_spatial_summary(
+        &[
+            bx(0.3, 0.2, "Diamond II"),
+            bx(0.3, 0.25, "12,345"),
+            bx(0.6, 0.4, "RP"),
+            bx(0.7, 0.4, "-45"),
+        ],
+        None,
+    );
+    assert_eq!(
+        (r.rank_tier.as_deref(), r.rank_points, r.rp_delta),
+        (Some("Diamond II"), Some(12345), Some(-45))
+    );
+}
+#[test]
+#[ignore = "requires APEX_CHAMPION_JPEG and Tesseract"]
+fn champion_jpeg() {
+    use super::OcrBackend;
+    let img = image::open(std::env::var("APEX_CHAMPION_JPEG").unwrap())
+        .unwrap()
+        .to_rgb8();
+    let b = super::Tesseract.recognize_boxes(&img).unwrap();
+    let s = parse_spatial_summary(&b, None);
+    println!("{s:?}");
+    assert_eq!(
+        (s.placement, s.kills, s.assists, s.damage, s.survival_secs),
+        (Some(1), Some(5), Some(5), Some(1800), Some(788)),
+        "{b:?}"
+    );
+}
