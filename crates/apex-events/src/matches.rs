@@ -19,6 +19,9 @@ pub struct MatchTracker {
     active: Option<f64>,
     pending: Option<f64>,
     pre_last: Option<f64>,
+    pre_active_first: Option<f64>,
+    confirm_next_opening: bool,
+    end_delay: f64,
     hud_first: Option<f64>,
     lobby_first: Option<f64>,
     blank_first: Option<f64>,
@@ -43,6 +46,9 @@ impl MatchTracker {
             active: None,
             pending: None,
             pre_last: None,
+            pre_active_first: None,
+            confirm_next_opening: false,
+            end_delay: 3.,
             hud_first: None,
             lobby_first: None,
             blank_first: None,
@@ -60,6 +66,11 @@ impl MatchTracker {
     /// Live keeps the plain HUD start because footage before a match is pruned after a few seconds.
     pub fn backdate_openings(mut self) -> Self {
         self.backdate_openings = true;
+        self
+    }
+    pub fn confirm_next_opening(mut self) -> Self {
+        self.confirm_next_opening = true;
+        self.end_delay = 8.;
         self
     }
     fn event(&mut self, kind: &str, t: f64, reason: &str) {
@@ -109,6 +120,9 @@ impl MatchTracker {
         if gap || scene.kind != "in_match_hud" {
             self.hud_first = None;
         }
+        if gap || scene.kind != "pre_match" {
+            self.pre_active_first = None;
+        }
         if gap || !scene.blank {
             self.blank_first = None;
         }
@@ -137,18 +151,22 @@ impl MatchTracker {
         }
         match scene.kind {
             "pre_match" => {
-                let new = self.pre_last.is_none_or(|v| t - v >= 10.);
-                self.pre_last = Some(t);
-                self.recover_initial = false;
-                self.opening_hint = None;
-                if new && self.pending.is_none() {
-                    if self.end_pending.is_some() {
-                        self.settle();
-                    } else {
-                        self.end(t, "next_match");
+                let first = *self.pre_active_first.get_or_insert(t);
+                if self.active.is_none() || !self.confirm_next_opening || t - first >= 2. {
+                    let new = self.pre_last.is_none_or(|v| t - v >= 10.);
+                    self.pre_last = Some(t);
+                    self.recover_initial = false;
+                    self.opening_hint = None;
+                    if new && self.pending.is_none() {
+                        let boundary = if self.active.is_some() { first } else { t };
+                        if self.end_pending.is_some() {
+                            self.settle();
+                        } else {
+                            self.end(boundary, "next_match");
+                        }
+                        self.pending = Some(boundary);
+                        self.event("match_pending", boundary, "pre_match");
                     }
-                    self.pending = Some(t);
-                    self.event("match_pending", t, "pre_match");
                 }
             }
             "lobby" => {
@@ -189,7 +207,7 @@ impl MatchTracker {
         if self.end_pending.is_some() && scene.kind != "lobby" && scene.kind != "in_match_hud" {
             self.end_pending_left = true;
         }
-        if self.end_pending.is_some_and(|v| t - v >= 3.) {
+        if self.end_pending.is_some_and(|v| t - v >= self.end_delay) {
             self.settle();
         }
         Ok(self.events[n..].to_vec())
@@ -212,4 +230,19 @@ impl MatchTracker {
         self.finished = true;
         Ok(self.events[n..].to_vec())
     }
+}
+
+#[test]
+fn replay_ignores_an_isolated_next_match_frame() {
+    let mut tracker = MatchTracker::new(1.).unwrap().confirm_next_opening();
+    tracker.feed(0., &SceneFrame::new("in_match_hud")).unwrap();
+    tracker.feed(1., &SceneFrame::new("pre_match")).unwrap();
+    tracker.feed(2., &SceneFrame::new("in_match_hud")).unwrap();
+    assert!(tracker.matches.is_empty());
+    for t in 3..=5 {
+        tracker
+            .feed(t as f64, &SceneFrame::new("pre_match"))
+            .unwrap();
+    }
+    assert_eq!(tracker.matches, [Match { start: 0., end: 3. }]);
 }

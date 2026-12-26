@@ -205,7 +205,7 @@ fn simulate(req: SimulateRequest, packs: Vec<PathBuf>) -> Result<SimulationRepor
         input_path: req.input_path.clone(),
         ..Default::default()
     };
-    let mut tracker = MatchTracker::new(1.)?;
+    let mut tracker = MatchTracker::new(1.)?.confirm_next_opening();
     let matcher = crate::session::bundled_matcher()?;
     let mut active: Option<Segment> = None;
     let mut confirmed = false;
@@ -214,6 +214,9 @@ fn simulate(req: SimulateRequest, packs: Vec<PathBuf>) -> Result<SimulationRepor
     let mut state = "Idle";
     let mut next = 0;
     let mut finish = |segment: Segment, end, report: &mut SimulationReport| -> Result<()> {
+        if !report.matches.is_empty() && end - segment.start < 15000 {
+            return Ok(());
+        }
         let id = now.as_micros() as i64 + report.matches.len() as i64;
         report
             .matches
@@ -412,7 +415,7 @@ fn replay_png_sequence() -> Result<()> {
             .iter()
             .map(|v| v.scene_kind.as_str())
             .collect::<Vec<_>>(),
-        ["lobby", "in_match_hud", "summary", "lobby", "lobby"],
+        ["lobby", "in_match_hud", "summary", "lobby", "eof"],
         "{report:?}"
     );
     let m = &report.matches[0];
@@ -447,8 +450,8 @@ fn replay_png_sequence() -> Result<()> {
         persist_to_db: false,
         ..Default::default()
     })?;
-    assert_eq!(clip.matches.len(), 2, "{clip:?}");
-    assert_eq!(clip.matches[1].ended_ms, 6000);
+    assert_eq!(clip.matches.len(), 1, "{clip:?}");
+    assert_eq!(clip.matches[0].ended_ms, 6000);
     assert!(clip.matches.iter().all(|m| m.match_id.is_none()));
     Ok(())
 }
