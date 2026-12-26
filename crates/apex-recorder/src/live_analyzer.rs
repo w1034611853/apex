@@ -65,7 +65,7 @@ struct Snapshot {
     extra: Vec<CombatEvent>,
     path: Vec<(i64, Option<minimap::Fix>)>,
     map: Option<(String, String, u32)>,
-    map_candidate: Option<String>,
+    map_candidate: Option<(String, u32)>,
     map_hits: u8,
     rings: Vec<apex_store::RingZone>,
 }
@@ -83,6 +83,13 @@ pub(crate) struct Counts {
 impl Snapshot {
     // Reconcile on every snapshot because a banner can arrive after OCR.
     fn missing(&self) -> Vec<CombatEvent> {
+        let matches_banner = |kind: &str, event: &CombatEvent| {
+            event.counted
+                && matches!(
+                    (kind, event.kind.as_str()),
+                    ("elim", "kill" | "elim") | ("assist", "assist" | "assist_elim")
+                )
+        };
         let mut used = vec![false; self.events.len()];
         let mut missing = vec![];
         for d in &self.deltas {
@@ -92,12 +99,8 @@ impl Snapshot {
                 .enumerate()
                 .filter(|(i, e)| {
                     !used[*i]
-                        && e.counted
+                        && matches_banner(d.kind, e)
                         && e.timestamp_ms.abs_diff(d.timestamp_ms) <= 4000
-                        && matches!(
-                            (d.kind, e.kind.as_str()),
-                            ("elim", "kill" | "elim") | ("assist", "assist" | "assist_elim")
-                        )
                 })
                 .min_by_key(|(_, e)| e.timestamp_ms.abs_diff(d.timestamp_ms))
             {
@@ -113,17 +116,26 @@ impl Snapshot {
                 });
             }
         }
-        // An OCR confirmation may arrive well after the banner. When the
-        // independent end card agrees with the HUD, only fill the deficit.
-        if let Some(kills) = self.elims.filter(|k| Some(*k) == self.summary.kills) {
+        // A covered plate may reappear long after its banner. The last
+        // confirmed increment bounds how many earlier events can be missing.
+        // Keep later banners, since the HUD may disappear before the last fight.
+        for kind in ["elim", "assist"] {
+            let Some(last) = self.deltas.iter().rev().find(|d| d.kind == kind) else {
+                continue;
+            };
+            let through = if kind == "elim" && self.summary.kills == Some(last.new_total) {
+                i64::MAX
+            } else {
+                last.timestamp_ms.saturating_add(4000)
+            };
             let banners = self
                 .events
                 .iter()
-                .filter(|e| e.counted && matches!(e.kind.as_str(), "elim" | "kill"))
+                .filter(|e| matches_banner(kind, e) && e.timestamp_ms <= through)
                 .count();
-            let mut budget = (kills as usize).saturating_sub(banners);
+            let mut budget = (last.new_total as usize).saturating_sub(banners);
             missing.retain(|e| {
-                if e.kind != "elim" {
+                if e.kind != kind {
                     return true;
                 }
                 if budget == 0 {
@@ -338,8 +350,9 @@ fn scan_map(
     locate: bool,
     geometry: FrameGeometry,
 ) {
-    let Some(first) = maps.first() else { return };
-    let pack = &first.pack;
+    // Ring geometry does not depend on the optional local map artwork.
+    static DEFAULT_PACK: std::sync::LazyLock<Pack> = std::sync::LazyLock::new(Pack::default);
+    let pack = maps.first().map_or_else(|| &*DEFAULT_PACK, |m| &m.pack);
     if geometry.horizontal_stretch_factor == 1.0
         && let Some(r) = ring::shaded_first_zone(img)
     {
@@ -362,7 +375,7 @@ fn scan_map(
                 s.rings.push(zone(&r, scale, t, n))
             }
         }
-    } else if locate {
+    } else if locate && !maps.is_empty() {
         let gray = imageops::grayscale(img);
         let mut best: Option<(usize, minimap::Fix, u32)> = None;
         for (i, m) in maps.iter_mut().enumerate() {
@@ -377,24 +390,7 @@ fn scan_map(
         let mut s = state.lock().unwrap();
         if let Some((i, fix, side)) = best {
             let m = &maps[i];
-            if s.map.is_some() {
-                let same = s
-                    .map
-                    .as_ref()
-                    .is_some_and(|(_, id, _)| id == &m.pack.season);
-                s.path.push((t, same.then_some(fix)));
-            } else {
-                if s.map_candidate.as_deref() != Some(&m.pack.season) {
-                    s.map_candidate = Some(m.pack.season.clone());
-                    s.map_hits = 0;
-                    s.path.clear();
-                }
-                s.path.push((t, Some(fix)));
-                s.map_hits = s.map_hits.saturating_add(1);
-                if s.map_hits >= 3 {
-                    s.map = Some((m.pack.name_zh.clone(), m.pack.season.clone(), side));
-                }
-            }
+            s.record_fix(t, fix, &m.pack, side, side != m.side);
         } else {
             if s.map.is_none() {
                 s.map_candidate = None;
@@ -406,6 +402,131 @@ fn scan_map(
         }
     }
 }
+
+impl Snapshot {
+    fn record_fix(&mut self, t: i64, fix: minimap::Fix, pack: &Pack, side: u32, fallback: bool) {
+        if let Some((_, season, scale)) = &self.map {
+            let same = *season == pack.season && *scale == side;
+            self.path.push((t, same.then_some(fix)));
+            return;
+        }
+
+        // The 26px fallback can match loading overlays for several seconds.
+        // Require a continuous track at one scale before accepting it.
+        let same = self
+            .map_candidate
+            .as_ref()
+            .is_some_and(|(id, scale)| *id == pack.season && *scale == side);
+        let jumped = fallback
+            && self.path.last().is_some_and(|(_, prev)| {
+                prev.is_some_and(|p| (p.x - fix.x).hypot(p.y - fix.y) > side as f32)
+            });
+        if !same || jumped {
+            self.map_candidate = Some((pack.season.clone(), side));
+            self.map_hits = 0;
+            self.path.clear();
+        }
+        self.path.push((t, Some(fix)));
+        self.map_hits += 1;
+        if self.map_hits >= if fallback { 5 } else { 3 } {
+            self.map = Some((pack.name_zh.clone(), pack.season.clone(), side));
+        }
+    }
+}
+
+#[test]
+fn short_fallback_run_does_not_preempt_primary_map() {
+    let mut state = Snapshot::default();
+    let fallback = Pack::default();
+    let primary = Pack {
+        season: "primary".into(),
+        ..Pack::default()
+    };
+    let fix = minimap::Fix {
+        x: 50.,
+        y: 80.,
+        confidence: 0.7,
+    };
+    for i in 0..4 {
+        state.record_fix(i, fix, &fallback, 26, true);
+    }
+    assert!(state.map.is_none());
+    for i in 4..7 {
+        state.record_fix(i, fix, &primary, 93, false);
+    }
+    assert_eq!(state.map.unwrap().1, "primary");
+    assert_eq!(state.path.len(), 3);
+    let mut state = Snapshot::default();
+    for i in 0..5 {
+        state.record_fix(i, fix, &fallback, 26, true);
+    }
+    assert_eq!(state.map.unwrap().2, 26);
+}
+
+// Classify the actual HUD before inspecting geometry. Stretched HUDs can
+// miss the native templates, so also try left-aligned logical thumbnails.
+fn hud_stretch(matcher: &apex_events::SceneMatcher, img: &RgbImage) -> Option<f32> {
+    use apex_events::{cv::Image, layout::Layout};
+    let thumb = imageops::resize(&imageops::grayscale(img), 640, 360, Triangle);
+    for factor in [1.0_f32, 10. / 9., 4. / 3.] {
+        let logical = if factor == 1. {
+            thumb.clone()
+        } else {
+            let width = (640. / factor).round() as u32;
+            let squeezed = imageops::resize(&thumb, width, 360, Triangle);
+            let mut logical = GrayImage::new(640, 360);
+            imageops::replace(&mut logical, &squeezed, 0, 0);
+            logical
+        };
+        let frame = Image::new(640, 360, 1, logical.into_raw()).ok()?;
+        let scene = matcher
+            .classify_frame(&frame, Layout::default(), false)
+            .ok()?;
+        if scene.kind == "in_match_hud" {
+            let border = ["minimap_border", "ranked_minimap"]
+                .into_iter()
+                .any(|key| scene.scores.get(key).is_some_and(|&v| v >= 0.6));
+            if !border {
+                return None;
+            }
+            if factor == 1. {
+                return Some(1.);
+            }
+            let detected = apex_vision::geometry::detect_horizontal_stretch(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+            );
+            return (detected == factor).then_some(factor);
+        }
+        if scene.kind != "other" {
+            return None;
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct StretchVotes {
+    candidate: Option<f32>,
+    streak: u8,
+}
+impl StretchVotes {
+    fn vote(&mut self, value: Option<f32>) {
+        if value != self.candidate {
+            self.streak = 0;
+            self.candidate = value;
+        }
+        if value.is_some() {
+            self.streak = self.streak.saturating_add(1);
+        }
+    }
+
+    fn confirmed(&self) -> Option<f32> {
+        self.candidate.filter(|_| self.streak >= 5)
+    }
+}
+
 fn low_priority() {
     #[cfg(windows)]
     replayed_capture::platform::lower_analysis_priority();
@@ -540,6 +661,11 @@ impl LiveMatchAnalyzer {
                 low_priority();
             }
             let mut maps = load();
+            if replay && maps.is_empty() {
+                eprintln!(
+                    "No reference maps loaded. Run scripts/fetch-map-assets.py to enable map tracking."
+                );
+            }
             for (t, img, locate, geometry) in map_rx {
                 scan_map(&mut maps, &data, t, &img, locate, geometry)
             }
@@ -771,17 +897,13 @@ impl LiveMatchAnalyzer {
             let mut next_map = 0;
             let mut previous = None;
             let mut wipe = -5000;
-            let mut auto_stretch = 1.0;
+            let matcher = (aspect_mode == AspectMode::Auto)
+                .then(crate::session::bundled_matcher)
+                .and_then(Result::ok);
+            let mut votes = StretchVotes::default();
+            let mut size = (0, 0);
             for (t, read, post) in rx {
                 let Ok(img) = read() else { continue };
-                let mut geometry =
-                    FrameGeometry::from_frame(img.as_raw(), img.width(), img.height(), aspect_mode);
-                if aspect_mode == AspectMode::Auto {
-                    if geometry.horizontal_stretch_factor > 1.0 {
-                        auto_stretch = geometry.horizontal_stretch_factor;
-                    }
-                    geometry.horizontal_stretch_factor = auto_stretch;
-                }
                 let img = Arc::new(img);
                 let mut spec = false;
                 if let Ok((b, sp)) = hud(&img, &profile)
@@ -808,6 +930,21 @@ impl LiveMatchAnalyzer {
                     }
                     if let Some(at) = death.confirm(t, spec || cue == Some(Signal::Recap)) {
                         data.lock().unwrap().extra(at, "death")
+                    }
+                    let mut geometry = FrameGeometry::new(img.width(), img.height(), aspect_mode);
+                    if let Some(matcher) = &matcher {
+                        if img.dimensions() != size {
+                            size = img.dimensions();
+                            votes = StretchVotes::default();
+                        }
+                        if votes.confirmed().is_none() && size.0 as u64 * 9 == size.1 as u64 * 16 {
+                            votes.vote(if post || spec {
+                                None
+                            } else {
+                                hud_stretch(matcher, &img)
+                            });
+                        }
+                        geometry.horizontal_stretch_factor = votes.confirmed().unwrap_or(1.);
                     }
                     if enqueue(&map_tx, (t, img.clone(), t >= next_map, geometry), replay)
                         && t >= next_map
@@ -852,6 +989,79 @@ fn summary_damage_requires_agreement_when_it_diverges_from_hud() {
 }
 
 #[test]
+fn ring_detection_does_not_require_map_assets() {
+    let img = RgbImage::from_fn(960, 540, |x, y| {
+        let dx = (x as f64 - 480.) / 476.;
+        let dy = (y as f64 - 254.) / 420.;
+        let value = if y == 506 {
+            0
+        } else if dx.hypot(dy) < 71. / 240. {
+            100
+        } else {
+            65
+        };
+        image::Rgb([value; 3])
+    });
+    let state = Shared::default();
+    scan_map(
+        &mut [],
+        &state,
+        0,
+        &img,
+        true,
+        FrameGeometry::new(960, 540, AspectMode::Auto),
+    );
+    assert_eq!(state.lock().unwrap().rings.len(), 1);
+}
+
+#[test]
+fn only_consecutive_hud_votes_can_select_a_stretch() {
+    for factor in [4. / 3., 10. / 9.] {
+        let mut votes = StretchVotes::default();
+        for interrupt in [Some(1.), None, Some(1.)] {
+            for _ in 0..4 {
+                votes.vote(Some(factor));
+                assert_eq!(votes.confirmed(), None);
+            }
+            votes.vote(interrupt);
+        }
+        for _ in 0..5 {
+            votes.vote(Some(factor));
+        }
+        assert_eq!(votes.confirmed(), Some(factor));
+    }
+}
+
+#[test]
+fn auto_requires_health_and_minimap_templates() -> Result<()> {
+    let matcher = crate::session::bundled_matcher()?;
+    let mut sample = RgbImage::new(640, 360);
+    let minimap = image::load_from_memory(include_bytes!(
+        "../../../templates/apex/scene/ranked_minimap.png"
+    ))?
+    .to_rgb8();
+    let health = image::load_from_memory(include_bytes!(
+        "../../../templates/apex/scene/ranked_health.png"
+    ))?
+    .to_rgb8();
+    imageops::replace(&mut sample, &minimap, 12, 12);
+    assert_eq!(hud_stretch(&matcher, &sample), None);
+    imageops::replace(&mut sample, &health, 36, 316);
+    assert_eq!(hud_stretch(&matcher, &sample), Some(1.));
+    for factor in [10. / 9., 4. / 3.] {
+        let mut frame = imageops::resize(&sample, (1920. * factor) as u32, 1080, imageops::Nearest);
+        let mut frame = imageops::crop(&mut frame, 0, 0, 1920, 1080).to_image();
+        for y in [52, 266] {
+            for x in (49. * factor) as u32..(292. * factor) as u32 {
+                frame.put_pixel(x, y, image::Rgb([235; 3]));
+            }
+        }
+        assert_eq!(hud_stretch(&matcher, &frame), Some(factor));
+    }
+    Ok(())
+}
+
+#[test]
 fn stretched_frame_feeds_minimap_and_hud_extraction() -> Result<()> {
     struct StretchedHud;
     impl summary_ocr::OcrBackend for StretchedHud {
@@ -888,7 +1098,8 @@ fn stretched_frame_feeds_minimap_and_hud_extraction() -> Result<()> {
             }
         }
     }
-    let engine = LiveMatchAnalyzer::spawn_with_aspect(0, StretchedHud, Vec::new, AspectMode::Auto);
+    let engine =
+        LiveMatchAnalyzer::spawn_with_aspect(0, StretchedHud, Vec::new, AspectMode::Stretch4x3);
     let geometry = FrameGeometry::new(640, 360, AspectMode::Stretch4x3);
     assert!((geometry.horizontal_stretch_factor - 4.0 / 3.0).abs() < 1e-6);
     let native = FrameGeometry::new(640, 360, AspectMode::Native);
@@ -1104,6 +1315,33 @@ fn bgra_live_banners() -> Result<()> {
 }
 
 #[test]
+fn delayed_assist_does_not_duplicate_a_banner_or_hide_the_next_one() {
+    let mut s = Snapshot::default();
+    s.deltas.push(HudDeltaEvent {
+        timestamp_ms: 30000,
+        kind: "assist",
+        new_total: 1,
+        damage: None,
+    });
+    for t in [1000, 45000] {
+        s.events.push(CombatEvent {
+            timestamp_ms: t,
+            kind: "assist_elim".into(),
+            counted: true,
+            ..Default::default()
+        });
+    }
+    assert_eq!(s.counts().assists, 2);
+    s.deltas.push(HudDeltaEvent {
+        timestamp_ms: 31000,
+        kind: "assist",
+        new_total: 2,
+        damage: None,
+    });
+    assert_eq!(s.counts().assists, 3);
+}
+
+#[test]
 fn hud_banner_overlap() {
     let mut s = Snapshot::default();
     s.deltas.push(HudDeltaEvent {
@@ -1118,7 +1356,7 @@ fn hud_banner_overlap() {
         counted: true,
         ..Default::default()
     });
-    for (t, n) in [(999, 2), (1000, 1), (9000, 1), (9001, 2)] {
+    for (t, n) in [(999, 1), (1000, 1), (9000, 1), (9001, 2)] {
         s.events[0].timestamp_ms = t;
         assert_eq!(s.counts().kills, n);
     }

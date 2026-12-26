@@ -49,6 +49,133 @@ pub fn read_with_geometry(
     )
 }
 
+fn ranked_digit(
+    gray: &image::GrayImage,
+    start: u32,
+    width: u32,
+    top_y: u32,
+    height: u32,
+) -> Option<i64> {
+    let ink = |x, y| gray.get_pixel(x, y)[0] > 190;
+    // Sample the four vertical and three horizontal strokes in a
+    // normalized ten-column glyph. Each density is on a 0..=9 scale.
+    let density = |left: u32, right: u32, top: u32| {
+        let mut n = 0;
+        for i in left..right {
+            for y in top..top + 3 {
+                n += i32::from(ink(start + (2 * i + 1) * width / 20, top_y + y));
+            }
+        }
+        3 * n / (right - left) as i32
+    };
+    let strokes = [
+        density(0, 3, height / 5),
+        density(7, 10, height / 5),
+        density(0, 3, height * 3 / 5),
+        density(7, 10, height * 3 / 5),
+        density(3, 7, (height - 3) / 2),
+        density(3, 7, height - 3),
+        density(3, 7, 0),
+    ];
+    let patterns = [
+        if height == 12 {
+            [7, 7, 7, 8, 0, 5, 5]
+        } else {
+            [8, 8, 6, 8, 0, 7, 7]
+        },
+        [0, 9, 0, 9, 4, 4, 8],
+        if height == 12 {
+            [4, 9, 5, 0, 3, 4, 5]
+        } else {
+            [5, 9, 2, 0, 3, 8, 7]
+        },
+        [0, 1, 5, 9, 6, 7, 7],
+        [1, 6, 6, 8, 2, 1, 4],
+        [8, 0, 5, 9, 6, 6, 6],
+        [9, 4, 9, 9, 6, 6, 6],
+        [0, 5, 0, 0, 5, 3, 6],
+        [9, 9, 9, 9, 6, 6, 6],
+        [9, 9, 3, 9, 6, 6, 6],
+    ];
+    let (error, digit) = patterns
+        .iter()
+        .enumerate()
+        .map(|(d, pattern)| {
+            (
+                pattern
+                    .iter()
+                    .zip(strokes)
+                    .map(|(p, v)| (p - v).pow(2))
+                    .sum::<i32>(),
+                d as i64,
+            )
+        })
+        .min()?;
+    (error < 25 && (width <= height / 2) == (digit == 1)).then_some(digit)
+}
+
+// Short damage glyphs are especially easy to confuse in general-purpose OCR.
+// Accept only a complete four-digit row. Fall back to OCR on broken runs.
+fn ranked_damage(gray: &image::GrayImage, mut x: u32) -> Option<i64> {
+    let active = |x| (77..89).filter(|&y| gray.get_pixel(x, y)[0] > 190).count() >= 2;
+    let mut total = 0;
+    for _ in 0..4 {
+        x = (x..373).find(|&i| active(i))?;
+        let start = x;
+        while x < 373 && active(x) {
+            x += 1;
+        }
+        let width = x - start;
+        if !(3..=11).contains(&width) {
+            return None;
+        }
+        total = total * 10 + ranked_digit(gray, start, width, 77, 12)?;
+    }
+    (total >= 1000 && !(x..373).any(active)).then_some(total)
+}
+
+// The ranked plate moves with the widths of all four counters. Find ink
+// runs first so a moving icon or a clipped digit cannot become a new total.
+fn ranked_counters(gray: &image::GrayImage) -> Option<(i64, i64)> {
+    let ink = |x, y| gray.get_pixel(x, y)[0] > 190;
+    let active = |x| (75..90).filter(|&y| ink(x, y)).count() >= 2;
+    let mut values = [None, None];
+    let mut x = 80;
+    while x < 230 {
+        if !active(x) {
+            x += 1;
+            continue;
+        }
+        let start = x;
+        while x < 230 && active(x) {
+            x += 1;
+        }
+        let width = x - start;
+        if !(4..=13).contains(&width) {
+            continue;
+        }
+        let Some(digit) = ranked_digit(gray, start, width, 75, 15) else {
+            continue;
+        };
+        let slot = match start {
+            88..=149 => &mut values[0],
+            150..=213 => &mut values[1],
+            _ => continue,
+        };
+        *slot = Some(match *slot {
+            None => (digit, x),
+            Some((first, end)) if start - end <= 5 && (1..=6).contains(&first) => {
+                (10 * first + digit, x)
+            }
+            _ => return None,
+        });
+    }
+    let (kills, k_end) = values[0]?;
+    let (assists, a_end) = values[1]?;
+    ((48..=78).contains(&(a_end - k_end)) && kills <= 60 && assists <= 60)
+        .then_some((kills, assists))
+}
+
 fn read_strip(
     strip: RgbImage,
     source_width: u32,
@@ -88,23 +215,20 @@ fn read_strip(
             // The left bevel moves by ~6px for each extra digit.
             let bevel = (272..306)
                 .find(|&x| gray.get_pixel(x, 92)[0] > 165 && gray.get_pixel(x + 4, 92)[0] < 165);
-            {
-                let edge = bevel?;
-                let d = digits(edge + 51, 373, 74, 17).filter(|v| (1..=9999).contains(v))?;
-                let full = (217..252)
-                    .filter(|&x| bright(x, 73) && bright(x, 91))
-                    .count()
-                    > 21;
-                let (k, a) = if full {
-                    (
-                        digits(114, 132, 73, 20).filter(|v| *v <= 9).unwrap_or(-1),
-                        digits(178, 196, 73, 20).filter(|v| *v <= 9).unwrap_or(-1),
-                    )
-                } else {
-                    (0, 0)
-                };
-                return Some([k, a, d]);
+            let damage = bevel
+                .and_then(|edge| {
+                    ranked_damage(&gray, edge + 51).or_else(|| digits(edge + 51, 373, 74, 17))
+                })
+                .filter(|v| (1..=9999).contains(v));
+            if let Some((k, a)) = ranked_counters(&gray) {
+                return Some([k, a, damage.unwrap_or(-1)]);
             }
+            let full = (217..252)
+                .filter(|&x| bright(x, 73) && bright(x, 91))
+                .count()
+                > 21;
+            let unknown = if full { -1 } else { 0 };
+            return Some([unknown, unknown, damage?]);
         }
     }
     let mut boxes = ocr.recognize_boxes(&strip).ok()?;
@@ -309,4 +433,52 @@ fn damage_spike_needs_three_consecutive_ticks() {
         h.update(t * 1000, Some([0, 0, 4001]), false);
     }
     assert_eq!(h.damage(), Some(4001));
+}
+#[test]
+fn moving_ranked_plate_reads_two_digits_without_damage_ocr() {
+    for left in [94, 116, 129] {
+        let mut gray = image::GrayImage::new(519, 129);
+        for y in 75..90 {
+            for x in 0..6 {
+                if x >= 3 || y < 78 {
+                    gray.put_pixel(left + x, y, image::Luma([255]));
+                }
+            }
+            for x in 0..11 {
+                if x < 3 || x >= 8 || y < 77 || y >= 88 {
+                    for start in [left + 8, left + 68] {
+                        gray.put_pixel(start + x, y, image::Luma([255]));
+                    }
+                }
+            }
+        }
+        assert_eq!(ranked_counters(&gray), Some((10, 0)));
+        // A torn assist digit cannot be used as a complete counter pair.
+        for x in left + 68..left + 79 {
+            for y in 75..90 {
+                gray.put_pixel(x, y, image::Luma([0]));
+            }
+        }
+        assert_eq!(ranked_counters(&gray), None);
+    }
+}
+
+#[test]
+fn four_digit_damage_requires_four_complete_glyphs() {
+    let mut gray = image::GrayImage::new(519, 129);
+    for x in [338, 346, 354, 362] {
+        for y in 77..89 {
+            for dx in 0..4 {
+                if dx >= 2 || y < 80 {
+                    gray.put_pixel(x + dx, y, image::Luma([255]));
+                }
+            }
+        }
+    }
+    assert_eq!(ranked_damage(&gray, 330), Some(1111));
+    assert_eq!(ranked_damage(&gray, 346), None);
+    for y in 77..89 {
+        gray.put_pixel(370, y, image::Luma([255]));
+    }
+    assert_eq!(ranked_damage(&gray, 330), None);
 }

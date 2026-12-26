@@ -213,15 +213,31 @@ fn auto_crop_restores_square_minimap_pixels() {
 
 #[test]
 fn native_1080p_is_pixel_equivalent() {
-    let pack = Pack::default();
-    let rois = std::iter::once(pack.minimap)
-        .chain(std::iter::once(pack.big_map))
+    // proportional_bounds is the unmodified 80882c1 implementation.
+    for pack in [
+        Pack::default(),
+        serde_json::from_str(include_str!("../../../packs/s2026-ranked/storm_point.json")).unwrap(),
+        serde_json::from_str(include_str!("../../../packs/s2026-ranked/e_district.json")).unwrap(),
+        serde_json::from_str(include_str!("../../../packs/s2026-ranked/worlds_edge.json")).unwrap(),
+    ] {
+        let rois = [
+            pack.minimap,
+            pack.big_map,
+            [0.72, 0.02, 0.27, 0.12],
+            [0., 0., 1., 1.],
+        ]
+        .into_iter()
         .chain(pack.summary.values().copied());
-    for roi in rois {
-        assert_eq!(
-            bounds(1920, 1080, roi),
-            proportional_bounds(1920, 1080, roi)
-        );
+        for roi in rois {
+            let expected = proportional_bounds(1920, 1080, roi);
+            assert_eq!(bounds(1920, 1080, roi), expected);
+            for mode in [AspectMode::Auto, AspectMode::Native] {
+                assert_eq!(
+                    bounds_with_geometry(FrameGeometry::new(1920, 1080, mode), roi),
+                    expected
+                );
+            }
+        }
     }
 }
 

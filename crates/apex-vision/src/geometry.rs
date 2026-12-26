@@ -106,6 +106,46 @@ pub fn detect_horizontal_stretch(frame_rgb_or_luma: &[u8], width: u32, height: u
         };
         luma > threshold
     };
+    // The native ranked outline spans 244 x 216 at 1080p. Require
+    // contrast along both ends of each rail, plus a visible right endpoint.
+    let rails = |factor: f32| {
+        let scale = height as f32 / 1080.;
+        let column = |x: u32| (x as f32 * scale * factor).round() as u32;
+        [52., 266.].into_iter().all(|y| {
+            let y = (y * scale).round() as u32;
+            (y - 2..=y + 2).any(|row| {
+                let inside = if y < height / 8 {
+                    row + height / 100
+                } else {
+                    row - height / 100
+                };
+                let edge = |x| bright(column(x), row) && !bright(column(x), inside);
+                // Longer rails include the shorter candidate's sample points.
+                (302..314)
+                    .step_by(2)
+                    .filter(|&x| bright(column(x), row))
+                    .count()
+                    <= 2
+                    && [60, 222]
+                        .into_iter()
+                        .all(|x| (x..x + 64).step_by(4).filter(|&x| edge(x)).count() >= 13)
+            })
+        })
+    };
+    if height >= 360 && width as u64 * 9 == height as u64 * 16 {
+        if rails(1.) {
+            return 1.;
+        }
+        let narrow = rails(10. / 9.);
+        let wide = rails(4. / 3.);
+        if narrow || wide {
+            return match (narrow, wide) {
+                (true, false) => 10. / 9.,
+                (false, true) => 4. / 3.,
+                _ => 1.,
+            };
+        }
+    }
     let mut visited = vec![false; (search_width * search_height) as usize];
     let mut best: Option<(u64, f32)> = None;
     for y in 0..search_height {
@@ -144,16 +184,29 @@ pub fn detect_horizontal_stretch(frame_rgb_or_luma: &[u8], width: u32, height: u
             let component_height = bottom - top + 1;
             if component_width < 12
                 || component_height < 12
+                || !(height / 8..=height / 4).contains(&component_height)
+                || !(height / 40..=height / 11).contains(&left)
+                || !(height / 40..=height / 12).contains(&top)
                 || right + 1 == search_width
                 || bottom + 1 == search_height
-                || count < (component_width + component_height) as u64 / 4
+                || count < (component_width + component_height) as u64
+                || count > component_width as u64 * component_height as u64 / 2
             {
+                continue;
+            }
+            // Solid panels, icons and text blobs are not minimap outlines.
+            if [top, bottom].into_iter().any(|y| {
+                (left..=right).filter(|&x| bright(x, y)).count() * 10 < component_width as usize * 9
+            }) || [left, right].into_iter().any(|x| {
+                (top..=bottom).filter(|&y| bright(x, y)).count() * 10
+                    < component_height as usize * 9
+            }) {
                 continue;
             }
             let ratio = component_width as f32 / component_height as f32;
             let snapped = [1.0, 10.0 / 9.0, 4.0 / 3.0]
                 .into_iter()
-                .find(|candidate| ((ratio - candidate) / candidate).abs() <= 0.08);
+                .find(|candidate| ((ratio - candidate) / candidate).abs() <= 0.03);
             if let Some(stretch) = snapped {
                 let area = component_width as u64 * component_height as u64;
                 if best.is_none_or(|(best_area, _)| area > best_area) {
@@ -312,6 +365,34 @@ mod tests {
             detect_horizontal_stretch(&vec![0; 640 * 360], 640, 360),
             1.0
         );
+    }
+
+    #[test]
+    fn bright_panels_and_partial_borders_are_not_minimaps() {
+        for filled in [false, true] {
+            let mut frame = vec![0; 640 * 360];
+            for y in 20..68 {
+                for x in 24..88 {
+                    if filled || x == 24 || y == 20 || y == 67 {
+                        frame[y * 640 + x] = 255;
+                    }
+                }
+            }
+            assert_eq!(detect_horizontal_stretch(&frame, 640, 360), 1.);
+        }
+    }
+
+    #[test]
+    fn ranked_border_uses_native_proportions() {
+        for factor in [1.0_f32, 10. / 9., 4. / 3.] {
+            let mut frame = vec![0; 1920 * 1080];
+            for y in [52, 266] {
+                for x in (49. * factor) as usize..(292. * factor) as usize {
+                    frame[y * 1920 + x] = 235;
+                }
+            }
+            assert_eq!(detect_horizontal_stretch(&frame, 1920, 1080), factor);
+        }
     }
 
     #[test]
