@@ -100,7 +100,9 @@ pub fn classify_ocr_screen(boxes: &[OcrBox]) -> OcrScreenKind {
     let s = boxes.iter().map(OcrBox::key).collect::<Vec<_>>().join(" ");
     // A breakdown can list kills too. A ranked navigation tab by itself
     // is weaker evidence than the actual squad card labels.
-    if s.contains("ENTRYCOST") || (has(&s, RP) && semantic(&s).rp_delta.is_some()) {
+    if has(&s, &["ENTRYCOST", "失去的排位点数", "获得的排位点数"])
+        || (has(&s, RP) && semantic(&s).rp_delta.is_some())
+    {
         OcrScreenKind::Ranked
     } else if has(&s, WIN)
         || has(&s, PLACE)
@@ -156,14 +158,30 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
         });
     }
     if classify_ocr_screen(boxes) == OcrScreenKind::Ranked {
+        // The SC progress panel also shows the next tier and its cost.
+        // Only the signed amount above the change label is the match result.
+        if let Some(label) = boxes
+            .iter()
+            .find(|b| has(&b.key(), &["失去的排位点数", "获得的排位点数"]))
+        {
+            stats.rp_delta = boxes
+                .iter()
+                .filter(|b| {
+                    (b.x - label.x).abs() < 0.045 && (0.0..0.055).contains(&(label.y - b.y))
+                })
+                .find_map(|b| semantic(&format!("{}RP", b.key())).rp_delta);
+            return stats;
+        }
         let fees: Vec<_> = boxes
             .iter()
             .filter(|b| b.key().contains("ENTRYCOST"))
             .collect();
         let eligible = |b: &&OcrBox| {
-            !fees.iter().any(|fee| {
-                (fee.y - b.y).abs() < 0.02 && (fee.x..=fee.x + fee.w + 0.18).contains(&b.x)
-            })
+            // The live rank badge shows a provisional change next to squad counts.
+            !(b.x > 0.90 && b.y < 0.20)
+                && !fees.iter().any(|fee| {
+                    (fee.y - b.y).abs() < 0.02 && (fee.x..=fee.x + fee.w + 0.18).contains(&b.x)
+                })
         };
         for b in boxes.iter().filter(eligible) {
             let key = b.key();
@@ -179,7 +197,7 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
                 stats.rank_points = stats.rank_points.max(parsed.rank_points).max(nearby(
                     b,
                     boxes.iter().filter(eligible),
-                    |v| v.parse::<u32>().ok().map(i64::from),
+                    |v| v.parse::<u32>().ok().filter(|n| *n >= 100).map(i64::from),
                 ));
             }
         }
@@ -274,6 +292,24 @@ fn spatial() {
         w: 0.08,
         h: 0.02,
     };
+    let change = parse_spatial_summary(
+        &[
+            bx(0.44, 0.20, "-16"),
+            bx(0.44, 0.23, "失去的排位点数"),
+            bx(0.56, 0.37, "766RP"),
+            bx(0.60, 0.37, "钻石IV"),
+            bx(0.04, 0.6, "击杀"),
+        ],
+        None,
+    );
+    assert_eq!(
+        (change.rp_delta, change.rank_tier, change.rank_points),
+        (Some(-16), None, None)
+    );
+    assert_eq!(
+        parse_spatial_summary(&[bx(0.95, 0.10, "-48 RP")], None).rp_delta,
+        None
+    );
     let mut boxes = vec![bx(0.6, 0.1, "Squad placed"), bx(0.72, 0.1, "#4")];
     for (x, name, value, expected) in [
         (0.06, "Alice", "340", 340),

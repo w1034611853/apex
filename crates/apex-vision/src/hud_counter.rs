@@ -16,6 +16,58 @@ pub struct HudCounterTracker {
 pub fn read(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<[i64; 3]> {
     let (x, y, w, h) = layout::bounds(img.width(), img.height(), [0.72, 0.02, 0.27, 0.12])?;
     let strip = imageops::crop_imm(img, x, y, w, h).to_image();
+    // Ranked HUD at 1080p. Damage has a separate outlined plate even
+    // when the skull/handshake/participation strip is entirely hidden.
+    if img.width() * 9 == img.height() * 16 && img.height() >= 720 {
+        let roi = imageops::resize(&strip, 519, 129, imageops::Triangle);
+        let gray = imageops::grayscale(&roi);
+        let bright = |x, y| gray.get_pixel(x, y)[0] > 190;
+        let border = |y| {
+            (320..370)
+                .filter(|&x| gray.get_pixel(x, y)[0] > 165)
+                .count()
+                > 40
+        };
+        if (67..=70).any(border) && (94..=97).any(border) && !border(73) {
+            let digits = |left: u32, right: u32, top: u32, height: u32| {
+                let mask =
+                    image::GrayImage::from_fn((right - left) * 4 + 24, height * 4 + 24, |x, y| {
+                        let ink = x >= 12
+                            && y >= 12
+                            && x < 12 + (right - left) * 4
+                            && y < 12 + height * 4
+                            && bright(left + (x - 12) / 4, top + (y - 12) / 4);
+                        image::Luma([if ink { 0 } else { 255 }])
+                    });
+                ocr.read(&mask)
+                    .ok()?
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .map(i64::from)
+            };
+            // The left bevel moves by ~6px for each extra digit.
+            let bevel = (272..306)
+                .find(|&x| gray.get_pixel(x, 92)[0] > 165 && gray.get_pixel(x + 4, 92)[0] < 165);
+            {
+                let edge = bevel?;
+                let d = digits(edge + 51, 373, 74, 17).filter(|v| (1..=9999).contains(v))?;
+                let full = (217..252)
+                    .filter(|&x| bright(x, 73) && bright(x, 91))
+                    .count()
+                    > 21;
+                let (k, a) = if full {
+                    (
+                        digits(114, 132, 73, 20).filter(|v| *v <= 9).unwrap_or(-1),
+                        digits(178, 196, 73, 20).filter(|v| *v <= 9).unwrap_or(-1),
+                    )
+                } else {
+                    (0, 0)
+                };
+                return Some([k, a, d]);
+            }
+        }
+    }
     let mut boxes = ocr.recognize_boxes(&strip).ok()?;
     boxes.sort_by(|a, b| a.x.total_cmp(&b.x));
     // Reject ambiguous rows (e.g. remaining squads and player counts).
@@ -26,6 +78,12 @@ pub fn read(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<[i64; 3]> {
             .flat_map(|b| b.text.split_whitespace())
             .filter_map(|v| v.replace(',', "").parse::<u32>().ok().map(i64::from))
             .collect();
+        // Participation is displayed between assists and damage.
+        if let [k @ 0..=60, a @ 0..=60, 0..=60, d @ 0..=30000] = values[..]
+            && (0.45..0.75).contains(&(row.y + row.h / 2.))
+        {
+            return Some([k, a, d]);
+        }
         if let [k @ 0..=60, a @ 0..=60, d @ 0..=30000] = values[..] {
             return Some([k, a, d]);
         }
@@ -52,6 +110,11 @@ impl HudCounterTracker {
         };
         for i in [2, 0, 1] {
             let v = values[i];
+            // A single bad digit must not synthesize a whole squad of events.
+            if i < 2 && self.confirmed[i].is_some_and(|old| v - old > 3) {
+                self.pending[i] = None;
+                continue;
+            }
             if v < 0 || self.confirmed[i].is_some_and(|old| old >= v) {
                 self.pending[i] = None;
                 continue;
@@ -96,4 +159,28 @@ fn confirmation() {
         assert!(h.update(t, Some([0, 0, 100]), false).is_empty())
     }
     assert_eq!(h.damage(), Some(500));
+}
+
+#[test]
+fn participation_is_not_damage() {
+    struct Row;
+    impl OcrBackend for Row {
+        fn read(&self, _: &image::GrayImage) -> std::io::Result<String> {
+            Ok("1 2 3 271".into())
+        }
+    }
+    assert_eq!(read(&RgbImage::new(640, 360), &Row), Some([1, 2, 271]));
+}
+
+#[test]
+fn repeated_ocr_spike_cannot_create_eight_assists() {
+    let mut tracker = HudCounterTracker::default();
+    for (t, row) in [[0, 0, 90], [0, 0, 90], [7, 8, 100], [7, 8, 100]]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(tracker.update(t as i64 * 1000, Some(row), false).is_empty());
+    }
+    assert_eq!(tracker.elims(), Some(0));
+    assert_eq!(tracker.damage(), Some(100));
 }

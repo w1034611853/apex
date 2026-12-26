@@ -327,7 +327,10 @@ fn simulate(req: SimulateRequest, packs: Vec<PathBuf>) -> Result<SimulationRepor
         })
         .unwrap_or(end);
     if let Some(segment) = active {
-        finish(segment, boundary, &mut report)?;
+        // A final pre-match frame can open a new segment after a match end.
+        if confirmed || report.matches.is_empty() || boundary - segment.start >= 1000 {
+            finish(segment, boundary, &mut report)?;
+        }
         report.transitions.push(SimTransition {
             timestamp_ms: end,
             scene_kind: "eof".into(),

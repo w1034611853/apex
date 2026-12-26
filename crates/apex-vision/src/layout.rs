@@ -51,7 +51,13 @@ fn ranked_packs() {
         include_str!("../../../packs/s2026-ranked/worlds_edge.json"),
     ] {
         let p: Pack = serde_json::from_str(json).unwrap();
-        assert_eq!(bounds(640, 360, p.minimap), Some((17, 17, 80, 80)));
+        if p.season == "s2026-ranked/worlds_edge" {
+            // Equal map distances occupy 224 horizontal and 198 vertical HUD pixels.
+            assert_eq!(bounds(1920, 1080, p.minimap), Some((58, 60, 224, 198)));
+            assert_eq!((512. * p.map_width_fraction).round() as u32, 133);
+        } else {
+            assert_eq!(bounds(640, 360, p.minimap), Some((17, 17, 80, 80)));
+        }
         assert!(!p.name.is_empty() && !p.name_zh.is_empty() && !p.pois.is_empty());
         assert!(p.pois.values().flatten().all(|v| (0.0..=1.0).contains(v)));
         assert_eq!(p.summary.len(), 8);

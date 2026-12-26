@@ -82,6 +82,26 @@ impl Snapshot {
                 });
             }
         }
+        // An OCR confirmation may arrive well after the banner. When the
+        // independent end card agrees with the HUD, only fill the deficit.
+        if let Some(kills) = self.elims.filter(|k| Some(*k) == self.summary.kills) {
+            let banners = self
+                .events
+                .iter()
+                .filter(|e| e.counted && matches!(e.kind.as_str(), "elim" | "kill"))
+                .count();
+            let mut budget = (kills as usize).saturating_sub(banners);
+            missing.retain(|e| {
+                if e.kind != "elim" {
+                    return true;
+                }
+                if budget == 0 {
+                    return false;
+                }
+                budget -= 1;
+                true
+            });
+        }
         missing
     }
     fn counts(&self) -> Counts {
@@ -218,7 +238,12 @@ impl MapTracker {
 fn scan_map(maps: &mut [MapTracker], state: &Shared, t: i64, img: &RgbImage, locate: bool) {
     let Some(first) = maps.first() else { return };
     let pack = &first.pack;
-    if ring::is_big_map_frame(img, pack) {
+    if let Some(r) = ring::shaded_first_zone(img) {
+        let mut s = state.lock().unwrap();
+        if s.rings.is_empty() {
+            s.rings.push(zone(&r, 1000. / 240., t, 0));
+        }
+    } else if ring::is_big_map_frame(img, pack) {
         if let Some((x, y, w, h)) = layout::bounds(img.width(), img.height(), pack.big_map)
             && let Some(r) = ring::detect(&imageops::crop_imm(img, x, y, w, h).to_image())
         {
@@ -382,6 +407,20 @@ impl LiveMatchAnalyzer {
             let mut counters = HudCounterTracker::default();
             let mut next_full = 0;
             for (t, img, post, spec) in ocr_rx {
+                // Green 2026 summary tab stays visible across recap, stats and RP.
+                // These pages can each last less than the normal four-second interval.
+                let tab = |x: u32| {
+                    let [r, g, b] = img
+                        .get_pixel(x * img.width() / 1920, 45 * img.height() / 1080)
+                        .0;
+                    g > r.saturating_add(25) && g > b && b > r && (65..130).contains(&g)
+                };
+                let post = post
+                    || (img.width() >= 640
+                        && img.height() >= 360
+                        && tab(30)
+                        && tab(1070)
+                        && tab(1200));
                 if !post && !spec {
                     let sample = hud_counter::read(&img, &ocr);
                     let jumps = counters.update(t, sample, false);
@@ -419,8 +458,43 @@ impl LiveMatchAnalyzer {
                 if !recognized && !(replay && post) {
                     continue;
                 }
-                let parsed =
+                let mut parsed =
                     recognized.then(|| summary_ocr::parse_spatial_summary(&boxes, hint.as_deref()));
+                // Full-frame OCR can join the damage digits to adjacent card art.
+                // Require the SC squad labels and preserve an explicit side-card match.
+                if post
+                    && boxes.iter().any(|b| b.text.contains("击倒"))
+                    && !hint.as_deref().filter(|h| !h.is_empty()).is_some_and(|h| {
+                        boxes.iter().any(|b| {
+                            b.y >= 0.22
+                                && !(0.37..0.63).contains(&b.x)
+                                && b.text.to_lowercase().contains(&h.to_lowercase())
+                        })
+                    })
+                    && let Some((x, y, w, h)) = apex_vision::layout::bounds(
+                        img.width(),
+                        img.height(),
+                        [756. / 1920., 314. / 1080., 180. / 1920., 292. / 1080.],
+                    )
+                {
+                    let card = imageops::resize(
+                        &imageops::crop_imm(&*img, x, y, w, h).to_image(),
+                        540,
+                        876,
+                        imageops::CatmullRom,
+                    );
+                    if let Ok(lines) = ocr.recognize_boxes(&card)
+                        && lines.iter().any(|b| b.text.contains("击倒"))
+                        && let Some(damage) = lines
+                            .iter()
+                            .find(|b| (0.57..0.64).contains(&b.y))
+                            .and_then(|b| b.text.trim().parse::<u32>().ok())
+                            .filter(|v| *v <= 9999)
+                    {
+                        parsed.get_or_insert_with(Default::default).damage =
+                            Some(i64::from(damage));
+                    }
+                }
                 let mut snap = data.lock().unwrap();
                 if let Some(stats) = parsed {
                     snap.summary.merge_from(&stats);
@@ -697,6 +771,9 @@ fn hud_banner_overlap() {
         s.events[0].timestamp_ms = t;
         assert_eq!(s.counts().kills, n);
     }
+    s.elims = Some(1);
+    s.summary.kills = Some(1);
+    assert!(s.missing().is_empty());
     s.live_damage = Some(500);
     assert_eq!(
         s.review(0, 12000, Path::new("test")).stats.unwrap().damage,

@@ -131,3 +131,82 @@ fn map_edges() {
         &pack
     ));
 }
+
+/// The first SC ranked zone is a translucent disc. Undo the recorded HUD
+/// aspect ratio and score the signed brightness step across its circumference.
+pub fn shaded_first_zone(img: &RgbImage) -> Option<Ring> {
+    let (w, h) = img.dimensions();
+    if w < 640 || w * 9 != h * 16 {
+        return None;
+    }
+    // Map controls sit on a black footer above the video letterbox.
+    if (0..32)
+        .filter(|&i| {
+            img.get_pixel(i * w / 32, h * 253 / 270)
+                .0
+                .iter()
+                .all(|&v| v < 36)
+        })
+        .count()
+        < 27
+    {
+        return None;
+    }
+    let viewport = image::imageops::crop_imm(
+        img,
+        w * 121 / 480,
+        h * 22 / 270,
+        w * 238 / 480,
+        h * 210 / 270,
+    );
+    let gray = image::imageops::grayscale(&image::imageops::resize(
+        &viewport.to_image(),
+        240,
+        240,
+        image::imageops::Triangle,
+    ));
+    let offset = |a: f64, r: f64| (a.sin() * r).round() as i32 * 240 + (a.cos() * r).round() as i32;
+    let samples: Vec<_> = (0..96)
+        .map(|i| {
+            let a = std::f64::consts::TAU * i as f64 / 96.;
+            (offset(a, 69.), offset(a, 73.))
+        })
+        .collect();
+    let mut peak = 13 * 96;
+    let mut result = None;
+    for y in 74..166 {
+        for x in 74..166 {
+            let at = |d| gray.as_raw()[(y * 240 + x + d) as usize] as i32;
+            let score: i32 = samples
+                .iter()
+                .map(|&(a, b)| (at(a) - at(b)).clamp(-20, 20))
+                .sum();
+            if score > peak {
+                peak = score;
+                result = Some(Ring {
+                    cx: x as f64,
+                    cy: y as f64,
+                    radius: 71.,
+                    confidence: score as f64 / (96. * 20.),
+                });
+            }
+        }
+    }
+    result
+}
+
+#[test]
+fn shaded_disc_requires_map_footer() {
+    let mut img = RgbImage::from_fn(960, 540, |x, y| {
+        let dx = (x as f64 - 480.) / 476.;
+        let dy = (y as f64 - 254.) / 420.;
+        image::Rgb([if dx.hypot(dy) < 71. / 240. { 100 } else { 65 }; 3])
+    });
+    assert!(shaded_first_zone(&img).is_none());
+    for x in 0..960 {
+        img.put_pixel(x, 506, image::Rgb([0; 3]));
+    }
+    let r = shaded_first_zone(&img).unwrap();
+    assert!((r.cx - 120.).abs() < 3. && (r.cy - 120.).abs() < 3.);
+    assert!(shaded_first_zone(&RgbImage::new(960, 540)).is_none());
+}

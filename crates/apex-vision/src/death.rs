@@ -10,6 +10,25 @@ pub enum Signal {
     Recap,
 }
 pub fn signal(img: &RgbImage) -> Option<Signal> {
+    // SC recap: red damage header between two dark player cards,
+    // with a second red header over the killer card.
+    if img.width() >= 640 && img.width() * 9 == img.height() * 16 {
+        let sample = |x: u32, y: u32| {
+            img.get_pixel(x * img.width() / 640, y * img.height() / 360)
+                .0
+        };
+        let red =
+            |[r, g, b]: [u8; 3]| r > 65 && r > g.saturating_add(45) && r > b.saturating_add(35);
+        if (69..=72).any(|y| (262..379).filter(|&x| red(sample(x, y))).count() > 75)
+            && (465..525).filter(|&x| red(sample(x, 73))).count() > 40
+            && (270..368)
+                .filter(|&x| sample(x, 188).into_iter().max().unwrap() < 55)
+                .count()
+                > 85
+        {
+            return Some(Signal::Recap);
+        }
+    }
     let Some((x, y, w, h)) = crate::layout::bounds(
         img.width(),
         img.height(),
@@ -101,4 +120,18 @@ fn transition() {
     detector.feed(17000, &blank, false);
     detector.feed(26000, &img, false);
     assert_eq!(detector.feed(26250, &img, false), Some(26000));
+}
+
+#[test]
+fn recap_requires_both_headers() {
+    let mut img = RgbImage::new(640, 360);
+    let red = image::Rgb([160, 12, 15]);
+    for x in 262..379 {
+        img.put_pixel(x, 70, red);
+    }
+    assert!(!visible(&img));
+    for x in 465..525 {
+        img.put_pixel(x, 73, red);
+    }
+    assert!(matches!(signal(&img), Some(Signal::Recap)));
 }
