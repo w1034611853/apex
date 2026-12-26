@@ -33,6 +33,9 @@ pub fn read(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<[i64; 3]> {
     None
 }
 impl HudCounterTracker {
+    pub fn elims(&self) -> Option<i64> {
+        self.confirmed[0]
+    }
     pub fn damage(&self) -> Option<i64> {
         self.confirmed[2]
     }

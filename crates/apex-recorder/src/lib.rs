@@ -18,5 +18,6 @@ pub use controller::*;
 #[cfg(windows)]
 mod mf_writer;
 
-#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod live_analyzer;
+pub mod simulator;

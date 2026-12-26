@@ -27,6 +27,8 @@ use std::{
 #[derive(Default)]
 struct Snapshot {
     summary: SummaryStats,
+    lines: Vec<String>,
+    elims: Option<i64>,
     live_damage: Option<i64>,
     deltas: Vec<HudDeltaEvent>,
     events: Vec<CombatEvent>,
@@ -189,7 +191,6 @@ struct MapTracker {
     score: f32,
 }
 impl MapTracker {
-    #[cfg(windows)]
     fn load(path: &Path) -> Option<Self> {
         let pack: Pack = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
         let file = path.with_file_name("maps").join(path.file_stem()?);
@@ -281,7 +282,15 @@ fn track(
     state.lock().unwrap().events = detected;
 }
 type ReadFrame = Box<dyn FnOnce() -> Result<RgbImage> + Send>;
+pub(crate) struct ReplaySnapshot {
+    pub review: Review,
+    pub elims: Option<i64>,
+    pub damage: Option<i64>,
+    pub summary: SummaryStats,
+    pub lines: Vec<String>,
+}
 pub(crate) struct LiveMatchAnalyzer {
+    workers: Vec<thread::JoinHandle<()>>,
     tx: SyncSender<(i64, ReadFrame, bool)>,
     state: Shared,
     start: i64,
@@ -301,21 +310,72 @@ impl LiveMatchAnalyzer {
         ocr: impl summary_ocr::OcrBackend + Send + 'static,
         load: impl FnOnce() -> Vec<MapTracker> + Send + 'static,
     ) -> Self {
+        Self::launch(start, ocr, load, false, None)
+    }
+    pub(crate) fn replay(hint: Option<String>, packs: Vec<std::path::PathBuf>) -> Self {
+        Self::launch(
+            0,
+            summary_ocr::default_ocr_backend(),
+            move || packs.iter().filter_map(|p| MapTracker::load(p)).collect(),
+            true,
+            hint,
+        )
+    }
+    pub(crate) fn push(&self, t: i64, img: RgbImage, post: bool) -> Result<()> {
+        self.tx
+            .send((t, Box::new(move || Ok(img)), post))
+            .map_err(|_| anyhow::anyhow!("live analyzer stopped"))
+    }
+    pub(crate) fn drain(self, start: i64, end: i64, path: &Path) -> Result<ReplaySnapshot> {
+        drop(self.tx);
+        for worker in self.workers {
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("live analyzer panicked"))?;
+        }
+        let mut s = std::mem::take(&mut *self.state.lock().unwrap());
+        let lines = std::mem::take(&mut s.lines);
+        Ok(ReplaySnapshot {
+            lines,
+            elims: s.elims,
+            damage: s.live_damage,
+            summary: s.summary.clone(),
+            review: s.review(start, end, path),
+        })
+    }
+    fn launch(
+        start: i64,
+        ocr: impl summary_ocr::OcrBackend + Send + 'static,
+        load: impl FnOnce() -> Vec<MapTracker> + Send + 'static,
+        replay: bool,
+        hint: Option<String>,
+    ) -> Self {
+        fn enqueue<T>(tx: &SyncSender<T>, v: T, replay: bool) -> bool {
+            if replay {
+                tx.send(v).is_ok()
+            } else {
+                tx.try_send(v).is_ok()
+            }
+        }
         let state = Shared::default();
         let (tx, rx) = sync_channel::<(i64, ReadFrame, bool)>(1);
         let (map_tx, map_rx) = sync_channel::<(i64, Arc<RgbImage>, bool)>(1);
         let (ocr_tx, ocr_rx) = sync_channel::<(i64, Arc<RgbImage>, bool, bool)>(1);
         let data = state.clone();
-        thread::spawn(move || {
-            low_priority();
+        let maps_worker = thread::spawn(move || {
+            if !replay {
+                low_priority();
+            }
             let mut maps = load();
             for (t, img, locate) in map_rx {
                 scan_map(&mut maps, &data, t, &img, locate)
             }
         });
         let data = state.clone();
-        thread::spawn(move || {
-            low_priority();
+        let ocr_worker = thread::spawn(move || {
+            if !replay {
+                low_priority();
+            }
             #[cfg(windows)]
             let _runtime = apex_pipeline::decode::Runtime::start().ok();
             let matcher = crate::session::bundled_matcher().ok();
@@ -327,6 +387,7 @@ impl LiveMatchAnalyzer {
                     let jumps = counters.update(t, sample, false);
                     let mut snapshot = data.lock().unwrap();
                     snapshot.deltas.extend(jumps);
+                    snapshot.elims = counters.elims();
                     snapshot.live_damage = counters.damage();
                 } else {
                     counters.update(t, None, true);
@@ -348,20 +409,40 @@ impl LiveMatchAnalyzer {
                         continue;
                     }
                 }
-                if let Ok(boxes) = ocr.recognize_boxes(&img)
-                    && matches!(
-                        summary_ocr::classify_ocr_screen(&boxes),
-                        summary_ocr::OcrScreenKind::Summary | summary_ocr::OcrScreenKind::Ranked
-                    )
-                {
-                    let s = summary_ocr::parse_spatial_summary(&boxes, None);
-                    data.lock().unwrap().summary.merge_from(&s);
+                let Ok(boxes) = ocr.recognize_boxes(&img) else {
+                    continue;
+                };
+                let recognized = matches!(
+                    summary_ocr::classify_ocr_screen(&boxes),
+                    summary_ocr::OcrScreenKind::Summary | summary_ocr::OcrScreenKind::Ranked
+                );
+                if !recognized && !(replay && post) {
+                    continue;
+                }
+                let parsed =
+                    recognized.then(|| summary_ocr::parse_spatial_summary(&boxes, hint.as_deref()));
+                let mut snap = data.lock().unwrap();
+                if let Some(stats) = parsed {
+                    snap.summary.merge_from(&stats);
+                }
+                // Keep raw post-match text even when OCR missed the screen label.
+                if replay {
+                    for b in boxes {
+                        if snap.lines.len() >= 80 {
+                            break;
+                        }
+                        if !b.text.trim().is_empty() && !snap.lines.contains(&b.text) {
+                            snap.lines.push(b.text)
+                        }
+                    }
                 }
             }
         });
         let data = state.clone();
-        thread::spawn(move || {
-            low_priority();
+        let event_worker = thread::spawn(move || {
+            if !replay {
+                low_priority();
+            }
             let Ok(profile) = apex_events::load_default_profile() else {
                 return;
             };
@@ -404,14 +485,19 @@ impl LiveMatchAnalyzer {
                     if let Some(at) = death.confirm(t, spec || cue == Some(Signal::Recap)) {
                         data.lock().unwrap().extra(at, "death")
                     }
-                    if map_tx.try_send((t, img.clone(), t >= next_map)).is_ok() && t >= next_map {
+                    if enqueue(&map_tx, (t, img.clone(), t >= next_map), replay) && t >= next_map {
                         next_map = (t / 2000 + 1) * 2000;
                     }
-                    let _ = ocr_tx.try_send((t, img, post, spec));
+                    let _ = enqueue(&ocr_tx, (t, img, post, spec), replay);
                 }
             }
         });
-        Self { tx, state, start }
+        Self {
+            tx,
+            state,
+            start,
+            workers: vec![event_worker, maps_worker, ocr_worker],
+        }
     }
     pub fn submit(&self, t: i64, read: ReadFrame, post: bool) -> bool {
         self.tx.try_send((t, read, post)).is_ok()

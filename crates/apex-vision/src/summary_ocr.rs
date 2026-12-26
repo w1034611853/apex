@@ -334,7 +334,7 @@ fn windows_lines(img: &GrayImage) -> io::Result<Vec<OcrBox>> {
     Err(io::Error::other("No usable Windows OCR result"))
 }
 
-#[derive(Default, Clone, Debug, PartialEq)]
+#[derive(Default, Clone, Debug, PartialEq, serde::Serialize)]
 pub struct SummaryStats {
     pub placement: Option<i64>,
     pub kills: Option<i64>,

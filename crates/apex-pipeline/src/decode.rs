@@ -81,6 +81,17 @@ pub fn probe_mp4_meta(path: &Path) -> Result<(u32, u32, u64)> {
     Ok((w, h, reader.duration()?))
 }
 pub fn decode_mp4_frames(path: &Path, fps: f64, out: &Path, checkpoint: impl Fn()) -> Result<()> {
+    stream_frames(path, fps, checkpoint, |i, rgb| {
+        rgb.save(out.join(format!("{i:09}.png")))?;
+        Ok(())
+    })
+}
+pub fn stream_frames(
+    path: &Path,
+    fps: f64,
+    checkpoint: impl Fn(),
+    mut consume: impl FnMut(u64, &image::RgbImage) -> Result<()>,
+) -> Result<()> {
     ensure!(
         fps.is_finite() && fps > 0. && fps <= 1000.,
         "invalid sample rate"
@@ -90,9 +101,9 @@ pub fn decode_mp4_frames(path: &Path, fps: f64, out: &Path, checkpoint: impl Fn(
     let (mut w, mut h, mut stride) = r.layout()?;
     let mut rgb = image::RgbImage::new(w, h);
     for i in 0u64.. {
+        checkpoint();
         let target = (i as f64 * 10_000_000. / fps).round() as i64;
 
-        checkpoint();
         unsafe {
             // Decode forward to EOS. Seeking each sample repeatedly decodes the same GOP.
             loop {
@@ -147,7 +158,7 @@ pub fn decode_mp4_frames(path: &Path, fps: f64, out: &Path, checkpoint: impl Fn(
                 break;
             }
         }
-        rgb.save(out.join(format!("{i:09}.png")))?;
+        consume(i, &rgb)?;
     }
     Ok(())
 }

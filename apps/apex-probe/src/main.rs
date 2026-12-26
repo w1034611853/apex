@@ -57,6 +57,19 @@ struct AnalyzeArgs {
 }
 #[derive(Subcommand)]
 enum Cmd {
+    /// Replay a video or ordered PNG frames through live recognition. Add --db to save matches.
+    SimulateLive {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long, default_value_t = 4.)]
+        fps: f32,
+        #[arg(long)]
+        player: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Analyze one trimmed recording or a directory of lexically ordered frames.
     AnalyzeMatch(Box<AnalyzeArgs>),
     ListMatches {
@@ -100,6 +113,50 @@ fn main() -> Result<()> {
         None => Pack::default(),
     };
     match args.cmd {
+        Cmd::SimulateLive {
+            input,
+            db,
+            fps,
+            player,
+            out,
+        } => {
+            use apex_recorder::simulator::*;
+            let report = simulate_live_video(SimulateRequest {
+                input_path: input,
+                persist_to_db: db.is_some(),
+                db_path: db,
+                sample_fps: fps,
+                local_player_hint: player,
+            })?;
+            println!(
+                "{} frames · {} ms video · {} ms elapsed · {:.1}x · {} matches",
+                report.frames_processed,
+                report.video_duration_ms,
+                report.elapsed_ms,
+                report.speedup_factor,
+                report.matches.len()
+            );
+            println!("Start–end (ms) | Map | Elim Knock Assist Death | Track Rings | ID");
+            for m in &report.matches {
+                let c = &m.events_by_kind;
+                println!(
+                    "{}–{} | {} | {} {} {} {} | {} {} | {}",
+                    m.started_ms,
+                    m.ended_ms,
+                    m.map_name,
+                    c.elim,
+                    c.knock,
+                    c.assist,
+                    c.death,
+                    m.track_points_count,
+                    m.rings_count,
+                    m.match_id.map(|id| id.to_string()).unwrap_or("-".into())
+                );
+            }
+            if let Some(file) = out {
+                fs::write(file, serde_json::to_vec_pretty(&report)?)?
+            }
+        }
         Cmd::AnalyzeMatch(options) => {
             let AnalyzeArgs {
                 input,

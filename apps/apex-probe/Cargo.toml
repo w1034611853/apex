@@ -13,3 +13,4 @@ tempfile="3"
 anyhow="1"
 apex-pipeline={path="../../crates/apex-pipeline"}
 apex-store={path="../../crates/apex-store"}
+apex-recorder={path="../../crates/apex-recorder"}

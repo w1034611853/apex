@@ -106,6 +106,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "apex-pipeline",
+ "apex-recorder",
  "apex-store",
  "apex-vision",
  "clap",

@@ -247,6 +247,27 @@ fn stop_recording(recorder: Recorder<'_>, run_analysis: bool) -> Result<()> {
 fn add_bookmark(recorder: Recorder<'_>, label: String) -> Result<()> {
     recorder.add_bookmark(label).map_err(|e| e.to_string())
 }
+#[tauri::command]
+async fn simulate_live_video(
+    app: AppHandle,
+    video_path: String,
+    player_hint: Option<String>,
+) -> Result<apex_recorder::simulator::SimulationReport> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use apex_recorder::simulator::*;
+        let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        simulate_live_video(SimulateRequest {
+            input_path: video_path.into(),
+            db_path: Some(dir.join("review.sqlite")),
+            local_player_hint: player_hint,
+            ..Default::default()
+        })
+        .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
 fn main() {
     tauri::Builder::default()
         .register_asynchronous_uri_scheme_protocol("apexmedia", |ctx, request, responder| {
@@ -263,6 +284,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            simulate_live_video,
             desktop::get_preferences,
             desktop::save_recording_preferences,
             desktop::set_overlay_enabled,
