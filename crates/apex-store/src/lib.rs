@@ -305,6 +305,19 @@ impl Store {
         Ok(changed)
     }
 
+    pub fn backfill_session_account(&mut self, ids: &[String], account_name: &str) -> Result<u64> {
+        let tx = self.0.transaction()?;
+        let mut changed = 0;
+        for id in ids {
+            changed += tx.execute(
+                "UPDATE matches SET account_name=?2 WHERE id=?1 AND account_name IS NOT ?2",
+                params![id, account_name.trim()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed as u64)
+    }
+
     pub fn delete(&self, id: &str) -> Result<bool> {
         Ok(self.0.execute("DELETE FROM matches WHERE id=?", [id])? > 0)
     }

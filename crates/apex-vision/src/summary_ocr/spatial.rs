@@ -184,6 +184,67 @@ pub fn player_column(boxes: &[OcrBox], hint: &str) -> Option<f32> {
         .map(OcrBox::center)
 }
 
+pub fn summary_player_name(boxes: &[OcrBox], hint: &str) -> Option<String> {
+    fn name(b: &OcrBox) -> String {
+        b.text
+            .trim()
+            .rsplit_once(']')
+            .map_or_else(|| b.text.trim(), |(_, name)| name)
+            .split_whitespace()
+            .collect()
+    }
+    fn key(name: &str) -> String {
+        name.split_whitespace()
+            .collect::<String>()
+            .to_ascii_uppercase()
+    }
+    fn distance(a: &str, b: &str) -> usize {
+        let b = b.chars().collect::<Vec<_>>();
+        let mut row = (0..=b.len()).collect::<Vec<_>>();
+        for (i, a) in a.chars().enumerate() {
+            let mut diagonal = row[0];
+            row[0] = i + 1;
+            for (j, &b) in b.iter().enumerate() {
+                let above = row[j + 1];
+                row[j + 1] = if a == b {
+                    diagonal
+                } else {
+                    1 + diagonal.min(above).min(row[j])
+                };
+                diagonal = above;
+            }
+        }
+        row[b.len()]
+    }
+    if let Some(x) = player_column(boxes, hint) {
+        return boxes
+            .iter()
+            .find(|b| b.center() == x)
+            .map(name)
+            .filter(|name| !name.is_empty());
+    }
+    let hint = key(hint);
+    let mut candidates = boxes
+        .iter()
+        .filter(|b| (0.22..0.55).contains(&b.y))
+        .map(|b| (distance(&hint, &key(&name(b))), b))
+        .collect::<Vec<_>>();
+    let best = candidates.iter().map(|(distance, _)| *distance).min()?;
+    candidates.retain(|(distance, _)| *distance == best);
+    let [(_, best_box)] = candidates.as_slice() else {
+        return None;
+    };
+    let best_name = name(best_box);
+    let best_key = key(&best_name);
+    let common_prefix = hint
+        .chars()
+        .zip(best_key.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let length = hint.chars().count().max(best_key.chars().count());
+    (common_prefix >= 3 && length > 0 && best * 100 <= length * 35).then_some(best_name)
+}
+
 pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) -> SummaryStats {
     if let [b] = boxes
         && b.w == 1.
@@ -479,6 +540,30 @@ fn spatial() {
     assert_eq!(
         (r.rank_tier.as_deref(), r.rank_points, r.rp_delta),
         (Some("Diamond II"), Some(12345), Some(-45))
+    );
+}
+
+#[test]
+fn summary_name_upgrades_noisy_legend_select_reading() {
+    let bx = |x, y, text: &str| OcrBox {
+        x,
+        y,
+        text: text.into(),
+        w: 0.08,
+        h: 0.02,
+    };
+    let boxes = [
+        bx(0.08, 0.3, "OtherPlayer"),
+        bx(0.46, 0.3, "MisakaMikoto6606"),
+        bx(0.80, 0.3, "ThirdPlayer"),
+    ];
+    assert_eq!(
+        summary_player_name(&boxes, "MisakaMoto86口6").as_deref(),
+        Some("MisakaMikoto6606")
+    );
+    assert_eq!(
+        summary_player_name(&boxes, "MisakaMikoto6606").as_deref(),
+        Some("MisakaMikoto6606")
     );
 }
 

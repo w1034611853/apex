@@ -203,6 +203,9 @@ impl RecorderStatus {
 struct Inner {
     status: RecorderStatus,
     session_account_name: Option<String>,
+    session_account_quality: u8,
+    session_account_pid: Option<u32>,
+    session_match_ids: Vec<String>,
     stop: Option<bool>,
     start: Option<Instant>,
     marks: Vec<(u64, String)>,
@@ -297,6 +300,9 @@ impl RecorderController {
         ensure!(i.status.state == "idle", "recorder busy");
         ensure!((1..=120).contains(&c.fps), "invalid FPS");
         i.session_account_name = None;
+        i.session_account_quality = 0;
+        i.session_account_pid = None;
+        i.session_match_ids.clear();
         i.status.actual_fps = 0.;
         i.status.dropped_frames = 0;
         i.status.scene_kind = "other".into();
@@ -324,6 +330,9 @@ impl RecorderController {
             }
             i.start = None;
             i.session_account_name = None;
+            i.session_account_quality = 0;
+            i.session_account_pid = None;
+            i.session_match_ids.clear();
             i.status.state = "idle";
             i.status.actual_fps = 0.;
             i.status.match_state = "idle".into();
@@ -557,6 +566,9 @@ fn record(c: &RecorderConfig, s: &Shared) -> Result<()> {
         }
         i.start = None;
         i.session_account_name = None;
+        i.session_account_quality = 0;
+        i.session_account_pid = None;
+        i.session_match_ids.clear();
         i.status.live_player_name = None;
         i.status.actual_fps = 0.;
         i.status.match_state = "idle".into();
@@ -576,6 +588,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
             return Ok(());
         }
         if let Some((target, pid)) = apex_window()? {
+            bind_session_pid(s, pid);
             let mut i = s.lock().unwrap();
             i.status
                 .toast("apex_detected", "已检测到 Apex", pid.to_string());
@@ -860,6 +873,18 @@ fn ranked_worker(
 }
 
 #[cfg(any(windows, test))]
+fn bind_session_pid(s: &Shared, pid: u32) {
+    let mut guard = s.lock().unwrap();
+    if guard.session_account_pid != Some(pid) {
+        guard.session_account_name = None;
+        guard.session_account_quality = 0;
+        guard.session_match_ids.clear();
+        guard.status.live_player_name = None;
+    }
+    guard.session_account_pid = Some(pid);
+}
+
+#[cfg(any(windows, test))]
 struct SaveJob {
     engine: Option<crate::live_analyzer::LiveMatchAnalyzer>,
     path: PathBuf,
@@ -892,20 +917,45 @@ fn persist(
     path: &std::path::Path,
     end: i64,
 ) -> Option<String> {
-    let session_account_name = s.lock().unwrap().session_account_name.clone();
-    let result = engine.context("实时分析器不可用").and_then(|engine| {
-        engine.finish_with_snapshot(path, &c.db_path, end, session_account_name.as_deref())
-    });
+    let (session_account_name, session_account_quality, session_match_ids) = {
+        let guard = s.lock().unwrap();
+        (
+            guard.session_account_name.clone(),
+            guard.session_account_quality,
+            guard.session_match_ids.clone(),
+        )
+    };
+    let session_account = session_account_name
+        .as_deref()
+        .map(|name| (name, session_account_quality));
+    let result = engine
+        .context("实时分析器不可用")
+        .and_then(|engine| engine.finish_with_snapshot(path, &c.db_path, end, session_account))
+        .and_then(|snapshot| {
+            if snapshot.account_quality > session_account_quality
+                && !snapshot.review.game.account_name.is_empty()
+                && !session_match_ids.is_empty()
+            {
+                apex_store::Store::open(&c.db_path)?.backfill_session_account(
+                    &session_match_ids,
+                    &snapshot.review.game.account_name,
+                )?;
+            }
+            Ok(snapshot)
+        });
     let mut guard = s.lock().unwrap();
     let guard = &mut *guard;
     let status = &mut guard.status;
     match result {
         Ok(snapshot) => {
+            let account_quality = snapshot.account_quality;
             let review = snapshot.review;
             let account_name = review.game.account_name.clone();
             if !account_name.is_empty() {
                 guard.session_account_name = Some(account_name.clone());
+                guard.session_account_quality = account_quality;
             }
+            guard.session_match_ids.push(review.game.id.clone());
             if let Some(name) = snapshot.player_name {
                 status.live_player_name = Some(name);
             }
@@ -976,16 +1026,25 @@ fn persist(
 #[cfg(any(windows, test))]
 fn update_live_counts(s: &Shared, c: crate::live_analyzer::Counts) {
     let mut guard = s.lock().unwrap();
+    let guard = &mut *guard;
     let status = &mut guard.status;
     if c.kills > status.live_kills {
         status.toast("kill", "击杀", format!("本局 {} 杀", c.kills))
     } else if c.knocks > status.live_knocks {
         status.toast("knock", "击倒", format!("本局 {} 次", c.knocks))
     }
-    if let Some(name) = c
+    if let Some(name) = guard.session_account_name.clone() {
+        status.live_player_name = Some(name);
+    } else if let Some(name) = c
         .player_name
         .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty())
+        .filter(|name| {
+            crate::live_analyzer::account_name_score(
+                name,
+                crate::live_analyzer::AccountNameSource::LegendSelect,
+            )
+            .is_some()
+        })
     {
         status.live_player_name = Some(name);
     }
@@ -1358,6 +1417,136 @@ fn three_consecutive_matches_requeue_inherit_account_and_save_immediately() -> R
     assert_eq!(paths[0], first.path);
     assert_eq!(paths[1], second.path);
     assert_eq!(paths[2], third.path);
+    Ok(())
+}
+
+#[test]
+fn pid_bound_account_lock_rejects_garbled_ocr_and_separates_game_launches() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let config = RecorderConfig {
+        db_path: d.path().join("review.sqlite"),
+        output_dir: d.path().into(),
+        auto_analyze: false,
+        ..Default::default()
+    };
+    let shared = Shared::default();
+    bind_session_pid(&shared, 100);
+    for index in 0..4 {
+        let start = 10000 + index * 10000;
+        let engine = match index {
+            0 => crate::live_analyzer::LiveMatchAnalyzer::spawn_named(start, "MisakaMikoto6606"),
+            1 => crate::live_analyzer::LiveMatchAnalyzer::spawn_summary_named(
+                start,
+                "MisakaMoto86口6",
+            ),
+            2 => crate::live_analyzer::LiveMatchAnalyzer::spawn_named(start, "MisakaMoto86口6"),
+            _ => crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(start),
+        };
+        persist(
+            Some(engine),
+            &config,
+            &shared,
+            &d.path().join(format!("match-{index}.mp4")),
+            start + 5000,
+        );
+        let guard = shared.lock().unwrap();
+        assert_eq!(
+            guard.session_account_name.as_deref(),
+            Some("MisakaMikoto6606")
+        );
+        assert_eq!(guard.session_account_pid, Some(100));
+        assert_eq!(
+            guard.status.last_saved_account_name.as_deref(),
+            Some("MisakaMikoto6606")
+        );
+    }
+    let mut store = apex_store::Store::open(&config.db_path)?;
+    let first_launch = store.list(apex_store::Filter::default())?;
+    assert_eq!(first_launch.len(), 4);
+    assert!(
+        first_launch
+            .iter()
+            .all(|game| game.account_name == "MisakaMikoto6606")
+    );
+
+    bind_session_pid(&shared, 200);
+    assert_eq!(shared.lock().unwrap().session_account_name, None);
+    persist(
+        Some(
+            crate::live_analyzer::LiveMatchAnalyzer::spawn_summary_named(50000, "MisakaMikoto008"),
+        ),
+        &config,
+        &shared,
+        &d.path().join("new-pid.mp4"),
+        55000,
+    );
+    assert_eq!(
+        shared.lock().unwrap().session_account_name.as_deref(),
+        Some("MisakaMikoto008")
+    );
+    assert_eq!(
+        store.review("apex-50000")?.unwrap().game.account_name,
+        "MisakaMikoto008"
+    );
+    Ok(())
+}
+
+#[test]
+fn summary_account_upgrade_backfills_only_the_current_pid_matches() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let config = RecorderConfig {
+        db_path: d.path().join("review.sqlite"),
+        ..Default::default()
+    };
+    let shared = Shared::default();
+    bind_session_pid(&shared, 100);
+    persist(
+        Some(crate::live_analyzer::LiveMatchAnalyzer::spawn_named(
+            10000,
+            "MisakaMoto86口6",
+        )),
+        &config,
+        &shared,
+        std::path::Path::new("garbled.mp4"),
+        15000,
+    );
+    assert_eq!(shared.lock().unwrap().session_account_name, None);
+    persist(
+        Some(crate::live_analyzer::LiveMatchAnalyzer::spawn_named(
+            20000,
+            "MisakaMoto86",
+        )),
+        &config,
+        &shared,
+        std::path::Path::new("noisy.mp4"),
+        25000,
+    );
+    persist(
+        Some(
+            crate::live_analyzer::LiveMatchAnalyzer::spawn_summary_named(30000, "MisakaMikoto6606"),
+        ),
+        &config,
+        &shared,
+        std::path::Path::new("summary.mp4"),
+        35000,
+    );
+    let mut store = apex_store::Store::open(&config.db_path)?;
+    for id in ["apex-10000", "apex-20000", "apex-30000"] {
+        assert_eq!(
+            store.review(id)?.unwrap().game.account_name,
+            "MisakaMikoto6606"
+        );
+    }
+
+    bind_session_pid(&shared, 200);
+    persist(
+        Some(crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(40000)),
+        &config,
+        &shared,
+        std::path::Path::new("other-pid.mp4"),
+        45000,
+    );
+    assert_eq!(store.review("apex-40000")?.unwrap().game.account_name, "");
     Ok(())
 }
 

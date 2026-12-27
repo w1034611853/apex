@@ -87,6 +87,7 @@ struct CardVotes {
 struct Snapshot {
     votes: CardVotes,
     player_name: Option<String>,
+    summary_player_name: Option<String>,
     legend: Option<&'static str>,
     pre_rank: Option<String>,
     named_player: bool,
@@ -129,6 +130,54 @@ impl Snapshot {
 }
 
 type Shared = Arc<Mutex<Snapshot>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccountNameSource {
+    LegendSelect,
+    Summary,
+}
+
+pub(crate) fn account_name_score(name: &str, source: AccountNameSource) -> Option<u8> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return None;
+    }
+    let ascii = name.chars().filter(|c| c.is_ascii_alphanumeric()).count();
+    if ascii >= 3 && name.chars().any(|c| matches!(c, '口' | '〇' | '丨' | '一')) {
+        return None;
+    }
+    let clean_ascii = name.chars().any(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.' | '[' | ']'));
+    Some(
+        match source {
+            AccountNameSource::LegendSelect => 16,
+            AccountNameSource::Summary => 32,
+        } + u8::from(clean_ascii) * 4,
+    )
+}
+
+pub(crate) fn select_account_name(
+    current: Option<(&str, u8)>,
+    detected: Option<(&str, AccountNameSource)>,
+) -> Option<(String, u8)> {
+    let current = current
+        .filter(|(name, _)| !name.trim().is_empty())
+        .map(|(name, score)| (name.trim().to_owned(), score));
+    let detected = detected.and_then(|(name, source)| {
+        account_name_score(name, source).map(|score| (name.trim().to_owned(), score))
+    });
+    match (current, detected) {
+        (Some(current), Some(detected)) => Some(if detected.1 > current.1 {
+            detected
+        } else {
+            current
+        }),
+        (Some(current), None) => Some(current),
+        (None, detected) => detected,
+    }
+}
 
 #[derive(Default)]
 struct PlayerIdentity {
@@ -499,7 +548,10 @@ impl Snapshot {
     }
     fn counts(&self) -> Counts {
         let mut c = Counts {
-            player_name: self.player_name.clone(),
+            player_name: self
+                .summary_player_name
+                .clone()
+                .or_else(|| self.player_name.clone()),
             legend: self.legend.map(str::to_owned),
             map_scans: self.map_scans,
             map: self.map.as_ref().map(|m| m.0.clone()),
@@ -623,8 +675,9 @@ impl Snapshot {
                 ended_at: Some(end),
                 map_name: name,
                 account_name: self
-                    .player_name
+                    .summary_player_name
                     .as_deref()
+                    .or(self.player_name.as_deref())
                     .unwrap_or_default()
                     .trim()
                     .into(),
@@ -1020,6 +1073,8 @@ type ReadTail = Box<dyn FnOnce() -> Result<GrayImage> + Send>;
 pub(crate) struct ReplaySnapshot {
     pub review: Review,
     pub player_name: Option<String>,
+    pub player_name_source: Option<AccountNameSource>,
+    pub account_quality: u8,
     pub summary_captured: bool,
     pub elims: Option<i64>,
     pub damage: Option<i64>,
@@ -1065,6 +1120,12 @@ impl LiveMatchAnalyzer {
         )
     }
     #[cfg(test)]
+    pub(crate) fn spawn_summary_named(start: i64, name: &str) -> Self {
+        let engine = Self::spawn_empty(start);
+        engine.state.lock().unwrap().summary_player_name = Some(name.into());
+        engine
+    }
+    #[cfg(test)]
     fn spawn(
         start: i64,
         ocr: impl summary_ocr::OcrBackend + Send + 'static,
@@ -1106,13 +1167,25 @@ impl LiveMatchAnalyzer {
         }
         let mut s = std::mem::take(&mut *self.state.lock().unwrap());
         let summary_captured = s.has_summary_card();
-        let player_name = s.player_name.clone();
+        let player_name_source = if s.summary_player_name.is_some() {
+            Some(AccountNameSource::Summary)
+        } else if s.player_name.is_some() {
+            Some(AccountNameSource::LegendSelect)
+        } else {
+            None
+        };
+        let player_name = s
+            .summary_player_name
+            .clone()
+            .or_else(|| s.player_name.clone());
         s.summary.legend = s.legend.map(str::to_owned);
         s.summary.rank_tier = s.summary.rank_tier.or(s.pre_rank.take());
         let lines = std::mem::take(&mut s.lines);
         Ok(ReplaySnapshot {
             lines,
             player_name,
+            player_name_source,
+            account_quality: 0,
             summary_captured,
             elims: s.elims,
             damage: s.live_damage,
@@ -1281,6 +1354,13 @@ impl LiveMatchAnalyzer {
                 }
                 let mut parsed =
                     recognized.then(|| summary_ocr::parse_spatial_summary(&boxes, hint.as_deref()));
+                let summary_player_name = (post
+                    && matches!(&kind, summary_ocr::OcrScreenKind::Summary))
+                .then(|| {
+                    hint.as_deref()
+                        .and_then(|hint| summary_ocr::summary_player_name(&boxes, hint))
+                })
+                .flatten();
                 let mut local = SummaryStats::default();
                 let mut template = SummaryStats::default();
                 if post
@@ -1335,6 +1415,10 @@ impl LiveMatchAnalyzer {
                             .any(|b| b.text.contains("捍卫者") || b.text.contains("CHAMPION"))
                     {
                         stats.placement = None;
+                    }
+                    if let Some(name) = summary_player_name {
+                        snap.summary_player_name = Some(name);
+                        snap.named_player = true;
                     }
                     snap.merge_card(stats, local, template);
                 }
@@ -1483,17 +1567,22 @@ impl LiveMatchAnalyzer {
         video: &Path,
         db: &Path,
         end: i64,
-        session_account_name: Option<&str>,
+        session_account: Option<(&str, u8)>,
     ) -> Result<ReplaySnapshot> {
         let start = self.start;
         let mut snapshot = self.drain(start, end, video)?;
-        if snapshot.review.game.account_name.is_empty()
-            && let Some(name) = session_account_name
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-        {
-            snapshot.review.game.account_name = name.into();
-            snapshot.player_name = Some(name.into());
+        let detected = snapshot
+            .player_name
+            .as_deref()
+            .zip(snapshot.player_name_source);
+        let selected = select_account_name(session_account, detected);
+        if let Some((name, quality)) = selected {
+            snapshot.review.game.account_name = name.clone();
+            snapshot.player_name = Some(name);
+            snapshot.account_quality = quality;
+        } else {
+            snapshot.review.game.account_name.clear();
+            snapshot.player_name = None;
         }
         Store::open(db)?.save(&snapshot.review)?;
         Ok(snapshot)
@@ -1826,6 +1915,37 @@ fn live_without_media() -> Result<()> {
         (Some(1), Some(1620), Some(128), Some(12450))
     );
     Ok(())
+}
+
+#[test]
+fn account_name_hygiene_rejects_mixed_script_ocr_and_prefers_clean_summary() {
+    assert_eq!(
+        account_name_score("MisakaMoto86口6", AccountNameSource::Summary),
+        None
+    );
+    for garbled in ["MisakaMoto86〇6", "MisakaMoto86丨6", "MisakaMoto86一6"] {
+        assert_eq!(
+            account_name_score(garbled, AccountNameSource::LegendSelect),
+            None
+        );
+    }
+    let legend = account_name_score("MisakaMikoto6606", AccountNameSource::LegendSelect);
+    let summary = account_name_score("MisakaMikoto6606", AccountNameSource::Summary);
+    assert!(summary > legend);
+    assert_eq!(
+        select_account_name(
+            Some(("MisakaMoto86", legend.unwrap())),
+            Some(("MisakaMikoto6606", AccountNameSource::Summary)),
+        ),
+        Some(("MisakaMikoto6606".into(), summary.unwrap()))
+    );
+    assert_eq!(
+        select_account_name(
+            Some(("MisakaMikoto6606", summary.unwrap())),
+            Some(("MisakaMikoto008", AccountNameSource::LegendSelect)),
+        ),
+        Some(("MisakaMikoto6606".into(), summary.unwrap()))
+    );
 }
 
 #[test]
