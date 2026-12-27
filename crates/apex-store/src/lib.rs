@@ -23,7 +23,7 @@ where
 {
     Ok(String::deserialize(deserializer)?.trim().to_owned())
 }
-const MATCH_SELECT: &str = "SELECT id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, account_name FROM matches";
+const MATCH_SELECT: &str = "SELECT id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, TRIM(COALESCE(account_name, '')) FROM matches";
 fn decode_match(row: &rusqlite::Row) -> Result<Match> {
     Ok(Match {
         id: row.get(0)?,
@@ -196,10 +196,13 @@ impl Store {
                 .query_row(
                     "SELECT account_name FROM matches WHERE id=?",
                     [&m.id],
-                    |row| row.get(0),
+                    |row| row.get::<_, Option<String>>(0),
                 )
                 .optional()?
-                .unwrap_or_default();
+                .flatten()
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
         }
         tx.execute("DELETE FROM matches WHERE id=?", [&m.id])?;
         tx.execute(
@@ -334,7 +337,7 @@ impl Store {
             .filter(|name| !name.is_empty())
             .map(|name| {
                 tx.execute(
-                    "UPDATE matches SET account_name=?2 WHERE id=?1 AND account_name=''",
+                    "UPDATE matches SET account_name=?2 WHERE id=?1 AND TRIM(COALESCE(account_name,''))=''",
                     params![id, name],
                 )
             })
@@ -387,7 +390,7 @@ impl Store {
             .prepare(&format!(
                 "{MATCH_SELECT} WHERE (?1 IS NULL OR map_name=?1)
                  AND (?2 IS NULL OR legend=?2) AND (?3 IS NULL OR mode=?3)
-                 AND (?4 IS NULL OR account_name=?4) ORDER BY started_at DESC,id"
+                 AND (?4 IS NULL OR TRIM(COALESCE(account_name,''))=?4) ORDER BY started_at DESC,id"
             ))?
             .query_map(
                 params![
@@ -404,17 +407,17 @@ impl Store {
     pub fn list_accounts(&self) -> Result<Vec<AccountSummary>> {
         self.0
             .prepare(
-                "SELECT m.account_name, COUNT(*), MAX(m.started_at),
+                "SELECT TRIM(COALESCE(m.account_name,'')), COUNT(*), MAX(m.started_at),
                     (SELECT s.rank_tier FROM matches lm
                      LEFT JOIN match_stats s ON s.match_id=lm.id
-                     WHERE lm.account_name=m.account_name
+                     WHERE TRIM(COALESCE(lm.account_name,''))=TRIM(COALESCE(m.account_name,''))
                      ORDER BY lm.started_at DESC,lm.id DESC LIMIT 1),
                     (SELECT s.rank_points FROM matches lm
                      LEFT JOIN match_stats s ON s.match_id=lm.id
-                     WHERE lm.account_name=m.account_name
+                     WHERE TRIM(COALESCE(lm.account_name,''))=TRIM(COALESCE(m.account_name,''))
                      ORDER BY lm.started_at DESC,lm.id DESC LIMIT 1)
-                 FROM matches m GROUP BY m.account_name
-                 ORDER BY MAX(m.started_at) DESC,m.account_name",
+                 FROM matches m GROUP BY TRIM(COALESCE(m.account_name,''))
+                 ORDER BY MAX(m.started_at) DESC,TRIM(COALESCE(m.account_name,''))",
             )?
             .query_map([], |row| {
                 Ok(AccountSummary {
@@ -434,21 +437,30 @@ impl Store {
         for table in ["combat_events", "track_points", "ring_zones", "match_stats"] {
             tx.execute(
                 &format!(
-                    "DELETE FROM {table} WHERE match_id IN (SELECT id FROM matches WHERE account_name=?1)"
+                    "DELETE FROM {table} WHERE match_id IN (SELECT id FROM matches WHERE TRIM(COALESCE(account_name,''))=?1)"
                 ),
                 [account_name],
             )?;
         }
-        let deleted = tx.execute("DELETE FROM matches WHERE account_name=?1", [account_name])?;
+        let deleted = tx.execute(
+            "DELETE FROM matches WHERE TRIM(COALESCE(account_name,''))=?1",
+            [account_name],
+        )?;
         tx.commit()?;
         Ok(deleted as u64)
     }
 
     pub fn rename_account(&self, old_name: &str, new_name: &str) -> Result<u64> {
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "new account name cannot be empty".into(),
+            ));
+        }
         let tx = self.0.unchecked_transaction()?;
         let renamed = tx.execute(
-            "UPDATE matches SET account_name=?2 WHERE account_name=?1",
-            params![old_name.trim(), new_name.trim()],
+            "UPDATE matches SET account_name=?2 WHERE TRIM(COALESCE(account_name,''))=?1",
+            params![old_name.trim(), new_name],
         )?;
         tx.commit()?;
         Ok(renamed as u64)
@@ -542,7 +554,7 @@ impl Store {
             .prepare(
                 "SELECT kind,map_x,map_y,count(*) FROM combat_events e
                  JOIN matches m ON m.id=e.match_id
-                 WHERE m.map_name=?1 AND (?2 IS NULL OR m.account_name=?2)
+                 WHERE m.map_name=?1 AND (?2 IS NULL OR TRIM(COALESCE(m.account_name,''))=?2)
                  AND counted=1 AND map_x IS NOT NULL
                  GROUP BY kind,map_x,map_y ORDER BY kind,map_x,map_y",
             )?

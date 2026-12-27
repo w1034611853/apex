@@ -1443,18 +1443,18 @@ function ImportView({
     </div>
   );
 }
-function AccountManager({
+export function AccountManager({
   open,
   close,
   accounts,
-  onDeleted,
+  onChanged,
 }: {
   open: boolean;
   close: () => void;
   accounts: AccountSummary[];
-  onDeleted: () => Promise<void>;
+  onChanged: (oldName: string, newName?: string) => Promise<void>;
 }) {
-  const [deleting, setDeleting] = useState("");
+  const [deleting, setDeleting] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<AccountSummary | null>(null);
   const [newName, setNewName] = useState("");
   const [saving, setSaving] = useState(false);
@@ -1465,11 +1465,11 @@ function AccountManager({
       message.success(
         `已删除账号「${accountLabel(account.account_name)}」的战绩记录`,
       );
-      await onDeleted();
+      await onChanged(account.account_name);
     } catch (e) {
       fail(e);
     } finally {
-      setDeleting("");
+      setDeleting(null);
     }
   }
   async function rename() {
@@ -1481,12 +1481,13 @@ function AccountManager({
     }
     setSaving(true);
     try {
-      const count = await renameAccount(renaming.account_name, name);
+      const oldName = renaming.account_name;
+      const count = await renameAccount(oldName, name);
       message.success(
         `已将 ${count} 场战绩改名 / 合并到「${accountLabel(name)}」`,
       );
       setRenaming(null);
-      await onDeleted();
+      await onChanged(oldName, name);
     } catch (e) {
       fail(e);
     } finally {
@@ -1499,6 +1500,7 @@ function AccountManager({
       open={open}
       onCancel={close}
       footer={null}
+      width={720}
       destroyOnClose
     >
       <Table<AccountSummary>
@@ -1509,21 +1511,25 @@ function AccountManager({
         columns={[
           {
             title: "账号",
+            width: 220,
+            ellipsis: true,
             render: (_, a) => accountLabel(a.account_name),
           },
-          { title: "场次", dataIndex: "match_count" },
+          { title: "场次", dataIndex: "match_count", width: 70 },
           {
             title: "最新段位 / RP",
+            width: 170,
             render: (_, a) =>
               `${a.latest_rank_tier ?? "—"} / ${a.latest_rank_points ?? "—"}`,
           },
           {
             title: "操作",
+            width: 220,
             render: (_, a) => (
               <Space>
                 <Button
                   size="small"
-                  disabled={!!deleting || saving}
+                  disabled={deleting !== null || saving}
                   onClick={() => {
                     setNewName(a.account_name);
                     setRenaming(a);
@@ -1541,7 +1547,11 @@ function AccountManager({
                   }}
                   onConfirm={() => remove(a)}
                 >
-                  <Button danger size="small" disabled={!!deleting || saving}>
+                  <Button
+                    danger
+                    size="small"
+                    disabled={deleting !== null || saving}
+                  >
                     删除账号
                   </Button>
                 </Popconfirm>
@@ -1610,6 +1620,7 @@ function App() {
     ready?: string,
     navigate = false,
     savedAccount?: string,
+    selected = account,
   ) {
     try {
       const accountList = await listAccounts();
@@ -1617,24 +1628,24 @@ function App() {
       const fallback =
         accountList.find((a) => a.account_name)?.account_name ?? ALL_ACCOUNTS;
       const valid =
-        account === ALL_ACCOUNTS ||
-        accountList.some((a) => a.account_name === account);
+        selected === ALL_ACCOUNTS ||
+        accountList.some((a) => a.account_name === selected);
       const useDefault =
-        account === ALL_ACCOUNTS &&
+        selected === ALL_ACCOUNTS &&
         localStorage.getItem(ACCOUNT_PREFERENCE) === null &&
         accountList.some((a) => a.account_name);
-      if (!valid || useDefault) {
-        selectAccount(fallback);
-        return;
-      }
-      const data = await loadRows(accountName);
+      const nextAccount = !valid || useDefault ? fallback : selected;
+      if (nextAccount !== selected) selectAccount(nextAccount);
+      const data = await loadRows(
+        nextAccount === ALL_ACCOUNTS ? null : nextAccount,
+      );
       set(data);
       setRevision((value) => value + 1);
       if (
         ready &&
         savedAccount !== undefined &&
-        account !== ALL_ACCOUNTS &&
-        account !== savedAccount
+        nextAccount !== ALL_ACCOUNTS &&
+        nextAccount !== savedAccount
       ) {
         message.open({
           content: `新对局已保存至「${accountLabel(savedAccount)}」，点击切换查看`,
@@ -1726,7 +1737,10 @@ function App() {
                 })),
               ]}
             />
-            <Button icon={<RefreshCw size={16} />} onClick={() => void refresh()}>
+            <Button
+              icon={<RefreshCw size={16} />}
+              onClick={() => void refresh()}
+            >
               刷新
             </Button>
             <Button onClick={() => setManaging(true)}>账号管理</Button>
@@ -1739,7 +1753,16 @@ function App() {
           open={managing}
           close={() => setManaging(false)}
           accounts={accounts}
-          onDeleted={async () => refresh()}
+          onChanged={async (oldName, newName) => {
+            const selected =
+              newName !== undefined &&
+              account !== ALL_ACCOUNTS &&
+              account === oldName
+                ? newName
+                : account;
+            if (selected !== account) selectAccount(selected);
+            await refresh(undefined, false, undefined, selected);
+          }}
         />
         <RecorderPanel
           visible={page === "3"}

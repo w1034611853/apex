@@ -369,6 +369,124 @@ fn delete_account_removes_only_its_database_rows_and_keeps_videos() -> rusqlite:
     Ok(())
 }
 
+fn unclassified_accounts_with_nullable_legacy_rows() -> rusqlite::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("review.sqlite");
+    let raw = rusqlite::Connection::open(&path)?;
+    raw.execute_batch(include_str!("../src/001.sql"))?;
+    raw.execute_batch(include_str!("../src/002.sql"))?;
+    raw.execute_batch(include_str!("../src/003.sql"))?;
+    raw.execute_batch(
+        "ALTER TABLE matches ADD COLUMN account_name TEXT;
+         PRAGMA user_version=4;",
+    )?;
+    drop(raw);
+    let mut db = Store::open(&path)?;
+    for (id, account) in [
+        ("null", ""),
+        ("empty", ""),
+        ("whitespace", ""),
+        ("named", "MisakaMikoto008"),
+    ] {
+        let mut review = sample(id, "Olympus");
+        review.game.account_name = account.into();
+        review.game.started_at = if id == "named" { 10 } else { 0 };
+        db.save(&review)?;
+    }
+    drop(db);
+    let raw = rusqlite::Connection::open(&path)?;
+    raw.execute_batch(
+        "UPDATE matches SET account_name=NULL WHERE id='null';
+         UPDATE matches SET account_name='   ' WHERE id='whitespace';",
+    )?;
+    Ok(dir)
+}
+
+#[test]
+fn delete_unclassified_account_handles_null_empty_whitespace_and_children() -> rusqlite::Result<()>
+{
+    let dir = unclassified_accounts_with_nullable_legacy_rows()?;
+    let video = dir.path().join("unclassified.mp4");
+    std::fs::write(&video, b"keep me").unwrap();
+    let mut db = Store::open(dir.path().join("review.sqlite"))?;
+    let mut null_review = sample("null", "Olympus");
+    null_review.game.video_path = Some(video.display().to_string());
+    db.save(&null_review)?;
+    drop(db);
+    let raw = rusqlite::Connection::open(dir.path().join("review.sqlite"))?;
+    raw.execute("UPDATE matches SET account_name=NULL WHERE id='null'", [])?;
+    drop(raw);
+    let mut db = Store::open(dir.path().join("review.sqlite"))?;
+
+    let accounts = db.list_accounts()?;
+    assert_eq!(
+        accounts
+            .iter()
+            .map(|a| (a.account_name.as_str(), a.match_count))
+            .collect::<Vec<_>>(),
+        [("MisakaMikoto008", 1), ("", 3)]
+    );
+    assert_eq!(
+        db.list_for_account(Filter::default(), Some(""))?
+            .into_iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        ["empty", "null", "whitespace"]
+    );
+    assert_eq!(db.review("null")?.unwrap().game.account_name, "");
+
+    assert_eq!(db.delete_account("")?, 3);
+    assert_eq!(db.list(Filter::default())?.len(), 1);
+    assert_eq!(db.list_accounts()?[0].account_name, "MisakaMikoto008");
+    assert!(video.exists());
+    drop(db);
+    let raw = rusqlite::Connection::open(dir.path().join("review.sqlite"))?;
+    raw.pragma_update(None, "foreign_keys", true)?;
+    for table in ["combat_events", "track_points", "ring_zones", "match_stats"] {
+        assert_eq!(
+            raw.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM {table} WHERE match_id IN ('null','empty','whitespace')"
+                ),
+                [],
+                |row| row.get::<_, i64>(0),
+            )?,
+            0
+        );
+    }
+    assert_eq!(
+        raw.prepare("PRAGMA foreign_key_check")?
+            .query_map([], |_| Ok(()))?
+            .count(),
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn rename_unclassified_account_merges_null_empty_and_whitespace() -> rusqlite::Result<()> {
+    let dir = unclassified_accounts_with_nullable_legacy_rows()?;
+    let mut db = Store::open(dir.path().join("review.sqlite"))?;
+    assert!(db.rename_account("", "  ").is_err());
+    assert_eq!(db.rename_account("", " MisakaMikoto008 ")?, 3);
+    assert_eq!(
+        db.list_accounts()?
+            .iter()
+            .map(|a| (a.account_name.as_str(), a.match_count))
+            .collect::<Vec<_>>(),
+        [("MisakaMikoto008", 4)]
+    );
+    for id in ["null", "empty", "whitespace"] {
+        let review = db.review(id)?.unwrap();
+        assert_eq!(review.game.account_name, "MisakaMikoto008");
+        assert_eq!(review.combat_events.len(), 3);
+        assert_eq!(review.track_points.len(), 1);
+        assert_eq!(review.ring_zones.len(), 1);
+        assert!(review.stats.is_some());
+    }
+    Ok(())
+}
+
 #[test]
 fn ranked_updates_backfill_account_without_overwriting_it() -> rusqlite::Result<()> {
     let mut db = Store::open(":memory:")?;
