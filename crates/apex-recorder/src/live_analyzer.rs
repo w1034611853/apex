@@ -797,6 +797,10 @@ impl LiveMatchAnalyzer {
         )
     }
     #[cfg(test)]
+    pub(crate) fn spawn_empty(start: i64) -> Self {
+        Self::spawn(start, summary_ocr::Templates, Vec::new)
+    }
+    #[cfg(test)]
     fn spawn(
         start: i64,
         ocr: impl summary_ocr::OcrBackend + Send + 'static,
@@ -1196,8 +1200,9 @@ impl LiveMatchAnalyzer {
         self.state.try_lock().ok().map(|s| s.counts())
     }
     pub fn finish(self, video: &Path, db: &Path, end: i64) -> Result<Review> {
-        let snapshot = std::mem::take(&mut *self.state.lock().unwrap());
-        let review = snapshot.review(self.start, end, video);
+        let start = self.start;
+        let snapshot = self.drain(start, end, video)?;
+        let review = snapshot.review;
         Store::open(db)?.save(&review)?;
         Ok(review)
     }
@@ -1510,6 +1515,34 @@ fn live_without_media() -> Result<()> {
     assert_eq!(
         (stats.kills, stats.damage, stats.rp_delta, stats.rank_points),
         (Some(1), Some(1620), Some(128), Some(12450))
+    );
+    Ok(())
+}
+
+#[test]
+fn finish_waits_for_submitted_frames_before_saving() -> Result<()> {
+    let engine = LiveMatchAnalyzer::spawn(10000, summary_ocr::Templates, Vec::new);
+    let state = engine.state.clone();
+    engine
+        .tx
+        .send((
+            0,
+            Box::new(move || {
+                thread::sleep(std::time::Duration::from_millis(100));
+                state.lock().unwrap().summary.kills = Some(7);
+                Ok(RgbImage::new(640, 360))
+            }),
+            false,
+        ))
+        .unwrap();
+    let tmp = tempfile::tempdir()?;
+    let db = tmp.path().join("review.sqlite");
+    let review = engine.finish(Path::new("match.mp4"), &db, 15000)?;
+    assert_eq!(review.stats.as_ref().unwrap().kills, Some(7));
+    assert_eq!(
+        Store::open(&db)?.review("apex-10000")?,
+        Some(review),
+        "the persisted snapshot must include all accepted frames"
     );
     Ok(())
 }

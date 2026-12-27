@@ -586,6 +586,9 @@ type LiveStatus = {
   live_assists?: number;
   live_deaths?: number;
   live_summary_detected?: boolean;
+  saved_matches_count?: number;
+  last_saved_match_id?: string;
+  last_live_error?: string;
   dropped_frames?: number;
   templates_loaded?: boolean;
   bundled_packs_count?: number;
@@ -683,9 +686,12 @@ function RecorderPanel({
     };
   }, [visible, active, pending]);
   useEffect(() => {
-    const id = s.queue_status?.last_analyzed_match_id;
-    if (id || s.queue_status?.last_analysis_error) refresh(id);
+    const id = s.last_saved_match_id ?? s.queue_status?.last_analyzed_match_id;
+    if (id || s.last_live_error || s.queue_status?.last_analysis_error)
+      refresh(id);
   }, [
+    s.last_saved_match_id,
+    s.last_live_error,
     s.queue_status?.last_analyzed_match_id,
     s.queue_status?.last_analysis_error,
   ]);
@@ -726,6 +732,9 @@ function RecorderPanel({
   if (!visible)
     return (
       <>
+        {s.last_live_error && (
+          <Alert type="error" message={s.last_live_error} />
+        )}
         {s.queue_status?.last_analysis_error && (
           <Alert type="error" message={s.queue_status.last_analysis_error} />
         )}
@@ -781,6 +790,12 @@ function RecorderPanel({
           <Tag>
             场景 · {s.scene_kind || "等待"} / 对局 · {s.match_state || "空闲"}
           </Tag>
+          <Tag color={s.saved_matches_count ? "green" : "default"}>
+            已保存 {s.saved_matches_count ?? 0} 局
+          </Tag>
+          <span>
+            最新保存 · {s.last_saved_match_id || "—"}
+          </span>
           <span>
             书签 {s.bookmark_count} · {s.analysis || "空闲"}
           </span>
@@ -885,14 +900,6 @@ function RecorderPanel({
               </Button>
             </>
           )}
-          <Space>
-            <Switch
-              disabled={!loaded || (active && s.auto)}
-              checked={settings.auto_analyze}
-              onChange={(auto_analyze) => save({ ...settings, auto_analyze })}
-            />
-            结束时自动保存实时复盘
-          </Space>
           {s.native_media_foundation && (
             <Space>
               <Switch
@@ -944,6 +951,9 @@ function RecorderPanel({
           s.queue_status.last_analysis_error !== s.last_error && (
             <Alert type="error" message={s.queue_status.last_analysis_error} />
           )}
+        {s.last_live_error && (
+          <Alert showIcon type="error" message={s.last_live_error} />
+        )}
         {s.last_error && <Alert showIcon type="error" message={s.last_error} />}
       </Space>
     </Card>

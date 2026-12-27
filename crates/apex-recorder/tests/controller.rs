@@ -45,9 +45,13 @@ fn manual_stub_writes_playable_mp4_and_labels() -> anyhow::Result<()> {
     wait(&c, "recording");
     c.add_bookmark("高光".into())?;
     thread::sleep(Duration::from_millis(200));
-    c.stop_manual_recording(true)?;
+    c.stop_manual_recording(false)?;
     let s = wait(&c, "idle");
     assert_eq!(s.last_error, None);
+    assert_eq!(s.saved_matches_count, 1);
+    let saved = apex_store::Store::open(dir.path().join("test.sqlite"))?
+        .review(s.last_saved_match_id.as_deref().unwrap())?;
+    assert!(saved.is_some());
     let deadline = Instant::now() + Duration::from_secs(30);
     while c.status().analysis != "已完成" {
         assert!(

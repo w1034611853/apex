@@ -1,4 +1,6 @@
 use crate::*;
+#[cfg(any(windows, test))]
+use anyhow::Context;
 use anyhow::{Result, ensure};
 use serde::Serialize;
 use std::{
@@ -72,6 +74,9 @@ pub struct RecorderStatus {
     pub live_assists: i64,
     pub live_deaths: i64,
     pub live_summary_detected: bool,
+    pub saved_matches_count: u64,
+    pub last_saved_match_id: Option<String>,
+    pub last_live_error: Option<String>,
     pub queue_status: QueueStatus,
     pub scene_kind: String,
     pub match_state: String,
@@ -339,27 +344,28 @@ fn manual_done(
     let duration = start.elapsed().as_millis() as u64;
     markers(s, &path, duration)?;
     // The non-Windows fixture generates a test pattern, never gameplay.
-    if s.lock().unwrap().stop == Some(true) {
-        let id = format!("apex-{started_at}");
-        apex_store::Store::open(&c.db_path)?.save(&apex_store::Review {
-            game: apex_store::Match {
-                id: id.clone(),
-                started_at,
-                ended_at: Some(started_at + duration as i64),
-                video_path: Some(path.display().to_string()),
-                status: "complete".into(),
-                map_name: "测试画面".into(),
-                ..Default::default()
-            },
+    let id = format!("apex-{started_at}");
+    apex_store::Store::open(&c.db_path)?.save(&apex_store::Review {
+        game: apex_store::Match {
+            id: id.clone(),
+            started_at,
+            ended_at: Some(started_at + duration as i64),
+            video_path: Some(path.display().to_string()),
+            status: "complete".into(),
+            map_name: "测试画面".into(),
             ..Default::default()
-        })?;
-        let mut guard = s.lock().unwrap();
-        guard.status.queue_status.last_analyzed_match_id = Some(id);
-        guard.status.analysis = "已完成".into();
-        guard
-            .status
-            .toast("analysis_ready", "测试录像已保存", String::new());
-    }
+        },
+        ..Default::default()
+    })?;
+    let mut guard = s.lock().unwrap();
+    guard.status.saved_matches_count += 1;
+    guard.status.last_saved_match_id = Some(id.clone());
+    guard.status.last_live_error = None;
+    guard.status.queue_status.last_analyzed_match_id = Some(id);
+    guard.status.analysis = "已完成".into();
+    guard
+        .status
+        .toast("analysis_ready", "测试录像已保存", String::new());
     Ok(())
 }
 #[cfg(not(windows))]
@@ -481,9 +487,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         crate::mf_writer::after_cleanup(result, stopped.and(finished).map(|_| ()))?;
         let duration = start.elapsed().as_millis() as u64;
         let saved = markers(s, &path, duration);
-        if s.lock().unwrap().stop == Some(true) {
-            persist(&sink, c, s, &path, ts + duration as i64);
-        }
+        persist(sink.completed(), c, s, &path, ts + duration as i64);
         return saved.map(|_| ());
     }
     {
@@ -494,7 +498,6 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
     }
 
     let mut session = Session::live(sink.clone(), ts)?;
-    session.auto_analyze = c.auto_analyze;
     let status = s.clone();
     session.before_enqueue = Some(Box::new(move |job| {
         if let Err(error) = markers(&status, &job.path, (job.ended_at - job.started_at) as u64) {
@@ -530,10 +533,8 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         Ok(())
     });
     let mut feed = |t, scene: apex_events::SceneFrame| -> Result<()> {
-        if let Some(job) = session.feed(t, &scene, None)?
-            && c.auto_analyze
-        {
-            persist(&sink, c, s, &job.path, job.ended_at);
+        if let Some(job) = session.feed(t, &scene, None)? {
+            persist(sink.completed(), c, s, &job.path, job.ended_at);
         }
         sink.post_match(scene.match_context || session.state() == State::TentativeEnd);
         if matches!(session.state(), State::InMatch | State::TentativeEnd)
@@ -593,27 +594,24 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
     for (t, scene) in rx {
         feed(t, scene)?;
     }
-    if let Some(job) = session.finish(start.elapsed().as_millis() as u64)?
-        && c.auto_analyze
-    {
-        persist(&sink, c, s, &job.path, job.ended_at);
+    if let Some(job) = session.finish(start.elapsed().as_millis() as u64)? {
+        persist(sink.completed(), c, s, &job.path, job.ended_at);
     }
 
     stopped
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn persist(
-    sink: &windows::NativeSink,
+    engine: Option<crate::live_analyzer::LiveMatchAnalyzer>,
     c: &RecorderConfig,
     s: &Shared,
     path: &std::path::Path,
     end: i64,
 ) {
-    let Some(engine) = sink.completed() else {
-        return;
-    };
-    let result = engine.finish(path, &c.db_path, end);
+    let result = engine
+        .context("实时分析器不可用")
+        .and_then(|engine| engine.finish(path, &c.db_path, end));
     let mut guard = s.lock().unwrap();
     let status = &mut guard.status;
     match result {
@@ -633,13 +631,14 @@ fn persist(
                     parts.push(format!("{v:+} RP"))
                 }
             }
-            status.queue_status.last_analyzed_match_id = Some(review.game.id);
-            status.queue_status.last_analysis_error = None;
+            status.saved_matches_count += 1;
+            status.last_saved_match_id = Some(review.game.id);
+            status.last_live_error = None;
             status.analysis = "复盘已就绪".into();
             status.toast("analysis_ready", "复盘已就绪", parts.join(" · "));
         }
         Err(e) => {
-            status.queue_status.last_analysis_error = Some(format!("{e:#}"));
+            status.last_live_error = Some(format!("{e:#}"));
             status.analysis = "保存失败".into();
             status.toast("error", "复盘保存失败", e.to_string());
         }
@@ -751,6 +750,63 @@ fn auto_match_toasts() -> Result<()> {
         apex_store::Store::open(config.db_path)?
             .review(&id)?
             .is_some()
+    );
+    Ok(())
+}
+
+#[test]
+fn live_completion_persists_when_legacy_analysis_is_disabled() -> Result<()> {
+    use apex_events::SceneFrame;
+    let d = tempfile::tempdir()?;
+    let config = RecorderConfig {
+        db_path: d.path().join("review.sqlite"),
+        output_dir: d.path().into(),
+        auto_analyze: false,
+        ..Default::default()
+    };
+    let shared = Shared::default();
+    let path = d.path().join("recording");
+    fs::create_dir(&path)?;
+    let (queue, _events) = Queue::spawn(config.clone());
+    let mut session = Session::new(FileSink([path.clone()].into()), 10000, queue)?;
+    session.auto_analyze = false;
+    session.feed(0, &SceneFrame::new("in_match_hud"), None)?;
+    for t in 1..4 {
+        session.feed(t * 1000, &SceneFrame::new("lobby"), None)?;
+    }
+    let job = session
+        .feed(4000, &SceneFrame::new("lobby"), None)?
+        .expect("three seconds in the lobby finalizes the live match");
+    let engine = crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(job.started_at);
+    persist(Some(engine), &config, &shared, &job.path, job.ended_at);
+
+    let saved = apex_store::Store::open(&config.db_path)?.list(apex_store::Filter::default())?;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].id, "apex-10000");
+    assert_eq!(saved[0].ended_at, Some(11000));
+    let status = &shared.lock().unwrap().status;
+    assert_eq!(status.saved_matches_count, 1);
+    assert_eq!(status.last_saved_match_id.as_deref(), Some("apex-10000"));
+    assert_eq!(status.last_live_error, None);
+    Ok(())
+}
+
+#[test]
+fn missing_live_analyzer_surfaces_a_save_error() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let config = RecorderConfig {
+        db_path: d.path().join("review.sqlite"),
+        ..Default::default()
+    };
+    let shared = Shared::default();
+    persist(None, &config, &shared, &d.path().join("match.mp4"), 1000);
+    let status = &shared.lock().unwrap().status;
+    assert_eq!(status.saved_matches_count, 0);
+    assert!(
+        status
+            .last_live_error
+            .as_deref()
+            .is_some_and(|error| error.contains("实时分析器不可用"))
     );
     Ok(())
 }
