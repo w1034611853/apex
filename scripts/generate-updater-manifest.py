@@ -55,6 +55,7 @@ def main(argv=None):
     notes = args.notes_file.read_text(encoding="utf-8") if args.notes_file else args.notes
     tag = args.tag.strip()
     repo = args.repo.strip("/")
+    asset_name = executable.name.replace(" ", ".")
     manifest = {
         "version": tag[1:] if tag.startswith("v") else tag,
         "notes": notes,
@@ -62,7 +63,7 @@ def main(argv=None):
         "platforms": {
             "windows-x86_64": {
                 "signature": signature,
-                "url": f"https://github.com/{repo}/releases/download/{tag}/{quote(executable.name)}",
+                "url": f"https://github.com/{repo}/releases/download/{tag}/{quote(asset_name)}",
             }
         },
     }

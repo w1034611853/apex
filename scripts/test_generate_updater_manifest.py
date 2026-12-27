@@ -31,7 +31,7 @@ class GenerateUpdaterManifestTest(unittest.TestCase):
             MODULE.main(["--tag", "v0.3.0", "--output", str(self.output), *extra])
         return json.loads(self.output.read_text(encoding="utf-8"))
 
-    def test_discovers_nsis_signature_and_url_encodes_filename(self):
+    def test_discovers_nsis_signature_and_normalizes_github_asset_filename(self):
         notes = self.root / "notes.txt"
         notes.write_text("修复录制问题\n改进更新体验", encoding="utf-8")
         manifest = self.generate("--nsis-dir", str(self.root), "--notes-file", str(notes))
@@ -43,8 +43,9 @@ class GenerateUpdaterManifestTest(unittest.TestCase):
         self.assertEqual(
             platform["url"],
             "https://github.com/w1034611853/apex/releases/download/v0.3.0/"
-            "Apex%20Replay_0.3.0_x64-setup.exe",
+            "Apex.Replay_0.3.0_x64-setup.exe",
         )
+        self.assertNotIn("%20", platform["url"])
 
     def test_explicit_paths_and_custom_repository(self):
         manifest = self.generate(

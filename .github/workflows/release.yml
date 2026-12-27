@@ -71,12 +71,13 @@ jobs:
           if ($setup.Count -ne 1) { throw "Expected one signed NSIS setup executable, found $($setup.Count)" }
           $signature = "$($setup[0].FullName).sig"
           if (!(Test-Path $signature -PathType Leaf)) { throw "Missing updater signature: $signature" }
+          $assetName = $setup[0].Name.Replace(" ", ".")
           New-Item -ItemType Directory -Path release -Force | Out-Null
-          Copy-Item $setup[0].FullName "release/$($setup[0].Name)" -Force
-          Copy-Item $signature "release/$($setup[0].Name).sig" -Force
+          Copy-Item $setup[0].FullName "release/$assetName" -Force
+          Copy-Item $signature "release/$assetName.sig" -Force
           $portable = "apex-replay-$env:TAG-windows-x64-portable.exe"
           Copy-Item "$env:RELEASE_DIR/apex-desktop.exe" "release/$portable" -Force
-          "SETUP_NAME=$($setup[0].Name)" >> $env:GITHUB_ENV
+          "SETUP_NAME=$assetName" >> $env:GITHUB_ENV
           "PORTABLE_NAME=$portable" >> $env:GITHUB_ENV
       - name: Check embedded maps in the shipped executable
         run: python scripts/fetch-map-assets.py --check-embedded "$env:RELEASE_DIR/apex-desktop.exe"
@@ -104,3 +105,14 @@ jobs:
             gh release create "$env:TAG" $files --repo "$env:GITHUB_REPOSITORY" --title "$env:TAG" --generate-notes
           }
           if ($LASTEXITCODE -ne 0) { throw "GitHub Release operation failed" }
+      - name: Verify published updater download
+        shell: pwsh
+        run: |
+          $manifestJson = curl.exe -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/w1034611853/apex/releases/latest/download/latest.json"
+          if ($LASTEXITCODE -ne 0) { throw "Could not fetch published latest.json" }
+          $manifest = $manifestJson | ConvertFrom-Json
+          $installerUrl = $manifest.platforms."windows-x86_64".url
+          if ([string]::IsNullOrWhiteSpace($installerUrl)) { throw "latest.json has no Windows installer URL" }
+          curl.exe -fsSLI --retry 5 --retry-delay 2 --retry-all-errors "$installerUrl" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Published installer URL did not return HTTP 200: $installerUrl" }
+          Write-Output "Verified published installer: $installerUrl"
