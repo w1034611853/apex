@@ -1,5 +1,14 @@
 import { test, expect } from "vitest";
-import { position, seek, aggregate, sample, forAccount } from "./data";
+import {
+  position,
+  seek,
+  aggregate,
+  sample,
+  forAccount,
+  trackSegments,
+  filterTrackSegments,
+  TrackPoint,
+} from "./data";
 test("interpolates and clamps playback", () => {
   const p = [
     { map_x: 1, map_y: 3, timestamp_ms: 10 },
@@ -48,4 +57,66 @@ test("account filters distinguish combined, named, and legacy matches", () => {
   expect(forAccount(rows, "演示账号")).toEqual([sample[0]]);
   expect(forAccount(rows, "")).toEqual([legacy]);
   expect(forAccount(rows, "unknown")).toEqual([]);
+});
+
+const point = (
+  timestamp_ms: number,
+  x: number,
+  actor?: TrackPoint["actor"],
+  segment_id?: number,
+): TrackPoint => ({
+  timestamp_ms,
+  map_x: x,
+  map_y: 100,
+  confidence: 1,
+  actor,
+  segment_id,
+});
+
+test("track grouping keeps actors and explicit life segments independent", () => {
+  const segments = trackSegments([
+    point(0, 100, "self", 0),
+    point(1000, 110, "teammate_1", 0),
+    point(2000, 120, "self", 0),
+    point(3000, 500, "teammate_2", 3),
+    point(4000, 140, "self", 1),
+    point(5000, 150, "self", 1),
+  ]);
+  expect(segments.map((s) => [s.actor, s.segment_id, s.points.length])).toEqual(
+    [
+      ["self", 0, 2],
+      ["teammate_1", 0, 1],
+      ["teammate_2", 3, 1],
+      ["self", 1, 2],
+    ],
+  );
+});
+
+test("legacy guard trims one and two point isolated start and end tails", () => {
+  const segments = trackSegments([
+    point(0, 800),
+    point(1000, 810),
+    point(2000, 100),
+    point(3000, 110),
+    point(4000, 120),
+    point(5000, 900),
+    point(6000, 910),
+  ]);
+  expect(segments).toHaveLength(1);
+  expect(segments[0].points.map((p) => p.map_x)).toEqual([100, 110, 120]);
+});
+
+test("legend toggles filter complete actor tracks without crossing colors", () => {
+  const segments = trackSegments([
+    point(0, 100, "self", 0),
+    point(1000, 110, "self", 0),
+    point(0, 300, "teammate_1", 0),
+    point(1000, 310, "teammate_1", 0),
+    point(0, 500, "teammate_2", 0),
+  ]);
+  expect(filterTrackSegments(segments, ["teammate_1"])).toEqual([segments[1]]);
+  expect(filterTrackSegments(segments, ["self", "teammate_2"])).toEqual([
+    segments[0],
+    segments[2],
+  ]);
 });

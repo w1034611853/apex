@@ -1,15 +1,16 @@
 //! A completed snapshot never waits for inference, GPU readback or video decoding.
+use crate::trajectory::{Actor, TrajectoryTracker};
 use anyhow::Result;
 use apex_events::{
     derive::derive, detect::Detector, events::EventTracker, models::FrameResult, profile::Profile,
 };
 use apex_pipeline::{align, hud, zone};
-use apex_store::{CombatEvent, Match, Review, Stats, Store, TrackPoint};
+use apex_store::{CombatEvent, Match, Review, Stats, Store};
 use apex_vision::{
     geometry::{AspectMode, FrameGeometry, unstretch_gray, unstretch_roi_rgb},
     hud_counter::{self, HudCounterTracker, HudDeltaEvent},
     layout::{self, Pack},
-    legend, minimap, ring,
+    legend, minimap, ring, spectator,
     summary_ocr::{self, SummaryStats},
 };
 use image::{
@@ -88,6 +89,11 @@ struct Snapshot {
     votes: CardVotes,
     player_name: Option<String>,
     summary_player_name: Option<String>,
+    teammate_names: [Option<String>; 2],
+    life_state: apex_vision::death::LifeState,
+    spectating: bool,
+    spectated_actor: Option<Actor>,
+    trajectory: TrajectoryTracker,
     legend: Option<&'static str>,
     pre_rank: Option<String>,
     named_player: bool,
@@ -189,6 +195,132 @@ pub(crate) fn select_account_name(
     }
 }
 
+impl Snapshot {
+    fn capture_roster(&mut self, names: impl IntoIterator<Item = String>) {
+        let self_name = self
+            .summary_player_name
+            .as_deref()
+            .or(self.player_name.as_deref())
+            .map(spectator::normalized_name);
+        for name in names {
+            let clean = spectator::clean_name(&name)
+                .filter(|name| account_name_score(name, AccountNameSource::LegendSelect).is_some());
+            let Some(clean) = clean else { continue };
+            let key = spectator::normalized_name(&clean);
+            if self_name.as_ref() == Some(&key)
+                || self
+                    .teammate_names
+                    .iter()
+                    .flatten()
+                    .any(|old| spectator::normalized_name(old) == key)
+            {
+                continue;
+            }
+            if let Some(slot) = self.teammate_names.iter_mut().find(|slot| slot.is_none()) {
+                *slot = Some(clean);
+            }
+        }
+    }
+
+    fn observe_spectator_name(&mut self, raw: &str) {
+        let Some(name) = spectator::clean_name(raw)
+            .filter(|name| account_name_score(name, AccountNameSource::Summary).is_some())
+        else {
+            self.spectated_actor = None;
+            return;
+        };
+        if self
+            .summary_player_name
+            .as_deref()
+            .or(self.player_name.as_deref())
+            .is_some_and(|self_name| spectator::names_match(&name, self_name))
+        {
+            self.spectated_actor = None;
+            return;
+        }
+        let matches = self
+            .teammate_names
+            .iter()
+            .enumerate()
+            .filter(|(_, teammate)| {
+                teammate
+                    .as_deref()
+                    .is_some_and(|teammate| spectator::names_match(&name, teammate))
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if let [index] = matches.as_slice() {
+            self.spectated_actor = Some(if *index == 0 {
+                Actor::Teammate1
+            } else {
+                Actor::Teammate2
+            });
+            return;
+        }
+        if self.teammate_names.iter().all(Option::is_some) {
+            self.spectated_actor = None;
+            return;
+        }
+        let index = self
+            .teammate_names
+            .iter()
+            .position(Option::is_none)
+            .unwrap();
+        self.teammate_names[index] = Some(name);
+        self.spectated_actor = Some(if index == 0 {
+            Actor::Teammate1
+        } else {
+            Actor::Teammate2
+        });
+    }
+
+    fn update_life(
+        &mut self,
+        state: apex_vision::death::LifeState,
+        spectating: bool,
+        death: Option<i64>,
+    ) {
+        use apex_vision::death::LifeState;
+        let needs_respawn = matches!(
+            self.life_state,
+            LifeState::Eliminated | LifeState::Respawned
+        );
+        self.life_state = state;
+        self.spectating = spectating;
+        if let Some(at) = death {
+            self.trajectory.rollback_death(at);
+            self.spectated_actor = None;
+        }
+        if needs_respawn && state == LifeState::Alive && !spectating {
+            self.trajectory.respawn();
+            self.spectated_actor = None;
+        }
+    }
+
+    fn personal_frozen(&self) -> bool {
+        self.spectating
+            || matches!(
+                self.life_state,
+                apex_vision::death::LifeState::Eliminated
+                    | apex_vision::death::LifeState::Respawned
+            )
+    }
+
+    fn record_position(&mut self, t: i64, fix: minimap::Fix) {
+        let (x, y) = (fix.x as f64 / 512. * 1000., fix.y as f64 / 512. * 1000.);
+        let actor = if self.personal_frozen() {
+            self.spectated_actor
+                .or_else(|| self.trajectory.proximity_actor(t, x, y))
+        } else {
+            Some(Actor::SelfPlayer)
+        };
+        if let Some(actor) = actor {
+            self.trajectory
+                .observe(actor, t, x, y, fix.confidence.clamp(0., 1.).into());
+        }
+    }
+}
+
 #[derive(Default)]
 struct PlayerIdentity {
     picks: legend::Consensus,
@@ -223,9 +355,14 @@ impl PlayerIdentity {
         if self.seen_hud {
             return false;
         }
-        let Some(row) = legend::self_row(img, g) else {
+        let rows = legend::select_rows(img, g);
+        let mut local = rows.iter().filter(|row| row.local);
+        let Some(row) = local.next() else {
             return false;
         };
+        if local.next().is_some() {
+            return false;
+        }
         if hint.is_none()
             && let Some(name) = row.username(img, ocr)
         {
@@ -255,6 +392,12 @@ impl PlayerIdentity {
         if let Some(name) = self.picks.observe(t, pick) {
             data.lock().unwrap().legend = Some(name);
         }
+        let teammates = rows
+            .iter()
+            .filter(|row| !row.local)
+            .filter_map(|row| row.teammate_username(img, ocr))
+            .collect::<Vec<_>>();
+        data.lock().unwrap().capture_roster(teammates);
         true
     }
 }
@@ -692,35 +835,11 @@ impl Snapshot {
         let (name, pack, side) = self
             .map
             .unwrap_or_else(|| ("未知地图".into(), String::new(), 0));
-        let (times, mut fixes): (Vec<_>, Vec<_>) =
-            self.path.into_iter().filter(|_| side != 0).unzip();
-        minimap::smooth(&mut fixes, side as f32 / 2.);
-        let mut normalized: Vec<_> = times
-            .into_iter()
-            .zip(fixes)
-            .map(|(t, fix)| {
-                (
-                    t,
-                    fix.map(|p| minimap::Fix {
-                        x: p.x / 512.,
-                        y: p.y / 512.,
-                        ..p
-                    }),
-                )
-            })
-            .collect();
-        minimap::filter_normalized(&mut normalized);
-        let track_points: Vec<_> = normalized
-            .into_iter()
-            .filter_map(|(timestamp_ms, f)| {
-                f.map(|p| TrackPoint {
-                    timestamp_ms,
-                    map_x: p.x as f64 * 1000.,
-                    map_y: p.y as f64 * 1000.,
-                    confidence: p.confidence.clamp(0., 1.).into(),
-                })
-            })
-            .collect();
+        let track_points = if side == 0 {
+            Vec::new()
+        } else {
+            self.trajectory.points()
+        };
         let mut combat_events = self.events;
         combat_events.extend(self.extra);
         combat_events.extend(missing);
@@ -759,6 +878,8 @@ impl Snapshot {
                 status: "complete".into(),
                 pack_id: (!pack.is_empty()).then_some(pack),
                 video_path: Some(video.display().to_string()),
+                teammate_1_name: self.teammate_names[0].clone(),
+                teammate_2_name: self.teammate_names[1].clone(),
             },
             stats: Some(Stats {
                 placement: s.placement,
@@ -980,12 +1101,19 @@ impl Snapshot {
     }
 
     fn record_fix(&mut self, t: i64, fix: minimap::Fix, pack: &Pack, side: u32, fallback: bool) {
-        if let Some((_, season, scale)) = &mut self.map {
-            let same = *season == pack.season;
-            if same {
-                *scale = side;
-            }
+        if self.map.is_some() {
+            let same = {
+                let (_, season, scale) = self.map.as_mut().unwrap();
+                let same = *season == pack.season;
+                if same {
+                    *scale = side;
+                }
+                same
+            };
             self.path.push((t, same.then_some(fix)));
+            if same {
+                self.record_position(t, fix);
+            }
             return;
         }
 
@@ -1005,13 +1133,83 @@ impl Snapshot {
             self.map_candidate = Some((pack.season.clone(), side));
             self.map_hits = 0;
             self.path.clear();
+            self.trajectory = TrajectoryTracker::default();
         }
         self.path.push((t, Some(fix)));
+        self.record_position(t, fix);
         self.map_hits += 1;
         if self.map_hits >= if fallback { 5 } else { 3 } {
             self.map = Some((pack.name_zh.clone(), pack.season.clone(), side));
         }
     }
+}
+
+#[test]
+fn enemy_spectator_nameplate_is_rejected_and_respawn_reactivates_self() {
+    let mut state = Snapshot {
+        player_name: Some("LocalPlayer".into()),
+        teammate_names: [Some("AlphaOne".into()), Some("BravoTwo".into())],
+        ..Default::default()
+    };
+    state.record_position(
+        0,
+        minimap::Fix {
+            x: 51.2,
+            y: 51.2,
+            confidence: 0.9,
+        },
+    );
+    state.update_life(apex_vision::death::LifeState::Eliminated, true, Some(1000));
+    assert!(state.personal_frozen());
+    state.observe_spectator_name("EnemySquad");
+    state.record_position(
+        2000,
+        minimap::Fix {
+            x: 400.,
+            y: 400.,
+            confidence: 0.9,
+        },
+    );
+    assert_eq!(
+        state.trajectory.points().len(),
+        1,
+        "enemy movement must be dropped"
+    );
+
+    state.observe_spectator_name("alpha-one");
+    state.record_position(
+        3000,
+        minimap::Fix {
+            x: 102.4,
+            y: 102.4,
+            confidence: 0.9,
+        },
+    );
+    assert!(
+        state
+            .trajectory
+            .points()
+            .iter()
+            .any(|point| point.actor == "teammate_1")
+    );
+
+    state.update_life(apex_vision::death::LifeState::Alive, false, None);
+    assert!(!state.personal_frozen());
+    state.record_position(
+        20000,
+        minimap::Fix {
+            x: 60.,
+            y: 60.,
+            confidence: 0.9,
+        },
+    );
+    let self_points = state
+        .trajectory
+        .points_for(Actor::SelfPlayer)
+        .iter()
+        .map(|point| point.segment_id)
+        .collect::<Vec<_>>();
+    assert_eq!(self_points.last(), Some(&1));
 }
 
 #[test]
@@ -1341,6 +1539,12 @@ impl LiveMatchAnalyzer {
                     normalized = unstretch_frame(&source, geometry);
                     &normalized
                 };
+                if spec && !post {
+                    data.lock().unwrap().spectated_actor = None;
+                    if let Some(name) = spectator::read_nameplate(&source, geometry, &ocr) {
+                        data.lock().unwrap().observe_spectator_name(&name);
+                    }
+                }
                 // Green 2026 summary tab stays visible across recap, stats and RP.
                 // These pages can each last less than the normal four-second interval.
                 let tab = |x: u32| {
@@ -1513,6 +1717,9 @@ impl LiveMatchAnalyzer {
                         snap.summary_player_name = Some(name);
                         snap.named_player = true;
                     }
+                    if snap.summary_player_name.is_some() || snap.player_name.is_some() {
+                        snap.capture_roster(summary_ocr::squad_player_names(&boxes));
+                    }
                     snap.merge_card(stats, local, template);
                 }
                 // Keep raw post-match text even when OCR missed the screen label.
@@ -1567,6 +1774,7 @@ impl LiveMatchAnalyzer {
                         .push_frame(t, &img, tail_geometry);
                 }
                 let mut spec = false;
+                let mut resolved = None;
                 if let Ok((b, sp)) = hud(&img, &profile)
                     && let Ok((prepared, icon)) = detector.prepare(&b, &sp)
                     && let Ok(mut frame) = detector.resolve(&prepared)
@@ -1576,13 +1784,35 @@ impl LiveMatchAnalyzer {
                         frame.kind = Some("kill".into());
                         frame.score = icon.skull;
                     }
-                    if !spec && icon.kind.as_deref() == Some("squad_wipe") && t - wipe >= 4000 {
+                    resolved = Some((frame, icon.kind.as_deref() == Some("squad_wipe")));
+                }
+                let cue = apex_vision::death::signal(&img);
+                let update = life.feed(t, cue, spec, post, alive_hud);
+                let frozen = spec
+                    || matches!(
+                        life.state(),
+                        apex_vision::death::LifeState::Eliminated
+                            | apex_vision::death::LifeState::Respawned
+                    );
+                {
+                    let mut snapshot = data.lock().unwrap();
+                    snapshot.update_life(life.state(), spec, update.death);
+                    if let Some(at) = update.downed {
+                        snapshot.extra(at, "self_downed");
+                    }
+                    if let Some(at) = update.death {
+                        snapshot.extra(at, "death");
+                    }
+                }
+                if let Some((frame, squad_wipe)) = resolved
+                    && !frozen
+                {
+                    if squad_wipe && t - wipe >= 4000 {
                         data.lock().unwrap().extra(t, "squad_wipe");
                         wipe = t
                     }
                     track(&mut previous, &data, &profile, &mut events, t, frame);
                 }
-                let cue = apex_vision::death::signal(&img);
                 if t >= next || post {
                     next = (t / 1000 + 1) * 1000;
                     let mut geometry = FrameGeometry::new(img.width(), img.height(), aspect_mode);
@@ -1601,7 +1831,7 @@ impl LiveMatchAnalyzer {
                         geometry.horizontal_stretch_factor = votes.confirmed().unwrap_or(1.);
                     }
                     alive_hud = !post
-                        && !spec
+                        && !frozen
                         && if matcher.is_some() {
                             votes.candidate.is_some()
                         } else {
@@ -1612,7 +1842,7 @@ impl LiveMatchAnalyzer {
                     {
                         next_map = (t / 2000 + 1) * 2000;
                     }
-                    let _ = enqueue(&ocr_tx, (t, img, post, spec, geometry), replay);
+                    let _ = enqueue(&ocr_tx, (t, img, post, frozen, geometry), replay);
                 } else if center_player
                     && matches!(aspect_mode, AspectMode::Auto | AspectMode::Native)
                     && votes.confirmed().unwrap_or(1.) == 1.
@@ -1627,14 +1857,6 @@ impl LiveMatchAnalyzer {
                         SummaryStats::default(),
                         shape,
                     );
-                }
-                let update = life.feed(t, cue, spec, post, alive_hud);
-                let mut snapshot = data.lock().unwrap();
-                if let Some(at) = update.downed {
-                    snapshot.extra(at, "self_downed");
-                }
-                if let Some(at) = update.death {
-                    snapshot.extra(at, "death");
                 }
             }
         });

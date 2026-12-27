@@ -265,6 +265,7 @@ fn analyze_inner(
                 map_x: f.x.into(),
                 map_y: f.y.into(),
                 confidence: f.confidence.clamp(0., 1.).into(),
+                ..Default::default()
             })
         })
         .collect();

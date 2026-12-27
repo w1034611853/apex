@@ -60,6 +60,9 @@ import {
   Hit,
   Heat,
   AccountSummary,
+  trackSegments,
+  filterTrackSegments,
+  Actor,
 } from "./data";
 import BatchImportCard from "./BatchImportCard";
 import "./style.css";
@@ -285,23 +288,11 @@ const mapKeys: Record<string, string> = {
   电涌区: "e_district",
   "E-District": "e_district",
 };
-function trackSegments(points: Review["track_points"]) {
-  const segments: Review["track_points"][] = [];
-  for (const point of points) {
-    const previous = segments.at(-1)?.at(-1);
-    if (
-      previous &&
-      point.timestamp_ms - previous.timestamp_ms <= 30000 &&
-      Math.hypot(point.map_x - previous.map_x, point.map_y - previous.map_y) <=
-        250
-    ) {
-      segments.at(-1)!.push(point);
-    } else {
-      segments.push([point]);
-    }
-  }
-  return segments;
-}
+const actorStyles = {
+  self: { color: "#ade4ef", dash: undefined },
+  teammate_1: { color: "#f59e0b", dash: "6 4" },
+  teammate_2: { color: "#a855f7", dash: "6 4" },
+} as const;
 export function MapBackdrop({ mapDataUrl }: { mapDataUrl: string }) {
   return (
     <image
@@ -379,6 +370,11 @@ function Replay({ r }: { r: Review }) {
     [speed, rate] = useState(1),
     [active, select] = useState(""),
     [rings, toggle] = useState([1, 2, 3, 4]),
+    [actors, toggleActors] = useState<Actor[]>([
+      "self",
+      "teammate_1",
+      "teammate_2",
+    ]),
     [broken, error] = useState(false);
   const video = useRef<HTMLVideoElement>(null);
   const path = r.game.video_path;
@@ -413,20 +409,46 @@ function Replay({ r }: { r: Review }) {
     if (video.current) video.current.currentTime = ms / 1000;
   }
   const hit = (e: Hit) => jump(seek(e.timestamp_ms), e.id);
-  const p = position(r.track_points, t);
+  const segments = filterTrackSegments(trackSegments(r.track_points), actors);
+  const p = actors.includes("self")
+    ? position(
+        r.track_points.filter((p) => (p.actor ?? "self") === "self"),
+        t,
+      )
+    : undefined;
+  const actorOptions = [
+    { value: "self", label: "本人" },
+    ...(["teammate_1", "teammate_2"] as const)
+      .filter(
+        (actor) =>
+          r.game[`${actor}_name`] ||
+          r.track_points.some((p) => p.actor === actor),
+      )
+      .map((actor) => ({
+        value: actor as Actor,
+        label: `${actor === "teammate_1" ? "队友 1" : "队友 2"}${r.game[`${actor}_name`] ? ` (${r.game[`${actor}_name`]})` : ""}`,
+      })),
+  ];
   return (
     <div className="split">
       <Card
         title={r.game.map_name}
         extra={
-          <Checkbox.Group
-            options={[1, 2, 3, 4].map((value) => ({
-              value,
-              label: "R" + value,
-            }))}
-            value={rings}
-            onChange={toggle}
-          />
+          <Space direction="vertical" size={4}>
+            <Checkbox.Group
+              options={actorOptions}
+              value={actors}
+              onChange={(values) => toggleActors(values.map(String) as Actor[])}
+            />
+            <Checkbox.Group
+              options={[1, 2, 3, 4].map((value) => ({
+                value,
+                label: "R" + value,
+              }))}
+              value={rings}
+              onChange={toggle}
+            />
+          </Space>
         }
       >
         <Grid name={r.game.map_name}>
@@ -445,11 +467,12 @@ function Replay({ r }: { r: Review }) {
                   strokeDasharray="11 6"
                 />
               ))}
-            {trackSegments(r.track_points).map((segment, i) => (
+            {segments.map(({ actor, segment_id, points }, i) => (
               <polyline
-                key={i}
-                points={segment.map((q) => q.map_x + "," + q.map_y).join(" ")}
-                stroke="#ade4ef"
+                key={`${actor}:${segment_id}:${i}`}
+                points={points.map((q) => q.map_x + "," + q.map_y).join(" ")}
+                stroke={actorStyles[actor].color}
+                strokeDasharray={actorStyles[actor].dash}
                 strokeWidth="5"
                 strokeLinejoin="round"
                 fill="none"

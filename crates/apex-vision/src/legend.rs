@@ -229,6 +229,39 @@ impl SelectRow {
             .collect::<String>();
         (!text.is_empty() && text.chars().count() <= 40).then_some(text)
     }
+    pub fn teammate_username(&self, img: &RgbImage, ocr: &dyn OcrBackend) -> Option<String> {
+        let left = (self.x + 1.15 * self.sx).max(0.) as u32;
+        let right = img.width().min((self.x + 4.9 * self.sx).max(0.) as u32);
+        let top = (self.y - 4.).max(0.) as u32;
+        let bottom = img
+            .height()
+            .min((self.y + 0.30 * self.sy + 4.).max(0.) as u32);
+        if left >= right || top >= bottom {
+            return None;
+        }
+        let crop = imageops::crop_imm(img, left, top, right - left, bottom - top).to_image();
+        let scale = if bottom - top < 45 { 3 } else { 2 };
+        let crop = imageops::resize(
+            &crop,
+            crop.width() * scale,
+            crop.height() * scale,
+            imageops::CatmullRom,
+        );
+        let mask = RgbImage::from_fn(crop.width(), crop.height(), |x, y| {
+            let [r, g, b] = crop.get_pixel(x, y).0;
+            if amber([r, g, b]) || r.min(g).min(b) > 140 && r.max(g).max(b) - r.min(g).min(b) < 80 {
+                Rgb([0; 3])
+            } else {
+                Rgb([255; 3])
+            }
+        });
+        let text = ocr
+            .recognize_username(&mask)
+            .ok()?
+            .split_whitespace()
+            .collect::<String>();
+        (!text.is_empty() && text.chars().count() <= 40).then_some(text)
+    }
     pub fn rank(&self, img: &RgbImage) -> Option<String> {
         // Only return tiers with a distinct badge palette and visible division.
         if self.sy < 70. {

@@ -4,18 +4,27 @@ use apex_store::{CombatEvent, TrackPoint};
 /// Input fixes must be strictly increasing. Only use fixes within window_ms
 /// on each side, so long tracking gaps never create fictitious crossings.
 pub fn position(points: &[TrackPoint], t: i64, window_ms: u64) -> Option<(f64, f64)> {
-    let i = points.partition_point(|p| p.timestamp_ms < t);
-    let nearby = |p: &&TrackPoint| p.timestamp_ms.abs_diff(t) <= window_ms;
-    let left = points[..i].last().filter(nearby);
-    let right = points.get(i).filter(nearby);
+    let personal: Vec<_> = points.iter().filter(|p| p.actor == "self").collect();
+    let i = personal.partition_point(|p| p.timestamp_ms < t);
+    let nearby = |p: &&&TrackPoint| p.timestamp_ms.abs_diff(t) <= window_ms;
+    let left = personal[..i].last().filter(nearby);
+    let right = personal.get(i).filter(nearby);
     match (left, right) {
-        (Some(a), Some(b)) => {
+        (Some(a), Some(b)) if a.segment_id == b.segment_id => {
             let u =
                 t.abs_diff(a.timestamp_ms) as f64 / b.timestamp_ms.abs_diff(a.timestamp_ms) as f64;
             Some((
                 a.map_x + (b.map_x - a.map_x) * u,
                 a.map_y + (b.map_y - a.map_y) * u,
             ))
+        }
+        (Some(a), Some(b)) => {
+            let p = if t.abs_diff(a.timestamp_ms) <= t.abs_diff(b.timestamp_ms) {
+                a
+            } else {
+                b
+            };
+            Some((p.map_x, p.map_y))
         }
         (Some(p), None) | (None, Some(p)) => Some((p.map_x, p.map_y)),
         _ => None,

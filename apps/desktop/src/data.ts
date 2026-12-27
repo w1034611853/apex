@@ -8,6 +8,8 @@ export type Row = {
     video_path: string | null;
     ended_at: number | null;
     account_name: string;
+    teammate_1_name: string | null;
+    teammate_2_name: string | null;
   };
   stats:
     | ({ [K in keyof Demo["stats"]]: number | null } & {
@@ -18,6 +20,18 @@ export type Row = {
   deaths: number;
 };
 export type Point = { map_x: number; map_y: number };
+export type Actor = "self" | "teammate_1" | "teammate_2";
+export type TrackPoint = Point & {
+  timestamp_ms: number;
+  confidence: number;
+  actor?: Actor;
+  segment_id?: number;
+};
+export type TrackSegment = {
+  actor: Actor;
+  segment_id: number;
+  points: TrackPoint[];
+};
 export type Hit = {
   timestamp_ms: number;
   kind: string;
@@ -26,7 +40,10 @@ export type Hit = {
   map_y: number | null;
 };
 export type Review = Pick<Row, "game" | "stats"> &
-  Pick<Demo, "track_points" | "ring_zones"> & { combat_events: Hit[] };
+  Omit<Pick<Demo, "track_points" | "ring_zones">, "track_points"> & {
+    track_points: TrackPoint[];
+    combat_events: Hit[];
+  };
 export type Heat = Point & { kind: string; count: number };
 export type AccountSummary = {
   account_name: string;
@@ -35,6 +52,53 @@ export type AccountSummary = {
   latest_rank_tier: string | null;
   latest_rank_points: number | null;
 };
+export function trackSegments(points: TrackPoint[]): TrackSegment[] {
+  const groups = new Map<
+    string,
+    { actor: Actor; segment_id: number; legacy: boolean; runs: TrackPoint[][] }
+  >();
+  for (const point of points) {
+    const actor = point.actor ?? "self";
+    const segment_id = point.segment_id ?? 0;
+    const key = `${actor}:${segment_id}`;
+    const group = groups.get(key) ?? {
+      actor,
+      segment_id,
+      legacy: true,
+      runs: [],
+    };
+    group.legacy &&= point.actor == null || point.segment_id == null;
+    const previous = group.runs.at(-1)?.at(-1);
+    if (
+      previous &&
+      point.timestamp_ms - previous.timestamp_ms <= 40000 &&
+      Math.hypot(point.map_x - previous.map_x, point.map_y - previous.map_y) <=
+        250
+    ) {
+      group.runs.at(-1)!.push(point);
+    } else {
+      group.runs.push([point]);
+    }
+    groups.set(key, group);
+  }
+  const segments: TrackSegment[] = [];
+  for (const { actor, segment_id, legacy, runs } of groups.values()) {
+    if (legacy && runs.length > 1) {
+      while (runs.length > 1 && runs[0].length <= 2) runs.shift();
+      while (runs.length > 1 && runs.at(-1)!.length <= 2) runs.pop();
+    }
+    for (const points of runs) segments.push({ actor, segment_id, points });
+  }
+  return segments;
+}
+
+export function filterTrackSegments(
+  segments: TrackSegment[],
+  visible: Actor[],
+) {
+  return segments.filter((segment) => visible.includes(segment.actor));
+}
+
 export function position(
   points: (Point & { timestamp_ms: number })[],
   t: number,
@@ -82,7 +146,13 @@ export function aggregate(rows: Row[]) {
 }
 export const sample = demos.map((r) => ({
   ...r,
-  game: { ...r.game, account_name: "演示账号" },
+  game: {
+    ...r.game,
+    account_name: "演示账号",
+    teammate_1_name: null,
+    teammate_2_name: null,
+  },
+  track_points: r.track_points as TrackPoint[],
   deaths: r.combat_events.filter((e) => e.kind === "death").length,
 }));
 const deletedAccounts = new Set<string>();
@@ -157,7 +227,10 @@ export const heat = async (
         .filter((r) => r.game.map_name === mapName)
         .flatMap((r) => [
           ...r.combat_events,
-          { ...r.track_points[0], kind: "drop" },
+          ...r.track_points
+            .filter((p) => (p.actor ?? "self") === "self")
+            .slice(0, 1)
+            .map((p) => ({ ...p, kind: "drop" })),
         ])
         .filter((p) => kindFilter === "all" || p.kind === kindFilter)
         .map((p) => ({ ...p, count: 1 }));

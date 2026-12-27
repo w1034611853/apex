@@ -149,25 +149,7 @@ fn get_heatmap(
 ) -> Result<Vec<HeatPoint>> {
     run(&app, |db, _| {
         let mut pts = db.heatmap_for_account(&map_name, account_name.as_deref())?;
-        for game in db.list_for_account(
-            Filter {
-                map_name: Some(&map_name),
-                ..Default::default()
-            },
-            account_name.as_deref(),
-        )? {
-            if let Some(p) = db
-                .review(&game.id)?
-                .and_then(|r| r.track_points.into_iter().next())
-            {
-                pts.push(HeatPoint {
-                    kind: "drop".into(),
-                    map_x: p.map_x,
-                    map_y: p.map_y,
-                    count: 1,
-                });
-            }
-        }
+        pts.extend(db.landing_spots_for_account(&map_name, account_name.as_deref())?);
         pts.retain(|p| {
             kind_filter
                 .as_ref()

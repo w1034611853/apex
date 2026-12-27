@@ -22,3 +22,4 @@ pub mod batch_import;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod live_analyzer;
 pub mod simulator;
+mod trajectory;

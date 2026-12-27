@@ -221,7 +221,7 @@ fn account_migration_is_safe_for_fresh_and_v3_databases() -> rusqlite::Result<()
     let raw = rusqlite::Connection::open(&fresh)?;
     assert_eq!(
         raw.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-        4
+        5
     );
     assert_eq!(
         raw.query_row(
@@ -255,6 +255,8 @@ fn account_migration_is_safe_for_fresh_and_v3_databases() -> rusqlite::Result<()
     assert_eq!(legacy.game.account_name, "");
     assert_eq!(legacy.combat_events.len(), 1);
     assert_eq!(legacy.track_points.len(), 1);
+    assert_eq!(legacy.track_points[0].actor, "self");
+    assert_eq!(legacy.track_points[0].segment_id, 0);
     assert_eq!(legacy.ring_zones.len(), 1);
     assert_eq!(db.list_accounts()?[0].account_name, "");
     drop(db);
@@ -576,5 +578,48 @@ fn implausible_ranked_stats_are_rejected_on_save_and_update() -> rusqlite::Resul
 
     assert!(!db.update_match_ranked_stats("champion", Some("白金 I"), Some(203), Some(-8),)?);
     assert!(db.update_match_ranked_stats("champion", Some("白金 I"), Some(11203), Some(203),)?);
+    Ok(())
+}
+
+#[test]
+fn multi_actor_tracks_persist_and_never_pollute_personal_drop_heatmaps() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let mut review = sample("spectator", "Olympus");
+    review.game.teammate_1_name = Some("AlphaOne".into());
+    review.game.teammate_2_name = Some("BravoTwo".into());
+    review.track_points.extend([
+        TrackPoint {
+            timestamp_ms: 20,
+            map_x: 800.,
+            map_y: 900.,
+            actor: "teammate_1".into(),
+            ..Default::default()
+        },
+        TrackPoint {
+            timestamp_ms: 30,
+            map_x: 900.,
+            map_y: 950.,
+            actor: "teammate_2".into(),
+            segment_id: 2,
+            ..Default::default()
+        },
+        TrackPoint {
+            timestamp_ms: 40,
+            map_x: 4.,
+            map_y: 5.,
+            actor: "self".into(),
+            segment_id: 1,
+            ..Default::default()
+        },
+    ]);
+    db.save(&review)?;
+    assert_eq!(db.review("spectator")?, Some(review));
+    let drops = db.landing_spots_for_account("Olympus", None)?;
+    assert_eq!(drops.len(), 1);
+    assert_eq!(
+        (drops[0].map_x, drops[0].map_y, drops[0].count),
+        (3., 0., 1)
+    );
+    assert_eq!(db.heatmap("Olympus")?.len(), 3);
     Ok(())
 }

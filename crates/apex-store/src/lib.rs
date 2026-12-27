@@ -16,6 +16,8 @@ pub struct Match {
     pub status: String,
     #[serde(default, deserialize_with = "trim_account_name")]
     pub account_name: String,
+    pub teammate_1_name: Option<String>,
+    pub teammate_2_name: Option<String>,
 }
 fn trim_account_name<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
 where
@@ -23,7 +25,7 @@ where
 {
     Ok(String::deserialize(deserializer)?.trim().to_owned())
 }
-const MATCH_SELECT: &str = "SELECT id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, TRIM(COALESCE(account_name, '')) FROM matches";
+const MATCH_SELECT: &str = "SELECT id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, TRIM(COALESCE(account_name, '')), teammate_1_name, teammate_2_name FROM matches";
 fn decode_match(row: &rusqlite::Row) -> Result<Match> {
     Ok(Match {
         id: row.get(0)?,
@@ -36,6 +38,8 @@ fn decode_match(row: &rusqlite::Row) -> Result<Match> {
         pack_id: row.get(7)?,
         status: row.get(8)?,
         account_name: row.get::<_, String>(9)?.trim().to_owned(),
+        teammate_1_name: row.get(10)?,
+        teammate_2_name: row.get(11)?,
     })
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -110,12 +114,31 @@ pub struct CombatEvent {
     pub confidence: f64,
     pub counted: bool,
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrackPoint {
     pub timestamp_ms: i64,
     pub map_x: f64,
     pub map_y: f64,
     pub confidence: f64,
+    #[serde(default = "default_actor")]
+    pub actor: String,
+    #[serde(default)]
+    pub segment_id: i64,
+}
+fn default_actor() -> String {
+    "self".into()
+}
+impl Default for TrackPoint {
+    fn default() -> Self {
+        Self {
+            timestamp_ms: 0,
+            map_x: 0.,
+            map_y: 0.,
+            confidence: 0.,
+            actor: default_actor(),
+            segment_id: 0,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct RingZone {
@@ -170,7 +193,7 @@ impl Store {
                 tx.execute_batch(include_str!("002.sql"))?
             }
             1 => tx.execute_batch(include_str!("002.sql"))?,
-            2 | 3 | 4 => (),
+            2 | 3 | 4 | 5 => (),
             v => {
                 return Err(rusqlite::Error::InvalidParameterName(format!(
                     "unsupported schema version {v}"
@@ -182,6 +205,9 @@ impl Store {
         }
         if version < 4 {
             tx.execute_batch(include_str!("004.sql"))?;
+        }
+        if version < 5 {
+            tx.execute_batch(include_str!("005.sql"))?;
         }
         tx.commit()?;
         Ok(Self(db))
@@ -207,8 +233,8 @@ impl Store {
         tx.execute("DELETE FROM matches WHERE id=?", [&m.id])?;
         tx.execute(
             "INSERT INTO matches
-                (id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, account_name)
-                VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, account_name, teammate_1_name, teammate_2_name)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 m.id,
                 m.started_at,
@@ -219,7 +245,9 @@ impl Store {
                 m.video_path,
                 m.pack_id,
                 m.status,
-                account_name
+                account_name,
+                m.teammate_1_name,
+                m.teammate_2_name
             ],
         )?;
         {
@@ -263,8 +291,8 @@ impl Store {
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO track_points
-                (match_id, timestamp_ms, map_x, map_y, confidence)
-                VALUES (?,?,?,?,?)",
+                (match_id, timestamp_ms, map_x, map_y, confidence, actor, segment_id)
+                VALUES (?,?,?,?,?,?,?)",
             )?;
             for v in bundle.track_points.iter() {
                 stmt.execute(params![
@@ -272,7 +300,9 @@ impl Store {
                     v.timestamp_ms,
                     v.map_x,
                     v.map_y,
-                    v.confidence
+                    v.confidence,
+                    v.actor,
+                    v.segment_id
                 ])?;
             }
         }
@@ -499,8 +529,8 @@ impl Store {
             .collect::<Result<Vec<_>>>()?;
         let track_points = tx
             .prepare(
-                "SELECT timestamp_ms, map_x, map_y, confidence FROM track_points
-             WHERE match_id=? ORDER BY timestamp_ms, rowid",
+                "SELECT timestamp_ms, map_x, map_y, confidence, actor, segment_id FROM track_points
+             WHERE match_id=? ORDER BY timestamp_ms, actor, segment_id, rowid",
             )?
             .query_map([id], |row| {
                 Ok(TrackPoint {
@@ -508,6 +538,8 @@ impl Store {
                     map_x: row.get(1)?,
                     map_y: row.get(2)?,
                     confidence: row.get(3)?,
+                    actor: row.get(4)?,
+                    segment_id: row.get(5)?,
                 })
             })?
             .collect::<Result<Vec<_>>>()?;
@@ -539,6 +571,32 @@ impl Store {
             ring_zones,
         }))
     }
+    pub fn landing_spots_for_account(
+        &self,
+        map_name: &str,
+        account_name: Option<&str>,
+    ) -> Result<Vec<HeatPoint>> {
+        self.0
+            .prepare(
+                "SELECT p.map_x,p.map_y,1 FROM track_points p
+                 JOIN matches m ON m.id=p.match_id
+                 WHERE m.map_name=?1 AND (?2 IS NULL OR TRIM(COALESCE(m.account_name,''))=?2)
+                 AND p.actor='self' AND p.timestamp_ms=(
+                     SELECT min(q.timestamp_ms) FROM track_points q
+                     WHERE q.match_id=p.match_id AND q.actor='self'
+                 )",
+            )?
+            .query_map(params![map_name, account_name.map(str::trim)], |r| {
+                Ok(HeatPoint {
+                    kind: "drop".into(),
+                    map_x: r.get(0)?,
+                    map_y: r.get(1)?,
+                    count: r.get(2)?,
+                })
+            })?
+            .collect()
+    }
+
     /// Exact coordinate counts per event kind, excluding unlocated and uncounted detections.
     /// Use combat, death and drop as canonical event kinds.
     pub fn heatmap(&self, map_name: &str) -> Result<Vec<HeatPoint>> {

@@ -265,6 +265,36 @@ pub fn player_column(boxes: &[OcrBox], hint: &str) -> Option<f32> {
         .map(OcrBox::center)
 }
 
+pub fn squad_player_names(boxes: &[OcrBox]) -> Vec<String> {
+    let joined = rejoin_split_words(boxes);
+    let mut names = Vec::new();
+    for b in joined.iter().filter(|b| (0.22..0.36).contains(&b.y)) {
+        let name = b
+            .text
+            .trim()
+            .rsplit_once(']')
+            .map_or_else(|| b.text.trim(), |(_, name)| name)
+            .split_whitespace()
+            .collect::<String>();
+        if name.is_empty()
+            || names.iter().any(|old: &String| {
+                normalized_name_for_roster(old) == normalized_name_for_roster(&name)
+            })
+        {
+            continue;
+        }
+        names.push(name);
+    }
+    names
+}
+
+fn normalized_name_for_roster(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 pub fn summary_player_name(boxes: &[OcrBox], hint: &str) -> Option<String> {
     fn name(b: &OcrBox) -> String {
         b.text
