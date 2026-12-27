@@ -41,6 +41,16 @@ pub struct Stats {
     pub rank_tier: Option<String>,
     pub rank_points: Option<i64>,
 }
+impl Stats {
+    fn sanitized(mut self) -> Self {
+        let plausible = |value: Option<i64>, max: i64| value.filter(|v| (0..=max).contains(v));
+        self.kills = plausible(self.kills, 60);
+        self.assists = plausible(self.assists, 60);
+        self.participations = plausible(self.participations, 60);
+        self.damage = plausible(self.damage, 30000);
+        self
+    }
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CombatEvent {
     pub id: String,
@@ -141,7 +151,7 @@ impl Store {
             let mut stmt=tx.prepare("INSERT INTO match_stats
                 (match_id, placement, kills, assists, participations, damage, survival_secs, rp_delta, rank_tier, rank_points)
                 VALUES (?,?,?,?,?,?,?,?,?,?)")?;
-            for v in bundle.stats.iter() {
+            for v in bundle.stats.iter().cloned().map(Stats::sanitized) {
                 stmt.execute(params![
                     m.id,
                     v.placement,
@@ -341,7 +351,8 @@ fn read_stats(db: &Connection, id: &str) -> Result<Option<Stats>> {
                 rp_delta: row.get(6)?,
                 rank_tier: row.get(7)?,
                 rank_points: row.get(8)?,
-            })
+            }
+            .sanitized())
         },
     )
     .optional()

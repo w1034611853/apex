@@ -68,6 +68,31 @@ fn reopen_replace_rollback_delete() -> rusqlite::Result<()> {
     Ok(())
 }
 #[test]
+fn implausible_combat_stats_are_discarded_on_write_and_read() -> rusqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut db = Store::open(&path)?;
+    let mut review = sample("1", "Olympus");
+    let stats = review.stats.as_mut().unwrap();
+    stats.assists = Some(1201501650);
+    stats.participations = Some(-1);
+    stats.damage = Some(30001);
+    db.save(&review)?;
+    let stats = db.stats("1")?.unwrap();
+    assert_eq!(stats.kills, Some(3));
+    assert_eq!(stats.assists, None);
+    assert_eq!(stats.participations, None);
+    assert_eq!(stats.damage, None);
+
+    rusqlite::Connection::open(&path)?.execute(
+        "UPDATE match_stats SET assists=1201501650 WHERE match_id='1'",
+        [],
+    )?;
+    assert_eq!(Store::open(&path)?.stats("1")?.unwrap().assists, None);
+    Ok(())
+}
+
+#[test]
 fn filters_and_counts() -> rusqlite::Result<()> {
     let mut db = Store::open(":memory:")?;
     let mut a = sample("a", "Olympus");

@@ -236,6 +236,15 @@ fn rp_delta(img: &RgbImage, ocr: &dyn summary_ocr::OcrBackend) -> Option<i64> {
     (-150..=1000).contains(&delta).then_some(delta)
 }
 
+const TAIL_SAMPLE_INTERVAL_MS: i64 = 100;
+pub(crate) fn tail_sample_due(ms: i64, next: &mut i64) -> bool {
+    if ms < *next {
+        return false;
+    }
+    *next = ms + TAIL_SAMPLE_INTERVAL_MS;
+    true
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct Counts {
     pub kills: i64,
@@ -1222,6 +1231,19 @@ fn rp_requires_a_quarter_second_plateau_not_a_rolling_value() {
         rolling.update(i as i64 * 250, Some(value));
         assert_eq!(rolling.confirmed, None);
     }
+}
+
+#[test]
+fn tail_readbacks_are_throttled_without_blocking_capture() {
+    let mut next = 0;
+    let accepted = (0..1000)
+        .filter(|ms| tail_sample_due(*ms, &mut next))
+        .count();
+    assert_eq!(accepted, 10);
+    let mut next = 0;
+    assert!(tail_sample_due(0, &mut next));
+    assert!(!tail_sample_due(99, &mut next));
+    assert!(tail_sample_due(100, &mut next));
 }
 
 #[test]

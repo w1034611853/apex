@@ -744,7 +744,11 @@ function RecorderPanel({
             onClick={() => act("stop_recording")}
             disabled={busy || s.state === "stopping"}
           >
-            {phases[s.state]} · 停止
+            {recording
+              ? s.auto
+                ? "自动监控录制中"
+                : "手动录屏中"
+              : phases[s.state]} · 停止
           </Button>
         ) : null}
       </>
@@ -756,7 +760,13 @@ function RecorderPanel({
       extra={
         <Badge
           status={recording ? "error" : active ? "processing" : "default"}
-          text={phases[s.state]}
+          text={
+            recording
+              ? s.auto
+                ? "自动监控 · 对局录制中"
+                : "手动录屏中 · 不按局切分"
+              : phases[s.state]
+          }
         />
       }
     >
@@ -813,7 +823,9 @@ function RecorderPanel({
           message={
             !desktop
               ? "浏览器预览仅模拟操作，不会写入文件。"
-              : s.os && s.os !== "windows"
+              : recording && !s.auto
+                ? "手动录屏中：不会按局自动切分。点击停止录屏后完成 MP4 并保存复盘。"
+                : s.os && s.os !== "windows"
                 ? "离线测试模式 · 手动录制生成测试画面，自动监控仅等待。"
                 : "录制中实时识别战斗、轨迹与结算，结束即保存，无需导入。未找到 Apex 窗口时，手动录屏将录制主屏幕及系统声音。自动监控仅捕获游戏，按局保存录像。"
           }
@@ -890,7 +902,7 @@ function RecorderPanel({
                 disabled={busy || !loaded}
                 onClick={() => act("start_manual_recording")}
               >
-                手动开始录屏
+                手动开始录屏（不按局切分）
               </Button>
               <Button
                 disabled={busy || !loaded}

@@ -49,10 +49,10 @@ fn lifecycle() -> Result<()> {
     summary.match_context = true;
     s.feed(2000, &summary, None)?;
     assert_eq!(s.state(), State::TentativeEnd);
-    for t in 3..6 {
+    for t in 3..5 {
         s.feed(t * 1000, &SceneFrame::new("lobby"), None)?;
     }
-    let job = s.feed(6000, &SceneFrame::new("lobby"), None)?.unwrap();
+    let job = s.feed(5000, &SceneFrame::new("lobby"), None)?.unwrap();
     assert_eq!(job.bookmarks, [1623]);
     assert_eq!(s.state(), State::Idle);
     assert_eq!(rx.recv()?, Status::Queued);
@@ -60,7 +60,7 @@ fn lifecycle() -> Result<()> {
     let review = apex_store::Store::open(d.path().join("games.db"))?
         .review("apex-100000")?
         .unwrap();
-    assert_eq!(review.game.ended_at, Some(103000));
+    assert_eq!(review.game.ended_at, Some(102000));
     assert_eq!(review.game.video_path.as_deref(), job.path.to_str());
     Ok(())
 }

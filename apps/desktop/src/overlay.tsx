@@ -32,7 +32,8 @@ listen<[Status & { auto: boolean }, boolean]>(
         <style>{`span{padding:8px 16px;background:#10151ee8;border:1px solid #ffffff24;border-radius:22px}b{color:#ff4856}@keyframes toast{0%,100%{opacity:0}6%,85%{opacity:1}}`}</style>
         {s.state === "recording" && (
           <span>
-            <b>●</b> REC · {Math.round(s.actual_fps) || "–"}fps
+            <b>●</b> {s.auto ? "自动" : "手动"} REC ·{" "}
+            {Math.round(s.actual_fps) || "–"}fps
             <br />
             本局实时：击杀 {s.live_kills} · 击倒 {s.live_knocks} · 助攻{" "}
             {s.live_assists}

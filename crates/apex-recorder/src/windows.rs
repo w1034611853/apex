@@ -1,5 +1,5 @@
 //! WGC, WASAPI and MFT run on the owning capture thread.
-use crate::live_analyzer::{Counts, LiveMatchAnalyzer};
+use crate::live_analyzer::{Counts, LiveMatchAnalyzer, tail_sample_due};
 use crate::mf_writer::Recording;
 use crate::*;
 use anyhow::{Context, Result};
@@ -20,6 +20,7 @@ struct AnalysisSlot {
     completed: Option<LiveMatchAnalyzer>,
     origin: Option<Duration>,
     next: i64,
+    next_tail: i64,
     post: bool,
 }
 #[derive(Clone, Default)]
@@ -64,6 +65,7 @@ impl RecordingSink for NativeSink {
             ));
             a.origin = None;
             a.next = 0;
+            a.next_tail = 0;
             a.post = false;
         }
         Ok(())
@@ -208,7 +210,9 @@ impl LiveCapture {
                         .saturating_sub(*a.origin.get_or_insert(frame.pts))
                         .as_millis() as i64;
                     let (w, h) = (frame.width, frame.height);
-                    if let Some(gpu) = frame.texture.clone()
+                    // Readbacks run on the analyzer worker; limit GPU stalls shared with WGC and MFT.
+                    if tail_sample_due(ms, &mut a.next_tail)
+                        && let Some(gpu) = frame.texture.clone()
                         && let Some(region) =
                             hud_counter::tail_roi(FrameGeometry::new(w, h, self.sink.aspect_mode))
                         && let Some(engine) = &a.active

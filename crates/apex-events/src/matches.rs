@@ -1,5 +1,5 @@
 use crate::scene::SceneFrame;
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Match {
@@ -82,6 +82,7 @@ impl MatchTracker {
     }
     fn start(&mut self, t: f64, reason: &str) {
         self.active = Some(t);
+        self.recover_initial = false;
         self.hud_first = None;
         self.opening_hint = None;
         self.event("match_start", t, reason);
@@ -114,7 +115,7 @@ impl MatchTracker {
         }
         let gap = self.last.is_some_and(|v| t - v > self.max_gap);
         self.last = Some(t);
-        if gap || scene.kind != "lobby" {
+        if gap || scene.kind != "lobby" && !scene.match_context {
             self.lobby_first = None;
         }
         if gap || scene.kind != "in_match_hud" {
@@ -182,6 +183,11 @@ impl MatchTracker {
                     self.end_pending_left = false;
                 }
             }
+            _ if scene.match_context && self.active.is_some() => {
+                let first = *self.lobby_first.get_or_insert(t);
+                self.end_pending = Some(first);
+                self.end_pending_left = false;
+            }
             "in_match_hud" => {
                 self.end_pending = None;
                 self.end_pending_left = false;
@@ -204,7 +210,11 @@ impl MatchTracker {
             }
             _ => (),
         }
-        if self.end_pending.is_some() && scene.kind != "lobby" && scene.kind != "in_match_hud" {
+        if self.end_pending.is_some()
+            && scene.kind != "lobby"
+            && scene.kind != "in_match_hud"
+            && !scene.match_context
+        {
             self.end_pending_left = true;
         }
         if self.end_pending.is_some_and(|v| t - v >= self.end_delay) {
@@ -230,6 +240,29 @@ impl MatchTracker {
         self.finished = true;
         Ok(self.events[n..].to_vec())
     }
+}
+
+#[test]
+fn continuous_summaries_finalize_each_match_without_requiring_lobby_frames() {
+    let mut tracker = MatchTracker::new(1.).unwrap();
+    let mut summary = SceneFrame::new("summary");
+    summary.match_context = true;
+    tracker.feed(0., &SceneFrame::new("in_match_hud")).unwrap();
+    for t in 1..=4 {
+        tracker.feed(t as f64, &summary).unwrap();
+    }
+    for t in 5..=8 {
+        tracker
+            .feed(t as f64, &SceneFrame::new("in_match_hud"))
+            .unwrap();
+    }
+    for t in 9..=12 {
+        tracker.feed(t as f64, &summary).unwrap();
+    }
+    assert_eq!(
+        tracker.matches,
+        [Match { start: 0., end: 1. }, Match { start: 5., end: 9. },]
+    );
 }
 
 #[test]

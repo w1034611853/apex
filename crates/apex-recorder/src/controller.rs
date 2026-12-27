@@ -644,24 +644,28 @@ fn persist(
         }
     }
 }
+#[cfg(any(windows, test))]
+fn update_live_counts(s: &Shared, c: crate::live_analyzer::Counts) {
+    let mut guard = s.lock().unwrap();
+    let status = &mut guard.status;
+    if c.kills > status.live_kills {
+        status.toast("kill", "击杀", format!("本局 {} 杀", c.kills))
+    } else if c.knocks > status.live_knocks {
+        status.toast("knock", "击倒", format!("本局 {} 次", c.knocks))
+    }
+    status.rank_tier = c.rank_tier;
+    status.rank_points = c.rank_points;
+    status.live_kills = c.kills;
+    status.live_knocks = c.knocks;
+    status.live_assists = c.assists;
+    status.live_deaths = c.deaths;
+    status.live_summary_detected = c.summary;
+}
 #[cfg(windows)]
 fn pump(live: &mut windows::LiveCapture, s: &Shared) -> Result<()> {
     live.pump(Duration::from_millis(15))?;
     if let Some(c) = live.counts() {
-        let mut guard = s.lock().unwrap();
-        let status = &mut guard.status;
-        if c.kills > status.live_kills {
-            status.toast("kill", "击杀", format!("本局 {} 杀", c.kills))
-        } else if c.knocks > status.live_knocks {
-            status.toast("knock", "击倒", format!("本局 {} 次", c.knocks))
-        }
-        status.rank_tier = c.rank_tier;
-        status.rank_points = c.rank_points;
-        status.live_kills = c.kills;
-        status.live_knocks = c.knocks;
-        status.live_assists = c.assists;
-        status.live_deaths = c.deaths;
-        status.live_summary_detected = c.summary;
+        update_live_counts(s, c);
     }
     if let Some((fps, drops)) = live.metrics() {
         let mut i = s.lock().unwrap();
@@ -703,7 +707,7 @@ fn auto_match_toasts() -> Result<()> {
     let snapshot = d.path().join("summary.png");
     image::GrayImage::new(640, 360).save(&snapshot)?;
     session.feed(3000, &summary, Some(snapshot.clone()))?;
-    for t in 4..7 {
+    for t in 4..6 {
         session.feed(t * 1000, &SceneFrame::new("lobby"), None)?;
     }
     let status = shared.clone();
@@ -724,7 +728,7 @@ fn auto_match_toasts() -> Result<()> {
         Ok(())
     }));
     session
-        .feed(7000, &SceneFrame::new("lobby"), None)?
+        .feed(6000, &SceneFrame::new("lobby"), None)?
         .unwrap();
 
     assert_eq!(session.state(), State::Idle);
@@ -755,7 +759,7 @@ fn auto_match_toasts() -> Result<()> {
 }
 
 #[test]
-fn live_completion_persists_when_legacy_analysis_is_disabled() -> Result<()> {
+fn continuous_live_matches_update_counts_finalize_and_persist() -> Result<()> {
     use apex_events::SceneFrame;
     let d = tempfile::tempdir()?;
     let config = RecorderConfig {
@@ -765,28 +769,83 @@ fn live_completion_persists_when_legacy_analysis_is_disabled() -> Result<()> {
         ..Default::default()
     };
     let shared = Shared::default();
-    let path = d.path().join("recording");
-    fs::create_dir(&path)?;
+    let first = d.path().join("first.mp4");
+    let second = d.path().join("second.mp4");
     let (queue, _events) = Queue::spawn(config.clone());
-    let mut session = Session::new(FileSink([path.clone()].into()), 10000, queue)?;
+    let mut session = Session::new(
+        FileSink([first.clone(), second.clone()].into()),
+        10000,
+        queue,
+    )?;
     session.auto_analyze = false;
+    let mut summary = SceneFrame::new("summary");
+    summary.match_context = true;
+
     session.feed(0, &SceneFrame::new("in_match_hud"), None)?;
-    for t in 1..4 {
+    let engine = crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(10000);
+    let skull = image::load_from_memory(include_bytes!("../../../templates/apex/icons/skull.png"))?
+        .to_rgb8();
+    let mut frame = image::RgbImage::new(1920, 1080);
+    image::imageops::replace(&mut frame, &skull, 800, 760);
+    engine.push(0, frame.clone(), false)?;
+    engine.push(250, frame, false)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(counts) = engine.counts().filter(|c| c.kills == 1) {
+            update_live_counts(&shared, counts);
+            break;
+        }
+        assert!(Instant::now() < deadline, "live kill was not recognized");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(shared.lock().unwrap().status.live_kills, 1);
+    session.feed(1000, &summary, None)?;
+    for t in 2..4 {
         session.feed(t * 1000, &SceneFrame::new("lobby"), None)?;
     }
-    let job = session
+    let first_job = session
         .feed(4000, &SceneFrame::new("lobby"), None)?
-        .expect("three seconds in the lobby finalizes the live match");
-    let engine = crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(job.started_at);
-    persist(Some(engine), &config, &shared, &job.path, job.ended_at);
+        .unwrap();
+    assert_eq!(first_job.path, first);
+    persist(
+        Some(engine),
+        &config,
+        &shared,
+        &first_job.path,
+        first_job.ended_at,
+    );
 
-    let saved = apex_store::Store::open(&config.db_path)?.list(apex_store::Filter::default())?;
-    assert_eq!(saved.len(), 1);
-    assert_eq!(saved[0].id, "apex-10000");
-    assert_eq!(saved[0].ended_at, Some(11000));
+    for t in 5..=8 {
+        session.feed(t * 1000, &SceneFrame::new("in_match_hud"), None)?;
+    }
+    for t in 9..12 {
+        session.feed(t * 1000, &summary, None)?;
+    }
+    let second_job = session.feed(12000, &summary, None)?.unwrap();
+    assert_eq!(second_job.path, second);
+    let second_engine = crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(second_job.started_at);
+    persist(
+        Some(second_engine),
+        &config,
+        &shared,
+        &second_job.path,
+        second_job.ended_at,
+    );
+
+    let mut store = apex_store::Store::open(&config.db_path)?;
+    let saved = store.list(apex_store::Filter::default())?;
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].id, "apex-15000");
+    assert_eq!(saved[1].id, "apex-10000");
+    assert_eq!(saved[0].ended_at, Some(19000));
+    assert_eq!(saved[1].ended_at, Some(11000));
+    assert_eq!(
+        store.review("apex-10000")?.unwrap().stats.unwrap().kills,
+        Some(1)
+    );
     let status = &shared.lock().unwrap().status;
-    assert_eq!(status.saved_matches_count, 1);
-    assert_eq!(status.last_saved_match_id.as_deref(), Some("apex-10000"));
+    assert_eq!(status.saved_matches_count, 2);
+    assert_eq!(status.last_saved_match_id.as_deref(), Some("apex-15000"));
     assert_eq!(status.last_live_error, None);
     Ok(())
 }
