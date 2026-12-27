@@ -30,3 +30,7 @@ test("partial OCR excludes unknown damage and kills from averages", () => {
     kd: 10 / 3,
   });
 });
+test("match list groups recognized Chinese legend names", () => {
+  const row = { ...sample[0], game: { ...sample[0].game, legend: "动力小子" } };
+  expect(aggregate([row]).legends).toEqual({ 动力小子: 1 });
+});

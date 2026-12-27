@@ -162,6 +162,28 @@ fn nearby<'a, T>(
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|p| p.1)
 }
+/// Use the same name match for the spatial parser and the fixed center ROI.
+/// Prefer a full name over another squad member with a shared prefix.
+pub fn player_column(boxes: &[OcrBox], hint: &str) -> Option<f32> {
+    let name = hint
+        .split_whitespace()
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if name.is_empty() {
+        return None;
+    }
+    let headers = || boxes.iter().filter(|b| (0.22..0.55).contains(&b.y));
+    headers()
+        .find(|b| b.key() == name)
+        .or_else(|| headers().find(|b| b.key().split_once(']').is_some_and(|(_, s)| s == name)))
+        .or_else(|| {
+            let mut candidates = headers().filter(|b| b.key().contains(&name));
+            let first = candidates.next()?;
+            (name.chars().count() >= 3 && candidates.next().is_none()).then_some(first)
+        })
+        .map(OcrBox::center)
+}
+
 pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) -> SummaryStats {
     if let [b] = boxes
         && b.w == 1.
@@ -288,13 +310,8 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
             .0
     };
     let chosen = local_player_hint
-        .filter(|s| !s.is_empty())
-        .and_then(|s| {
-            boxes
-                .iter()
-                .find(|b| b.y >= 0.22 && b.key().contains(&s.to_ascii_uppercase()))
-        })
-        .map(|b| nearest(b.center()))
+        .and_then(|hint| player_column(boxes, hint))
+        .map(nearest)
         .unwrap_or_else(|| if columns.len() == 3 { 1 } else { nearest(0.5) });
     let card = || {
         boxes
@@ -432,6 +449,12 @@ fn spatial() {
             Some(340)
         );
     }
+    boxes.push(bx(0.61, 0.30, "[TAG] 星 大"));
+    boxes.insert(0, bx(0.06, 0.3, "星大派"));
+    assert_eq!(
+        parse_spatial_summary(&boxes, Some("星大")).damage,
+        Some(500)
+    );
     assert_eq!(
         classify_ocr_screen(&[bx(0., 0., "Lobby")]),
         OcrScreenKind::Lobby

@@ -9,7 +9,7 @@ use apex_vision::{
     geometry::{AspectMode, FrameGeometry, unstretch_gray, unstretch_roi_rgb},
     hud_counter::{self, HudCounterTracker, HudDeltaEvent},
     layout::{self, Pack},
-    minimap, ring,
+    legend, minimap, ring,
     summary_ocr::{self, SummaryStats},
 };
 use image::{
@@ -86,6 +86,9 @@ struct CardVotes {
 #[derive(Default)]
 struct Snapshot {
     votes: CardVotes,
+    legend: Option<&'static str>,
+    pre_rank: Option<String>,
+    named_player: bool,
     summary: SummaryStats,
     lines: Vec<String>,
     elims: Option<i64>,
@@ -118,11 +121,81 @@ impl Snapshot {
         vote!(knocks, None, false);
         vote!(damage, self.live_damage, true);
         full.survival_secs = full.survival_secs.or(local.survival_secs);
+        // A single summary OCR string is not a verified legend.
+        full.legend = None;
         self.summary.merge_from(&full);
     }
 }
 
 type Shared = Arc<Mutex<Snapshot>>;
+
+#[derive(Default)]
+struct PlayerIdentity {
+    picks: legend::Consensus,
+    gameplay: legend::Consensus,
+    hud_locked: bool,
+    seen_hud: bool,
+    last_name: Option<String>,
+    last_rank: Option<String>,
+    last_pick: Option<&'static str>,
+}
+impl PlayerIdentity {
+    /// Returns true for a squad selection frame, which contains no results.
+    fn observe(
+        &mut self,
+        t: i64,
+        img: &RgbImage,
+        g: FrameGeometry,
+        ocr: &dyn summary_ocr::OcrBackend,
+        hint: &mut Option<String>,
+        data: &Shared,
+    ) -> bool {
+        if self.hud_locked {
+            return false;
+        }
+        let hud = legend::hud_portrait(img, g).or_else(|| legend::abilities(img, g));
+        self.seen_hud |= hud.is_some();
+        if let Some(name) = self.gameplay.observe(t, hud) {
+            // A confirmed gameplay face or ability supersedes an earlier hover.
+            data.lock().unwrap().legend = Some(name);
+            self.hud_locked = true;
+        }
+        if self.seen_hud {
+            return false;
+        }
+        let Some(row) = legend::self_row(img, g) else {
+            return false;
+        };
+        if hint.is_none()
+            && let Some(name) = row.username(img, ocr)
+        {
+            if self.last_name.as_ref() == Some(&name) {
+                *hint = Some(name);
+                data.lock().unwrap().named_player = true;
+            } else {
+                self.last_name = Some(name);
+            }
+        }
+        if let Some(tier) = row.rank(img) {
+            if self.last_rank.as_ref() == Some(&tier) {
+                data.lock().unwrap().pre_rank = Some(tier);
+            } else {
+                self.last_rank = Some(tier);
+            }
+        }
+        // A large name can be the teammate's pick. Only corroborate a
+        // previously visible local face if it disappeared in the animation.
+        let pick = row.legend.or_else(|| {
+            self.last_pick
+                .filter(|&p| legend::heading(img, ocr) == Some(p))
+        });
+        self.last_pick = row.legend;
+        if let Some(name) = self.picks.observe(t, pick) {
+            data.lock().unwrap().legend = Some(name);
+        }
+        true
+    }
+}
 
 const TAIL_CAPACITY: usize = 92;
 #[derive(Default)]
@@ -411,7 +484,11 @@ impl Snapshot {
         let mut c = Counts {
             map_scans: self.map_scans,
             map: self.map.as_ref().map(|m| m.0.clone()),
-            rank_tier: self.summary.rank_tier.clone(),
+            rank_tier: self
+                .summary
+                .rank_tier
+                .clone()
+                .or_else(|| self.pre_rank.clone()),
             rank_points: self.summary.rank_points,
             participations: self
                 .summary
@@ -971,6 +1048,8 @@ impl LiveMatchAnalyzer {
                 .map_err(|_| anyhow::anyhow!("live analyzer panicked"))?;
         }
         let mut s = std::mem::take(&mut *self.state.lock().unwrap());
+        s.summary.legend = s.legend.map(str::to_owned);
+        s.summary.rank_tier = s.summary.rank_tier.or(s.pre_rank.take());
         let lines = std::mem::take(&mut s.lines);
         Ok(ReplaySnapshot {
             lines,
@@ -1041,6 +1120,8 @@ impl LiveMatchAnalyzer {
             let mut next_full = 0;
             let mut rp = RpPlateau::default();
             let mut was_post = false;
+            let mut hint = hint.filter(|s| !s.is_empty());
+            let mut identity = PlayerIdentity::default();
             for (t, source, post, spec, geometry) in ocr_rx {
                 let normalized;
                 let img = if geometry.horizontal_stretch_factor == 1.0 {
@@ -1062,6 +1143,13 @@ impl LiveMatchAnalyzer {
                 // Detect the three large white glyphs of 排名第 before reading digits.
                 let recap =
                     source.width() * 9 == source.height() * 16 && source.height() >= 720 && tab(30);
+                if !post
+                    && !spec
+                    && !recap
+                    && identity.observe(t, &source, geometry, &ocr, &mut hint, &data)
+                {
+                    continue;
+                }
                 if recap && let Some(place) = elimination_place(img, &ocr) {
                     data.lock().unwrap().summary.placement = Some(place);
                 }
@@ -1091,7 +1179,9 @@ impl LiveMatchAnalyzer {
                 let force_full = post && !was_post || recap;
                 was_post = post;
                 if !force_full && t < next_full {
-                    if let Some(shape) = shape.clone() {
+                    if hint.is_none()
+                        && let Some(shape) = shape.clone()
+                    {
                         data.lock().unwrap().merge_card(
                             SummaryStats::default(),
                             SummaryStats::default(),
@@ -1129,13 +1219,10 @@ impl LiveMatchAnalyzer {
                 let mut template = SummaryStats::default();
                 if post
                     && (shape.is_some() || matches!(&kind, summary_ocr::OcrScreenKind::Summary))
-                    && !hint.as_deref().filter(|h| !h.is_empty()).is_some_and(|h| {
-                        boxes.iter().any(|b| {
-                            b.y >= 0.22
-                                && !(0.37..0.63).contains(&b.x)
-                                && b.text.to_lowercase().contains(&h.to_lowercase())
-                        })
-                    })
+                    && !hint
+                        .as_deref()
+                        .and_then(|h| summary_ocr::player_column(&boxes, h))
+                        .is_some_and(|x| !(0.37..0.63).contains(&x))
                 {
                     parsed.get_or_insert_with(Default::default);
                     template = shape.unwrap_or_default();
@@ -1287,6 +1374,7 @@ impl LiveMatchAnalyzer {
                     && matches!(aspect_mode, AspectMode::Auto | AspectMode::Native)
                     && votes.confirmed().unwrap_or(1.) == 1.
                     && let Some(shape) = apex_vision::digit_template::player_card(&img)
+                    && !data.lock().unwrap().named_player
                 {
                     // Sub-second cards can disappear entirely between OCR samples.
                     // Reuse frames already submitted for events. Never enqueue full
@@ -2023,4 +2111,43 @@ fn ranked_panel_prefers_enlarged_digits_over_repeated_full_frame_errors() {
         ),
         (Some("白金 III"), Some(683), Some(207))
     );
+}
+
+#[test]
+fn confirmed_legend_and_rank_reach_desktop_query() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = tmp.path().join("review.sqlite");
+    for (id, post) in [(1000, None), (2000, Some("钻石 III"))] {
+        let engine = LiveMatchAnalyzer::spawn(id, summary_ocr::Templates, Vec::new);
+        let mut votes = legend::Consensus::default();
+        {
+            let mut state = engine.state.lock().unwrap();
+            state.pre_rank = Some("钻石 IV".into());
+            state.legend = votes.observe(0, Some("动力小子"));
+            assert!(!state.counts().summary);
+            assert!(state.legend.is_none());
+            state.legend = votes.observe(1000, Some("动力小子"));
+            state.merge_card(
+                SummaryStats {
+                    rank_tier: post.map(str::to_string),
+                    legend: Some("other".into()),
+                    ..Default::default()
+                },
+                Default::default(),
+                Default::default(),
+            );
+        }
+        let result = engine.finish(Path::new("match.mp4"), &db, id + 10000)?;
+        assert_eq!(
+            result.stats.unwrap().rank_tier.as_deref(),
+            post.or(Some("钻石 IV"))
+        );
+    }
+    let rows = Store::open(db)?.list(apex_store::Filter {
+        legend: Some("动力小子"),
+        ..Default::default()
+    })?;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r.legend == "动力小子"));
+    Ok(())
 }

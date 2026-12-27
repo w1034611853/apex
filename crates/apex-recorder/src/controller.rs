@@ -447,7 +447,7 @@ fn record(c: &RecorderConfig, s: &Shared) -> Result<()> {
 }
 #[cfg(windows)]
 fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
-    use apex_events::{cv::Image, layout::Layout};
+    use apex_events::cv::Image;
     use replayed_capture::wgc::{apex_window, scene_bgr};
     let auto = c.mode == RecordingMode::PerMatch;
     let (target, pid) = loop {
@@ -521,16 +521,13 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
     }));
 
     let matcher = session.take_matcher();
+    let aspect_mode = c.aspect_mode;
     let (tx, rx) = std::sync::mpsc::channel();
     let consumer = thread::spawn(move || -> Result<()> {
         loop {
             match samples.sample() {
                 Ok(Some((t, img))) => {
-                    let scene = matcher.classify_frame(
-                        &img,
-                        Layout::from_ratio(img.width as f64 / img.height as f64),
-                        false,
-                    )?;
+                    let scene = crate::session::classify(&matcher, img, aspect_mode)?;
                     if tx.send((t, scene)).is_err() {
                         break;
                     }

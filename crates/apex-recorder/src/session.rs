@@ -12,6 +12,46 @@ pub(crate) fn bundled_matcher() -> Result<SceneMatcher> {
     SceneMatcher::new(None)
 }
 
+pub(crate) fn check_select(
+    scene: &mut SceneFrame,
+    rgb: &image::RgbImage,
+    mode: apex_vision::geometry::AspectMode,
+) {
+    use apex_vision::{geometry::FrameGeometry, legend};
+    if matches!(scene.kind, "other" | "pre_match")
+        && !scene.blank
+        && !scene.match_context
+        // The ability slots have a similar outline. Require a recognizable
+        // portrait in the same row as the amber name to start recording.
+        && legend::self_row(rgb, FrameGeometry::new(rgb.width(), rgb.height(), mode))
+            .is_some_and(|row| row.legend.is_some())
+    {
+        *scene = SceneFrame::legend_select();
+    }
+}
+pub(crate) fn classify(
+    matcher: &SceneMatcher,
+    mut frame: Image<u8>,
+    mode: apex_vision::geometry::AspectMode,
+) -> Result<SceneFrame> {
+    let mut scene = matcher.classify_frame(
+        &frame,
+        Layout::from_ratio(frame.width as f64 / frame.height as f64),
+        false,
+    )?;
+    if frame.channels == 3 && matches!(scene.kind, "other" | "pre_match") && !scene.blank {
+        for px in frame.data.chunks_exact_mut(3) {
+            px.swap(0, 2)
+        }
+        if let Some(rgb) =
+            image::RgbImage::from_raw(frame.width as u32, frame.height as u32, frame.data)
+        {
+            check_select(&mut scene, &rgb, mode);
+        }
+    }
+    Ok(scene)
+}
+
 pub trait CaptureBackend {
     /// Return a downscaled BGR or grayscale sample. Drop stale samples under load.
     fn sample(&mut self) -> Result<Option<(u64, Image<u8>)>>;
@@ -69,7 +109,11 @@ impl<S: RecordingSink> Session<S> {
     fn build(sink: S, epoch_ms: i64, queue: Option<Queue>) -> Result<Self> {
         Ok(Self {
             sink,
-            tracker: MatchTracker::new(1.)?,
+            tracker: if queue.is_none() {
+                MatchTracker::new(1.)?.confirm_next_opening()
+            } else {
+                MatchTracker::new(1.)?
+            },
             matcher: Some(bundled_matcher()?),
             state: State::Idle,
             last: None,
@@ -111,15 +155,13 @@ impl<S: RecordingSink> Session<S> {
         if !self.due(t) {
             return Ok(None);
         }
-        let scene = self
-            .matcher
-            .as_ref()
-            .context("scene matcher moved to worker")?
-            .classify_frame(
-                &frame,
-                Layout::from_ratio(frame.width as f64 / frame.height as f64),
-                false,
-            )?;
+        let scene = classify(
+            self.matcher
+                .as_ref()
+                .context("scene matcher moved to worker")?,
+            frame,
+            apex_vision::geometry::AspectMode::Auto,
+        )?;
         self.feed(t, &scene, None)
     }
     fn due(&self, t: u64) -> bool {
@@ -219,4 +261,32 @@ impl<S> Drop for Session<S> {
             q.busy(false)
         }
     }
+}
+
+#[test]
+fn live_select_rollover_isolates_recordings_and_markers() -> Result<()> {
+    let mut s = Session::build(FileSink(["a".into(), "b".into()].into()), 100000, None)?;
+    let select = SceneFrame::legend_select();
+    s.feed(0, &select, None)?;
+    assert_eq!(s.state(), State::InMatch);
+    s.feed(20000, &SceneFrame::new("in_match_hud"), None)?;
+    s.bookmark(21000)?;
+    let mut summary = SceneFrame::new("summary");
+    summary.match_context = true;
+    s.feed(70000, &summary, Some("card".into()))?;
+    s.feed(71000, &SceneFrame::new("other"), None)?;
+    for t in [72000, 73000] {
+        assert!(s.feed(t, &select, None)?.is_none());
+    }
+    let first = s.feed(74000, &select, None)?.unwrap();
+    assert_eq!(first.ended_at, 170000);
+    assert_eq!(first.summary, Some("card".into()));
+    assert_eq!(first.bookmarks, [21000]);
+    assert_eq!(s.state(), State::InMatch);
+    let second = s.finish(90000)?.unwrap();
+    assert_eq!(second.started_at, 172000);
+    assert_ne!(first.path, second.path);
+    assert_eq!(second.summary, None);
+    assert!(second.bookmarks.is_empty());
+    Ok(())
 }

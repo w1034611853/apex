@@ -22,3 +22,11 @@ video decoding, capture, desktop integration and other games. Rights in the
 underlying Apex Legends imagery remain with their respective owners.
 
 Cargo.lock pins dependencies. FFmpeg and Tesseract are separately installed programs.
+
+## Legend recognition
+
+The numeric features in `crates/apex-vision/src/legend_features.rs` were
+computed offline from the square portraits and tactical and ultimate icons
+linked from the [Apex Legends Wiki roster](https://apexlegends.wiki.gg/wiki/Legend)
+and its individual legend pages. The original game art belongs to its respective
+owners. The build neither downloads nor packages those source files.

@@ -233,11 +233,12 @@ fn simulate(req: SimulateRequest, packs: Vec<PathBuf>) -> Result<SimulationRepor
             for px in thumb.chunks_exact_mut(3) {
                 px.swap(0, 2)
             }
-            let frame = matcher.classify_frame(
+            let mut frame = matcher.classify_frame(
                 &Image::new(640, 360, 3, thumb)?,
                 Layout::from_ratio(img.width() as f64 / img.height() as f64),
                 false,
             )?;
+            crate::session::check_select(&mut frame, &img, apex_vision::geometry::AspectMode::Auto);
             scene = frame.kind;
             if scene == "lobby" {
                 lobby_at.get_or_insert(t);

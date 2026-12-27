@@ -76,16 +76,17 @@ impl RecordingSink for NativeSink {
             anyhow::ensure!(*p == path, "overlapping recordings");
         } else {
             *active = Some((path, Recording::default()));
-            let mut a = self.analysis.borrow_mut();
-            a.active = Some(LiveMatchAnalyzer::new(
-                self.epoch + t as i64,
-                self.aspect_mode,
-            ));
-            a.ranked = None;
-            a.origin = None;
-            a.next = 0;
-            a.next_tail = 0;
-            a.post = false;
+            // finish and start can be delivered in the same scene update.
+            // Keep the previous analyzer available to persist, reset all clocks.
+            let mut slot = self.analysis.borrow_mut();
+            *slot = AnalysisSlot {
+                completed: slot.completed.take(),
+                active: Some(LiveMatchAnalyzer::new(
+                    self.epoch + t as i64,
+                    self.aspect_mode,
+                )),
+                ..Default::default()
+            };
         }
         Ok(())
     }

@@ -18,6 +18,7 @@ pub struct MatchTracker {
     last: Option<f64>,
     active: Option<f64>,
     pending: Option<f64>,
+    selecting: bool,
     pre_last: Option<f64>,
     pre_active_first: Option<f64>,
     confirm_next_opening: bool,
@@ -45,6 +46,7 @@ impl MatchTracker {
             last: None,
             active: None,
             pending: None,
+            selecting: false,
             pre_last: None,
             pre_active_first: None,
             confirm_next_opening: false,
@@ -88,6 +90,7 @@ impl MatchTracker {
         self.event("match_start", t, reason);
     }
     fn end(&mut self, t: f64, reason: &str) {
+        self.selecting = false;
         if let Some(start) = self.active.take() {
             if t > start {
                 self.matches.push(Match { start, end: t });
@@ -152,13 +155,18 @@ impl MatchTracker {
         }
         match scene.kind {
             "pre_match" => {
+                let select = scene.scores.get("legend_select") == Some(&1.);
                 let first = *self.pre_active_first.get_or_insert(t);
-                if self.active.is_none() || !self.confirm_next_opening || t - first >= 2. {
+                // Repeated picks, gaps during animation and the loading footer all
+                // belong to this opening until gameplay has actually appeared.
+                if self.selecting && self.end_pending.is_none() {
+                    self.pre_last = Some(t);
+                } else if self.active.is_none() || !self.confirm_next_opening || t - first >= 2. {
                     let new = self.pre_last.is_none_or(|v| t - v >= 10.);
                     self.pre_last = Some(t);
                     self.recover_initial = false;
                     self.opening_hint = None;
-                    if new && self.pending.is_none() {
+                    if (new || select && self.end_pending.is_some()) && self.pending.is_none() {
                         let boundary = if self.active.is_some() { first } else { t };
                         if self.end_pending.is_some() {
                             self.settle();
@@ -166,7 +174,15 @@ impl MatchTracker {
                             self.end(boundary, "next_match");
                         }
                         self.pending = Some(boundary);
-                        self.event("match_pending", boundary, "pre_match");
+                        if !select {
+                            self.event("match_pending", boundary, "pre_match");
+                        }
+                    }
+                    if select {
+                        if let Some(start) = self.pending.take() {
+                            self.start(start, "legend_select");
+                            self.selecting = true;
+                        }
                     }
                 }
             }
@@ -189,6 +205,7 @@ impl MatchTracker {
                 self.end_pending_left = false;
             }
             "in_match_hud" => {
+                self.selecting = false;
                 self.end_pending = None;
                 self.end_pending_left = false;
                 if let Some(start) = self.pending.take() {
@@ -278,4 +295,53 @@ fn replay_ignores_an_isolated_next_match_frame() {
             .unwrap();
     }
     assert_eq!(tracker.matches, [Match { start: 0., end: 3. }]);
+}
+
+#[test]
+fn select_starts_once_and_requeue_keeps_the_split_guard() {
+    let mut tracker = MatchTracker::new(1.).unwrap().confirm_next_opening();
+    let select = SceneFrame::legend_select();
+    let hud = SceneFrame::new("in_match_hud");
+    let first = tracker.feed(0., &select).unwrap();
+    assert_eq!(first[0].r#type, "match_start");
+    for t in 15..=20 {
+        assert!(tracker
+            .feed(t as f64, &SceneFrame::new("pre_match"))
+            .unwrap()
+            .is_empty());
+    }
+    tracker.feed(21., &hud).unwrap();
+    tracker.feed(50., &select).unwrap();
+    tracker.feed(51., &hud).unwrap();
+    assert!(tracker.matches.is_empty());
+    let mut summary = SceneFrame::new("summary");
+    summary.match_context = true;
+    tracker.feed(90., &summary).unwrap();
+    tracker.feed(91., &SceneFrame::new("other")).unwrap();
+    for t in 92..=93 {
+        assert!(tracker.feed(t as f64, &select).unwrap().is_empty())
+    }
+    let events = tracker.feed(94., &select).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| (e.r#type.as_str(), e.t))
+            .collect::<Vec<_>>(),
+        [("match_end", 90.), ("match_start", 92.)]
+    );
+    tracker.feed(120., &hud).unwrap();
+    tracker.finish(150.).unwrap();
+    assert_eq!(
+        tracker.matches,
+        [
+            Match {
+                start: 0.,
+                end: 90.
+            },
+            Match {
+                start: 92.,
+                end: 150.
+            }
+        ]
+    );
 }

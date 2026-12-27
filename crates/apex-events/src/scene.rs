@@ -23,6 +23,12 @@ impl SceneFrame {
                 .iter()
                 .any(|k| self.scores.get(*k).is_some_and(|&v| v >= CHEVRON_MIN))
     }
+    /// Stronger than the loading footer alone. Supplied by the RGB squad detector.
+    pub fn legend_select() -> Self {
+        let mut frame = Self::new("pre_match");
+        frame.scores.insert("legend_select".into(), 1.);
+        frame
+    }
     pub fn new(kind: &'static str) -> Self {
         Self {
             kind,
