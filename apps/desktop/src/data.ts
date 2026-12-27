@@ -161,3 +161,13 @@ export const heat = async (
         ])
         .filter((p) => kindFilter === "all" || p.kind === kindFilter)
         .map((p) => ({ ...p, count: 1 }));
+const mapImages = new Map<string, string>();
+export async function getMapImage(mapName: string) {
+  const cached = mapImages.get(mapName);
+  if (cached !== undefined) return cached;
+  if (!desktop) return "";
+  const mapDataUrl =
+    (await invoke<string | null>("get_map_image", { mapName })) ?? "";
+  mapImages.set(mapName, mapDataUrl);
+  return mapDataUrl;
+}

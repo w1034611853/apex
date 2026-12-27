@@ -53,6 +53,25 @@ pub(super) fn line(out: &mut Vec<OcrBox>, words: Vec<OcrBox>) {
         }
     }
 }
+fn rejoin_split_words(boxes: &[OcrBox]) -> Vec<OcrBox> {
+    let mut rows: Vec<Vec<OcrBox>> = vec![];
+    for b in boxes {
+        if let Some(row) = rows.iter_mut().find(|row| {
+            row.first()
+                .is_some_and(|first| (first.y - b.y).abs() < 0.016)
+        }) {
+            row.push(b.clone());
+        } else {
+            rows.push(vec![b.clone()]);
+        }
+    }
+    let mut out = vec![];
+    for mut row in rows {
+        row.sort_by(|a, b| a.x.total_cmp(&b.x));
+        line(&mut out, row);
+    }
+    out
+}
 pub(super) fn tsv(raw: &str, size: (u32, u32)) -> Vec<OcrBox> {
     let mut rows = std::collections::BTreeMap::new();
     for row in raw.lines() {
@@ -122,6 +141,8 @@ fn change_slot(b: &OcrBox) -> bool {
     (0.425..0.49).contains(&b.x) && (0.18..0.225).contains(&b.y)
 }
 pub fn ranked_progress(boxes: &[OcrBox]) -> bool {
+    let joined = rejoin_split_words(boxes);
+    let boxes = joined.as_slice();
     boxes
         .iter()
         .any(|b| has(&b.key(), &["排位点数", "排位點數"]))
@@ -181,6 +202,46 @@ fn nearby<'a, T>(
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|p| p.1)
+}
+fn signed_rp(text: &str) -> Option<i64> {
+    let start = text.find(['+', '-', '−', '＋', '－'])?;
+    semantic(&format!("{}RP", &text[start..])).rp_delta
+}
+fn nearby_signed_rp<'a>(label: &OcrBox, items: impl Iterator<Item = &'a OcrBox>) -> Option<i64> {
+    let mut candidates: Vec<_> = items
+        .filter(|v| {
+            let dx = v.x - label.x;
+            let dy = v.y - label.y;
+            (dy.abs() < 0.035 && dx >= 0. && dx <= label.w + 0.36)
+                || ((0.0..=0.14).contains(&dy) && dx.abs() < 0.12)
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
+    let mut rows: Vec<Vec<&OcrBox>> = vec![];
+    for candidate in candidates {
+        if let Some(row) = rows.iter_mut().find(|row| {
+            row.first()
+                .is_some_and(|first| (first.y - candidate.y).abs() < 0.016)
+        }) {
+            row.push(candidate);
+        } else {
+            rows.push(vec![candidate]);
+        }
+    }
+    rows.sort_by(|a, b| {
+        (a[0].y - label.y)
+            .abs()
+            .total_cmp(&(b[0].y - label.y).abs())
+    });
+    rows.into_iter().find_map(|mut row| {
+        row.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let text = row
+            .iter()
+            .map(|v| v.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        signed_rp(&text)
+    })
 }
 /// Use the same name match for the spatial parser and the fixed center ROI.
 /// Prefer a full name over another squad member with a shared prefix.
@@ -272,6 +333,8 @@ pub fn summary_player_name(boxes: &[OcrBox], hint: &str) -> Option<String> {
 }
 
 pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) -> SummaryStats {
+    let joined = rejoin_split_words(boxes);
+    let boxes = joined.as_slice();
     if classify_ocr_screen(boxes) == OcrScreenKind::PreMatch {
         return SummaryStats::default();
     }
@@ -328,7 +391,7 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
             stats.rp_delta = boxes
                 .iter()
                 .filter(|b| change_slot(b))
-                .find_map(|b| semantic(&format!("{}RP", b.key())).rp_delta);
+                .find_map(|b| nearby_signed_rp(b, boxes.iter()));
             stats.rank_tier = boxes
                 .iter()
                 .filter(|b| b.x < 0.50)
@@ -365,12 +428,10 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
                     ],
                 );
             if final_change {
-                stats.rp_delta = parsed.rp_delta.or(stats.rp_delta).or_else(|| {
-                    nearby(b, boxes.iter().filter(eligible), |v| {
-                        let start = v.find(['+', '-', '−', '＋', '－'])?;
-                        semantic(&format!("{}RP", &v[start..])).rp_delta
-                    })
-                });
+                stats.rp_delta = parsed
+                    .rp_delta
+                    .or(stats.rp_delta)
+                    .or_else(|| nearby_signed_rp(b, boxes.iter().filter(eligible)));
             }
             if stats.rank_points.is_none() && tier_anchor {
                 stats.rank_points = parsed.rank_points.or_else(|| {
@@ -589,6 +650,75 @@ fn spatial() {
         (r.rank_tier.as_deref(), r.rank_points, r.rp_delta),
         (Some("Diamond II"), Some(12345), Some(-45))
     );
+}
+
+#[test]
+fn windows_ocr_split_ranked_tokens_keep_final_rp_delta() {
+    fn row(x: f32, y: f32, step: f32, w: f32, texts: &[&str]) -> Vec<OcrBox> {
+        texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| OcrBox {
+                text: (*text).into(),
+                x: x + i as f32 * step,
+                y,
+                w,
+                h: 0.02,
+            })
+            .collect()
+    }
+    let mut progress = row(0.35, 0.15, 0.01, 0.008, &["排", "位", "点", "数"]);
+    progress.extend(row(0.44, 0.20, 0.026, 0.005, &["+", "2", "1", "5"]));
+    progress.extend(row(
+        0.10,
+        0.25,
+        0.012,
+        0.009,
+        &["参", "赛", "花", "费", "-", "4", "8"],
+    ));
+    progress.extend(row(
+        0.10,
+        0.30,
+        0.012,
+        0.009,
+        &["击", "杀", "上", "限", "-", "8"],
+    ));
+    progress.extend(row(
+        0.44,
+        0.277,
+        0.01,
+        0.008,
+        &["1", "2", "4", "5", "0", "R", "P"],
+    ));
+    assert!(ranked_progress(&progress));
+    assert_eq!(parse_spatial_summary(&progress, None).rp_delta, Some(215));
+
+    let mut breakdown = row(
+        0.10,
+        0.20,
+        0.012,
+        0.009,
+        &["参", "赛", "花", "费", "-", "4", "8"],
+    );
+    breakdown.extend(row(
+        0.10,
+        0.30,
+        0.012,
+        0.009,
+        &["击", "杀", "上", "限", "-", "8"],
+    ));
+    breakdown.extend(row(
+        0.10,
+        0.50,
+        0.012,
+        0.009,
+        &["排", "位", "分", "变", "化"],
+    ));
+    breakdown.extend(row(0.30, 0.50, 0.026, 0.005, &["+", "2", "1", "5"]));
+    let stats = parse_spatial_summary(&breakdown, None);
+    assert_eq!(stats.rp_delta, Some(215));
+    assert_ne!(stats.rp_delta, Some(-48));
+    assert_ne!(stats.rp_delta, Some(-8));
 }
 
 #[test]

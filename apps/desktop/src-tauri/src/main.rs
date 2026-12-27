@@ -103,6 +103,42 @@ fn get_match_review(app: AppHandle, match_id: String) -> Result<Review> {
         Ok(r)
     })
 }
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let value = (u32::from(chunk[0]) << 16)
+            | (u32::from(chunk.get(1).copied().unwrap_or(0)) << 8)
+            | u32::from(chunk.get(2).copied().unwrap_or(0));
+        for shift in [18, 12, 6, 0] {
+            encoded.push(char::from(ALPHABET[((value >> shift) & 63) as usize]));
+        }
+        let padding = 3 - chunk.len();
+        encoded.truncate(encoded.len() - padding);
+        for _ in 0..padding {
+            encoded.push('=');
+        }
+    }
+    encoded
+}
+#[tauri::command]
+fn get_map_image(map_name: String) -> Option<String> {
+    apex_pipeline::embedded_map_jpeg(&map_name)
+        .map(|jpeg| format!("data:image/jpeg;base64,{}", base64(jpeg)))
+}
+#[test]
+fn map_image_data_url_uses_standard_base64() {
+    assert_eq!(base64(b""), "");
+    assert_eq!(base64(b"f"), "Zg==");
+    assert_eq!(base64(b"fo"), "Zm8=");
+    assert_eq!(base64(b"foo"), "Zm9v");
+    assert!(
+        get_map_image("世界尽头".into())
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,/9j/")
+    );
+}
 #[tauri::command]
 fn get_heatmap(
     app: AppHandle,
@@ -324,6 +360,7 @@ fn main() {
             list_matches,
             get_stats_overview,
             get_match_review,
+            get_map_image,
             get_heatmap,
             list_accounts,
             delete_account,

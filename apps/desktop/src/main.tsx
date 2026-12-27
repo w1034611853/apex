@@ -52,6 +52,7 @@ import {
   renameAccount,
   review,
   heat,
+  getMapImage,
   position,
   seek,
   Row,
@@ -300,22 +301,38 @@ function trackSegments(points: Review["track_points"]) {
   }
   return segments;
 }
+export function MapBackdrop({ mapDataUrl }: { mapDataUrl: string }) {
+  return (
+    <image
+      href={mapDataUrl}
+      xlinkHref={mapDataUrl}
+      x={0}
+      y={0}
+      width={1000}
+      height={1000}
+      preserveAspectRatio="none"
+      opacity={0.88}
+    />
+  );
+}
 function Grid({ name, children }: { name: string; children: ReactNode }) {
   const key = mapKeys[name];
+  const [mapDataUrl, setMapDataUrl] = useState("");
+  useEffect(() => {
+    let live = true;
+    setMapDataUrl("");
+    if (key)
+      getMapImage(name)
+        .then((url) => live && setMapDataUrl(url))
+        .catch(fail);
+    return () => {
+      live = false;
+    };
+  }, [name, key]);
   return (
     <div className="grid" style={{ overflow: "hidden" }}>
       <svg viewBox="0 0 1000 1000" style={{ overflow: "hidden" }}>
-        {desktop && key && (
-          <image
-            href={`apexmedia://localhost/map/${key}.jpg`}
-            x={0}
-            y={0}
-            width={1000}
-            height={1000}
-            opacity={0.85}
-            preserveAspectRatio="none"
-          />
-        )}
+        {mapDataUrl && <MapBackdrop mapDataUrl={mapDataUrl} />}
         {Array.from({ length: 10 }, (_, i) => (
           <text key={i} x={40 + i * 100} y={32} fill="#79899c" fontSize={22}>
             {String.fromCharCode(65 + i)}
@@ -1782,28 +1799,30 @@ function App() {
     </Layout>
   );
 }
-createRoot(document.getElementById("root")!).render(
-  <ConfigProvider
-    theme={{
-      algorithm: theme.darkAlgorithm,
-      token: {
-        colorPrimary: "#DA292A",
-        colorBgLayout: "#0c0e13",
-        colorBgContainer: "#161a22",
-        colorBorderSecondary: "#282f3a",
-        borderRadius: 8,
-      },
-      components: {
-        Layout: { siderBg: "#11141b" },
-        Menu: {
-          itemBg: "transparent",
-          itemSelectedBg: "#361d24",
-          itemSelectedColor: "#ff6868",
-          itemHeight: 46,
+if (typeof document !== "undefined") {
+  createRoot(document.getElementById("root")!).render(
+    <ConfigProvider
+      theme={{
+        algorithm: theme.darkAlgorithm,
+        token: {
+          colorPrimary: "#DA292A",
+          colorBgLayout: "#0c0e13",
+          colorBgContainer: "#161a22",
+          colorBorderSecondary: "#282f3a",
+          borderRadius: 8,
         },
-      },
-    }}
-  >
-    <App />
-  </ConfigProvider>,
-);
+        components: {
+          Layout: { siderBg: "#11141b" },
+          Menu: {
+            itemBg: "transparent",
+            itemSelectedBg: "#361d24",
+            itemSelectedColor: "#ff6868",
+            itemHeight: 46,
+          },
+        },
+      }}
+    >
+      <App />
+    </ConfigProvider>,
+  );
+}

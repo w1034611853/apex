@@ -275,6 +275,7 @@ fn localized_fields() {
         ("damage", "Damage 1,203", 1203),
         ("survival_time", "存活时间 12：34", 754),
         ("rp_delta", "排位分 −42 RP", -42),
+        ("rp_delta", "+ 2 1 5 RP", 215),
         ("kills", "Kills 5", 5),
     ] {
         assert_eq!(parse_value(key, text), Some(n), "{text}");
@@ -613,22 +614,33 @@ fn semantic(raw: &str) -> SummaryStats {
             .find(|v| rest.starts_with(v))
             .map_or_else(||tier.to_owned(),|v|format!("{tier} {v}"))
     });
-    static ENTRY_COST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    static SUBROW_RP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"(?i)(?:entrycost|入场费|入場費|门票|門票|参赛花费|參賽花費|参赛费用|參賽費用)[:：]?[+-][0-9]+(?:RP|排位分|積分|积分|点数|點數)?",
+            r"(?i)(?:entrycost|入场费|入場費|门票|門票|参赛花费|參賽花費|参赛费用|參賽費用|击杀上限(?:调整)?|擊殺上限(?:調整)?|排名)[:：]?[+-][0-9]+(?:RP|排位分|積分|积分|点数|點數)?",
         )
         .unwrap()
     });
-    let ranked_text = ENTRY_COST.replace_all(&text, "");
+    let ranked_text = SUBROW_RP.replace_all(&text, "");
+    static FINAL_RP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)(?:赢得的排位点数|贏得的排位點數|失去的排位点数|失去的排位點數|排位分变化|排位分變化|RANKEDPOINTS|TOTALRPCHANGE):?([+-][0-9]+)(?:RP|排位分|積分|积分|点数|點數)?",
+        )
+        .unwrap()
+    });
     static SIGNED_RP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r"(?i)(?:([+-][0-9]+)(?:RP|排位分|積分|积分|点数|點數)|(?:RP|排位分|積分|积分|点数|點數):?([+-][0-9]+))",
         )
         .unwrap()
     });
-    let rp_delta = SIGNED_RP
+    let rp_delta = FINAL_RP
         .captures(&ranked_text)
-        .and_then(|m| num(m.get(1).or(m.get(2)).map(|v| v.as_str())))
+        .and_then(|m| num(m.get(1).map(|v| v.as_str())))
+        .or_else(|| {
+            SIGNED_RP
+                .captures(&ranked_text)
+                .and_then(|m| num(m.get(1).or(m.get(2)).map(|v| v.as_str())))
+        })
         .filter(|v| (-150..=1000).contains(v));
     // A signed entry fee or bonus must never become the unsigned RP balance.
     static SIGNED: std::sync::LazyLock<regex::Regex> =
@@ -852,5 +864,14 @@ fn division_local_and_implausible_total_rp_are_rejected() {
     assert_eq!(
         semantic("参赛花费 -48 RP 赢得的排位点数 +207 RP").rp_delta,
         Some(207)
+    );
+    assert_eq!(
+        semantic("参 赛 花 费 - 4 8 RP 击 杀 上 限 - 8 RP 赢 得 的 排 位 点 数 + 2 1 5 RP")
+            .rp_delta,
+        Some(215)
+    );
+    assert_eq!(
+        semantic("参赛花费 -48 RP 击杀上限 -8 RP 排名 +10 RP").rp_delta,
+        None
     );
 }
