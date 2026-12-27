@@ -56,6 +56,9 @@ impl NativeSink {
     pub(crate) fn stop_ranked(&self) {
         self.analysis.borrow_mut().ranked = None;
     }
+    pub(crate) fn ranked_watching(&self) -> bool {
+        self.analysis.borrow().ranked.is_some()
+    }
     pub fn new(dir: PathBuf, epoch: i64, aspect_mode: AspectMode) -> Self {
         Self {
             dir,
@@ -328,6 +331,9 @@ impl LiveCapture {
     }
     pub(crate) fn counts(&self) -> Option<Counts> {
         self.sink.analysis.borrow().active.as_ref()?.counts()
+    }
+    pub(crate) fn ranked_watching(&self) -> bool {
+        self.sink.ranked_watching()
     }
     pub fn metrics(&mut self) -> Option<(f32, u64)> {
         let elapsed = self.measured.elapsed();

@@ -69,6 +69,32 @@ pub struct QueueStatus {
 pub struct RecorderStatus {
     pub rank_tier: Option<String>,
     pub rank_points: Option<i64>,
+    #[serde(default)]
+    pub live_player_name: Option<String>,
+    #[serde(default)]
+    pub live_legend: Option<String>,
+    #[serde(default)]
+    pub live_rank_tier: Option<String>,
+    #[serde(default)]
+    pub live_map_name: Option<String>,
+    #[serde(default)]
+    pub live_rings_count: u32,
+    #[serde(default)]
+    pub live_match_elapsed_secs: u64,
+    #[serde(default)]
+    pub live_summary_captured: bool,
+    #[serde(default)]
+    pub live_ranked_captured: bool,
+    #[serde(default)]
+    pub live_ranked_watching: bool,
+    #[serde(default)]
+    pub live_placement: Option<i64>,
+    #[serde(default)]
+    pub live_rp_delta: Option<i64>,
+    #[serde(default)]
+    pub overlay_notice: Option<String>,
+    #[serde(default)]
+    pub overlay_hint: Option<String>,
     pub live_kills: i64,
     pub live_knocks: i64,
     pub live_assists: i64,
@@ -112,6 +138,63 @@ impl RecorderStatus {
             title: title.into(),
             detail,
         });
+    }
+    pub fn refresh_overlay_prompts(&mut self) {
+        self.overlay_hint = if self.live_ranked_watching && !self.live_ranked_captured {
+            Some("💡 切到「排位」页停留 1 秒，自动记录加减分".into())
+        } else if self.scene_kind == "summary" && !self.live_summary_captured {
+            Some("💡 停留「总结」页 1 秒，自动记录战绩".into())
+        } else if self.state == "recording"
+            && matches!(self.scene_kind.as_str(), "in_match" | "in_match_hud")
+            && self.live_match_elapsed_secs >= 30
+            && self.live_rings_count == 0
+        {
+            if self.live_map_name.is_none() && self.live_map.is_none() {
+                Some("💡 按一下 M 开大地图，辅助识别地图与毒圈".into())
+            } else {
+                Some("💡 按一下 M 开大地图，可记录本轮毒圈".into())
+            }
+        } else {
+            None
+        };
+
+        self.overlay_notice = if self.live_ranked_captured {
+            let mut details = Vec::new();
+            if let Some(tier) = self.live_rank_tier.as_deref().or(self.rank_tier.as_deref()) {
+                details.push(tier.to_string());
+            }
+            if let Some(delta) = self.live_rp_delta {
+                details.push(format!("{delta:+} RP"));
+            } else if let Some(points) = self.rank_points {
+                details.push(format!("{points} RP"));
+            }
+            Some(if details.is_empty() {
+                "✓ 排位已更新".into()
+            } else {
+                format!("✓ 排位已更新（{}）", details.join(" · "))
+            })
+        } else if self.live_summary_captured {
+            let mut details = Vec::new();
+            if let Some(place) = self.live_placement {
+                details.push(format!("#{place}"));
+            }
+            details.push(format!("{}/{}", self.live_kills, self.live_assists));
+            details.push(format!("{}伤", self.live_damage));
+            Some(format!("✓ 本局战绩已入库（{}）", details.join(" · ")))
+        } else if self.live_rings_count > 0 {
+            Some(format!("✓ 已记录第 {} 轮毒圈", self.live_rings_count))
+        } else if self.state == "recording" && self.live_match_elapsed_secs < 6 {
+            Some(
+                if self.auto {
+                    "🎬 已开始录制新对局"
+                } else {
+                    "🎬 手动录制已开启"
+                }
+                .into(),
+            )
+        } else {
+            None
+        };
     }
 }
 #[derive(Default)]
@@ -190,7 +273,13 @@ impl RecorderController {
     }
     /// Overlay refreshes must not keep the idle Windows discovery loop running.
     pub fn status_snapshot(&self) -> RecorderStatus {
-        self.0.lock().unwrap().status.clone()
+        let i = self.0.lock().unwrap();
+        let mut s = i.status.clone();
+        if let Some(start) = i.start {
+            s.live_match_elapsed_secs = start.elapsed().as_secs();
+        }
+        s.refresh_overlay_prompts();
+        s
     }
     pub fn start_manual_recording(&self, mut c: RecorderConfig) -> Result<()> {
         c.mode = RecordingMode::FullSession;
@@ -208,6 +297,8 @@ impl RecorderController {
         i.status.dropped_frames = 0;
         i.status.scene_kind = "other".into();
         i.status.match_state = "idle".into();
+        i.status.live_ranked_watching = false;
+        i.status.live_match_elapsed_secs = 0;
         i.stop = None;
         i.marks.clear();
         i.status.bookmark_count = 0;
@@ -231,6 +322,8 @@ impl RecorderController {
             i.status.state = "idle";
             i.status.actual_fps = 0.;
             i.status.match_state = "idle".into();
+            i.status.live_ranked_watching = false;
+            i.status.refresh_overlay_prompts();
         });
         Ok(())
     }
@@ -302,6 +395,15 @@ fn begin(s: &Shared, path: PathBuf, start: Instant) {
         .toast("match_started", "开始录制", path.display().to_string());
     i.status.map_scans = 0;
     i.status.live_map = None;
+    i.status.live_map_name = None;
+    i.status.live_legend = None;
+    i.status.live_rings_count = 0;
+    i.status.live_match_elapsed_secs = 0;
+    i.status.live_summary_captured = false;
+    i.status.live_ranked_captured = false;
+    i.status.live_ranked_watching = false;
+    i.status.live_placement = None;
+    i.status.live_rp_delta = None;
     i.status.rank_tier = None;
     i.status.rank_points = None;
     i.status.live_kills = 0;
@@ -318,6 +420,15 @@ fn begin(s: &Shared, path: PathBuf, start: Instant) {
     i.marks.clear();
     if i.stop.is_none() {
         i.status.state = "recording"
+    }
+    i.status.refresh_overlay_prompts();
+}
+#[cfg(any(windows, test))]
+fn set_ranked_watching(s: &Shared, watching: bool) {
+    let mut i = s.lock().unwrap();
+    if i.status.live_ranked_watching != watching {
+        i.status.live_ranked_watching = watching;
+        i.status.refresh_overlay_prompts();
     }
 }
 fn markers(s: &Shared, path: &std::path::Path, duration: u64) -> Result<Vec<u64>> {
@@ -442,7 +553,9 @@ fn record(c: &RecorderConfig, s: &Shared) -> Result<()> {
         i.status.actual_fps = 0.;
         i.status.match_state = "idle".into();
         i.status.scene_kind = "other".into();
+        i.status.live_ranked_watching = false;
         i.status.state = "waiting";
+        i.status.refresh_overlay_prompts();
     }
 }
 #[cfg(windows)]
@@ -547,6 +660,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         let boundary = matches!(scene.kind, "lobby" | "pre_match" | "in_match_hud");
         if boundary {
             sink.stop_ranked();
+            set_ranked_watching(s, false);
         }
         if let Some(job) = session.feed(t, &scene, None)?
             && let Some(id) = persist(sink.completed(), c, s, &job.path, job.ended_at)
@@ -562,6 +676,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
                     apex_vision::summary_ocr::default_ocr_backend(),
                 ),
             );
+            set_ranked_watching(s, true);
         }
         sink.post_match(scene.match_context || session.state() == State::TentativeEnd);
         if matches!(session.state(), State::InMatch | State::TentativeEnd)
@@ -578,6 +693,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
 
         let mut i = s.lock().unwrap();
         i.status.scene_kind = match scene.kind {
+            "pre_match" if scene.scores.contains_key("legend_select") => "legend_select",
             "pre_match" => "countdown",
             "in_match_hud" => "in_match",
             _ if scene.match_context => "summary",
@@ -591,6 +707,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
             State::TentativeEnd => "tentative_end",
         }
         .into();
+        i.status.refresh_overlay_prompts();
         Ok(())
     };
     let result = (|| -> Result<()> {
@@ -675,12 +792,30 @@ fn ranked_worker(
                 continue;
             }
             status.ranked_revision += 1;
+            if let Some(tier) = &saved.rank_tier
+                && (status.last_saved_match_id.as_ref() == Some(&id)
+                    || status.live_rank_tier.is_none())
+            {
+                status.live_rank_tier = Some(tier.clone());
+            }
             if status.last_saved_match_id.as_ref() == Some(&id) && status.state != "recording" {
                 if saved.rank_tier.is_some() {
                     status.rank_tier = saved.rank_tier.clone();
                 }
                 status.rank_points = saved.rank_points.or(status.rank_points);
+                if saved.rp_delta.is_some() {
+                    status.live_rp_delta = saved.rp_delta;
+                }
+                status.live_ranked_captured = true;
+                status.refresh_overlay_prompts();
             }
+        }
+        let mut guard = shared.lock().unwrap();
+        if guard.status.last_saved_match_id.as_ref() == Some(&id)
+            && guard.status.state != "recording"
+        {
+            guard.status.live_ranked_watching = false;
+            guard.status.refresh_overlay_prompts();
         }
     });
     tx
@@ -696,24 +831,59 @@ fn persist(
 ) -> Option<String> {
     let result = engine
         .context("实时分析器不可用")
-        .and_then(|engine| engine.finish(path, &c.db_path, end));
+        .and_then(|engine| engine.finish_with_snapshot(path, &c.db_path, end));
     let mut guard = s.lock().unwrap();
     let status = &mut guard.status;
     match result {
-        Ok(review) => {
+        Ok(snapshot) => {
+            let review = snapshot.review;
+            if let Some(name) = snapshot.player_name {
+                status.live_player_name = Some(name);
+            }
+            if review.game.legend != "未知传奇" && status.live_legend.is_none() {
+                status.live_legend = Some(review.game.legend);
+            }
+            if review.game.map_name != "未知地图" && status.live_map_name.is_none() {
+                status.live_map_name = Some(review.game.map_name.clone());
+                status.live_map = Some(review.game.map_name);
+            }
+            status.live_rings_count = status.live_rings_count.max(review.ring_zones.len() as u32);
+            status.live_summary_captured |= snapshot.summary_captured;
             let mut parts = vec![];
             if let Some(stats) = review.stats {
                 if let Some(v) = stats.placement {
+                    status.live_placement = Some(v);
                     parts.push(format!("第 {v} 名"))
                 }
                 if let Some(v) = stats.kills {
+                    status.live_kills = v;
                     parts.push(format!("{v} 杀"))
                 }
+                if let Some(v) = stats.assists {
+                    status.live_assists = v;
+                }
+                if let Some(v) = stats.participations.and_then(|v| u32::try_from(v).ok()) {
+                    status.live_participations = v;
+                }
                 if let Some(v) = stats.damage {
+                    if let Ok(dmg) = u32::try_from(v) {
+                        status.live_damage = dmg;
+                    }
                     parts.push(format!("{v} 伤害"))
                 }
+                if let Some(tier) = stats.rank_tier {
+                    status.live_rank_tier = Some(tier.clone());
+                    status.rank_tier = Some(tier);
+                }
+                if let Some(pts) = stats.rank_points {
+                    status.rank_points = Some(pts);
+                }
                 if let Some(v) = stats.rp_delta {
+                    status.live_rp_delta = Some(v);
                     parts.push(format!("{v:+} RP"))
+                }
+                if stats.rp_delta.is_some() || stats.rank_points.is_some() {
+                    status.live_ranked_captured = true;
                 }
             }
             status.saved_matches_count += 1;
@@ -721,12 +891,14 @@ fn persist(
             status.last_live_error = None;
             status.analysis = "复盘已就绪".into();
             status.toast("analysis_ready", "复盘已就绪", parts.join(" · "));
+            status.refresh_overlay_prompts();
             status.last_saved_match_id.clone()
         }
         Err(e) => {
             status.last_live_error = Some(format!("{e:#}"));
             status.analysis = "保存失败".into();
             status.toast("error", "复盘保存失败", e.to_string());
+            status.refresh_overlay_prompts();
             None
         }
     }
@@ -740,8 +912,21 @@ fn update_live_counts(s: &Shared, c: crate::live_analyzer::Counts) {
     } else if c.knocks > status.live_knocks {
         status.toast("knock", "击倒", format!("本局 {} 次", c.knocks))
     }
+    if let Some(name) = c.player_name {
+        status.live_player_name = Some(name);
+    }
+    if let Some(legend) = c.legend {
+        status.live_legend = Some(legend);
+    }
+    if let Some(tier) = &c.rank_tier {
+        status.live_rank_tier = Some(tier.clone());
+    }
     status.map_scans = c.map_scans;
-    status.live_map = c.map;
+    if let Some(map) = c.map {
+        status.live_map = Some(map.clone());
+        status.live_map_name = Some(map);
+    }
+    status.live_rings_count = c.rings_count;
     status.rank_tier = c.rank_tier;
     status.rank_points = c.rank_points;
     status.live_kills = c.kills;
@@ -751,6 +936,15 @@ fn update_live_counts(s: &Shared, c: crate::live_analyzer::Counts) {
     status.live_damage = c.damage;
     status.live_deaths = c.deaths;
     status.live_summary_detected = c.summary;
+    status.live_summary_captured |= c.summary_captured;
+    status.live_ranked_captured |= c.ranked_captured;
+    if c.placement.is_some() {
+        status.live_placement = c.placement;
+    }
+    if c.rp_delta.is_some() {
+        status.live_rp_delta = c.rp_delta;
+    }
+    status.refresh_overlay_prompts();
 }
 #[cfg(windows)]
 fn pump(live: &mut windows::LiveCapture, s: &Shared) -> Result<()> {
@@ -758,10 +952,19 @@ fn pump(live: &mut windows::LiveCapture, s: &Shared) -> Result<()> {
     if let Some(c) = live.counts() {
         update_live_counts(s, c);
     }
-    if let Some((fps, drops)) = live.metrics() {
+    let watching = live.ranked_watching();
+    let metrics = live.metrics();
+    if metrics.is_some() || s.lock().unwrap().status.live_ranked_watching != watching {
         let mut i = s.lock().unwrap();
-        i.status.actual_fps = fps;
-        i.status.dropped_frames += drops;
+        if let Some((fps, drops)) = metrics {
+            i.status.actual_fps = fps;
+            i.status.dropped_frames += drops;
+        }
+        if let Some(start) = i.start {
+            i.status.live_match_elapsed_secs = start.elapsed().as_secs();
+        }
+        i.status.live_ranked_watching = watching;
+        i.status.refresh_overlay_prompts();
     }
     Ok(())
 }
@@ -1000,5 +1203,215 @@ fn missing_live_analyzer_surfaces_a_save_error() -> Result<()> {
             .as_deref()
             .is_some_and(|error| error.contains("实时分析器不可用"))
     );
+    Ok(())
+}
+
+#[test]
+fn recorder_status_tracks_live_identity_prompts_and_resets_per_match_cleanly() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let config = RecorderConfig {
+        db_path: d.path().join("review.sqlite"),
+        output_dir: d.path().into(),
+        ..Default::default()
+    };
+    let shared = Shared::default();
+    shared.lock().unwrap().status.auto = true;
+
+    // 1. Match 1 starts: initial start notice, empty per-match fields.
+    begin(&shared, d.path().join("match-1.mp4"), Instant::now());
+    {
+        let s = &shared.lock().unwrap().status;
+        assert_eq!(s.state, "recording");
+        assert_eq!(s.live_match_elapsed_secs, 0);
+        assert_eq!(s.overlay_notice.as_deref(), Some("🎬 已开始录制新对局"));
+        assert_eq!(s.overlay_hint, None);
+    }
+
+    // 2. Legend Select / early HUD locks player name, legend, and pre-match rank badge.
+    update_live_counts(
+        &shared,
+        crate::live_analyzer::Counts {
+            player_name: Some("MisakaMikoto008".into()),
+            legend: Some("动力小子".into()),
+            rank_tier: Some("钻石 IV".into()),
+            ..Default::default()
+        },
+    );
+    {
+        let s = &shared.lock().unwrap().status;
+        assert_eq!(s.live_player_name.as_deref(), Some("MisakaMikoto008"));
+        assert_eq!(s.live_legend.as_deref(), Some("动力小子"));
+        assert_eq!(s.live_rank_tier.as_deref(), Some("钻石 IV"));
+        assert_eq!(s.live_map_name, None);
+        assert_eq!(s.live_rings_count, 0);
+        assert!(!s.live_summary_captured);
+        // Pre-match rank badge must not prematurely mark post-match Ranked RP captured.
+        assert!(!s.live_ranked_captured);
+    }
+
+    // 3. In-match >= 30s with unknown map & 0 rings -> map + ring M-key hint.
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.status.scene_kind = "in_match".into();
+        guard.status.live_match_elapsed_secs = 32;
+        guard.status.refresh_overlay_prompts();
+        assert_eq!(
+            guard.status.overlay_hint.as_deref(),
+            Some("💡 按一下 M 开大地图，辅助识别地图与毒圈")
+        );
+    }
+
+    // 4. Map locks ("电涌区"), still 0 rings -> ring-only M-key hint.
+    update_live_counts(
+        &shared,
+        crate::live_analyzer::Counts {
+            map: Some("电涌区".into()),
+            kills: 2,
+            assists: 1,
+            damage: 664,
+            ..Default::default()
+        },
+    );
+    {
+        let s = &shared.lock().unwrap().status;
+        assert_eq!(s.live_map_name.as_deref(), Some("电涌区"));
+        assert_eq!(
+            s.overlay_hint.as_deref(),
+            Some("💡 按一下 M 开大地图，可记录本轮毒圈")
+        );
+    }
+
+    // 5. Player presses M -> ring 1 captured; hint clears and notice confirms ring 1.
+    update_live_counts(
+        &shared,
+        crate::live_analyzer::Counts {
+            map: Some("电涌区".into()),
+            rings_count: 1,
+            kills: 2,
+            assists: 1,
+            damage: 664,
+            ..Default::default()
+        },
+    );
+    {
+        let s = &shared.lock().unwrap().status;
+        assert_eq!(s.live_rings_count, 1);
+        assert_eq!(s.overlay_hint, None);
+        assert_eq!(s.overlay_notice.as_deref(), Some("✓ 已记录第 1 轮毒圈"));
+    }
+
+    // 6. Post-match summary scene before card stats captured -> summary pause hint.
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.status.scene_kind = "summary".into();
+        guard.status.refresh_overlay_prompts();
+        assert_eq!(
+            guard.status.overlay_hint.as_deref(),
+            Some("💡 停留「总结」页 1 秒，自动记录战绩")
+        );
+    }
+
+    // 7. Summary card captured & match persisted -> saved confirmation + Ranked observer watching.
+    update_live_counts(
+        &shared,
+        crate::live_analyzer::Counts {
+            map: Some("电涌区".into()),
+            rings_count: 1,
+            kills: 2,
+            assists: 1,
+            damage: 664,
+            placement: Some(12),
+            summary: true,
+            summary_captured: true,
+            ..Default::default()
+        },
+    );
+    {
+        let s = &shared.lock().unwrap().status;
+        assert!(s.live_summary_captured);
+        assert_eq!(s.overlay_hint, None);
+        assert_eq!(
+            s.overlay_notice.as_deref(),
+            Some("✓ 本局战绩已入库（#12 · 2/1 · 664伤）")
+        );
+    }
+
+    let engine = crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(20000);
+    let match1_path = d.path().join("match-1.mp4");
+    markers(&shared, &match1_path, 45000)?;
+    let match_id = persist(Some(engine), &config, &shared, &match1_path, 65000).unwrap();
+    set_ranked_watching(&shared, true);
+    {
+        let s = &shared.lock().unwrap().status;
+        assert_eq!(s.state, "watching");
+        assert!(s.live_ranked_watching);
+        assert!(!s.live_ranked_captured);
+        assert_eq!(
+            s.overlay_hint.as_deref(),
+            Some("💡 切到「排位」页停留 1 秒，自动记录加减分")
+        );
+    }
+
+    // 8. Ranked observer captures Ranked page -> live_ranked_captured = true, rank & delta updated.
+    struct RankedPage;
+    impl apex_vision::summary_ocr::OcrBackend for RankedPage {
+        fn read(&self, _: &image::GrayImage) -> std::io::Result<String> {
+            Ok("钻石 III +207 RP 总RP 11420".into())
+        }
+    }
+    let tx = ranked_worker(match_id, config.db_path.clone(), shared.clone(), RankedPage);
+    for t in [0, 500] {
+        tx.send((t, Box::new(|| Ok(image::RgbImage::new(640, 360)))))
+            .unwrap();
+    }
+    drop(tx);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let done = {
+            let s = &shared.lock().unwrap().status;
+            s.live_ranked_captured && !s.live_ranked_watching
+        };
+        if done {
+            break;
+        }
+        assert!(Instant::now() < deadline, "ranked worker did not settle");
+        thread::sleep(Duration::from_millis(10));
+    }
+    {
+        let s = &shared.lock().unwrap().status;
+        assert!(s.live_ranked_captured);
+        assert!(!s.live_ranked_watching);
+        assert_eq!(s.live_rank_tier.as_deref(), Some("钻石 III"));
+        assert_eq!(s.live_rp_delta, Some(207));
+        assert_eq!(s.overlay_hint, None);
+        assert_eq!(
+            s.overlay_notice.as_deref(),
+            Some("✓ 排位已更新（钻石 III · +207 RP）")
+        );
+        let json = serde_json::to_value(s)?;
+        assert_eq!(json["live_player_name"], "MisakaMikoto008");
+        assert_eq!(json["live_rank_tier"], "钻石 III");
+        assert_eq!(json["live_ranked_captured"], true);
+    }
+
+    // 9. Match 2 starts -> per-match fields reset cleanly while player name & rank tier persist.
+    begin(&shared, d.path().join("match-2.mp4"), Instant::now());
+    {
+        let s = &shared.lock().unwrap().status;
+        assert_eq!(s.state, "recording");
+        assert_eq!(s.live_player_name.as_deref(), Some("MisakaMikoto008"));
+        assert_eq!(s.live_rank_tier.as_deref(), Some("钻石 III"));
+        assert_eq!(s.live_legend, None);
+        assert_eq!(s.live_map_name, None);
+        assert_eq!(s.live_rings_count, 0);
+        assert_eq!(s.live_match_elapsed_secs, 0);
+        assert!(!s.live_summary_captured);
+        assert!(!s.live_ranked_captured);
+        assert!(!s.live_ranked_watching);
+        assert_eq!(s.live_placement, None);
+        assert_eq!(s.live_rp_delta, None);
+        assert_eq!(s.live_kills, 0);
+        assert_eq!(s.live_damage, 0);
+    }
     Ok(())
 }

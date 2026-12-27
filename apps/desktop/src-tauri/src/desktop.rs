@@ -46,10 +46,12 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
     });
     if let Some(m) = app.primary_monitor()? {
         let scale = m.scale_factor();
-        let x = (m.position().x as f64 + m.size().width as f64) / scale - 440.;
-        let y = m.position().y as f64 / scale + 24.;
+        let width = ((m.size().width as f64) / scale - 32.).clamp(360., 560.);
+        let height = 160.;
+        let x = (m.position().x as f64 + m.size().width as f64) / scale - width - 20.;
+        let y = m.position().y as f64 / scale + 20.;
         let hud = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay.html".into()))
-            .inner_size(420., 140.)
+            .inner_size(width, height)
             .position(x, y)
             .visible(false)
             .focused(false)
@@ -66,10 +68,13 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
         std::thread::spawn(move || {
             use tauri::Emitter;
             let mut seq = 0;
+            let mut ranked_rev = 0;
+            let mut saved_count = 0;
+            let mut was_ranked_captured = false;
             let mut until = std::time::Instant::now();
             let mut visible = false;
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(400));
+                std::thread::sleep(std::time::Duration::from_millis(500));
                 let enabled = handle
                     .state::<Settings>()
                     .current
@@ -77,17 +82,33 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
                     .unwrap()
                     .overlay_enabled;
                 let s = handle.state::<RecorderController>().status_snapshot();
-                if let Some(event) = &s.last_event {
-                    if event.seq != seq {
-                        seq = event.seq;
-                        if event.kind == "analysis_ready" {
-                            let _ = handle.emit_to("main", "analysis_ready", &s);
-                        }
-                        until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+                if let Some(event) = &s.last_event
+                    && event.seq != seq
+                {
+                    seq = event.seq;
+                    if event.kind == "analysis_ready" {
+                        let _ = handle.emit_to("main", "analysis_ready", &s);
                     }
+                    until = std::time::Instant::now() + std::time::Duration::from_millis(6500);
                 }
+                if s.ranked_revision != ranked_rev {
+                    ranked_rev = s.ranked_revision;
+                    let _ = handle.emit_to("main", "analysis_ready", &s);
+                    until = std::time::Instant::now() + std::time::Duration::from_millis(6500);
+                }
+                if s.saved_matches_count != saved_count {
+                    saved_count = s.saved_matches_count;
+                    until = std::time::Instant::now() + std::time::Duration::from_millis(5500);
+                }
+                if s.live_ranked_captured && !was_ranked_captured {
+                    until = std::time::Instant::now() + std::time::Duration::from_millis(6500);
+                }
+                was_ranked_captured = s.live_ranked_captured;
                 let toast = enabled && std::time::Instant::now() < until;
-                let show = enabled && (toast || s.state == "recording");
+                let show = enabled
+                    && (toast
+                        || matches!(s.state, "recording" | "watching" | "starting")
+                        || s.live_ranked_watching);
                 if !enabled {
                     until = std::time::Instant::now();
                 }

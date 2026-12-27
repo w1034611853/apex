@@ -86,6 +86,7 @@ struct CardVotes {
 #[derive(Default)]
 struct Snapshot {
     votes: CardVotes,
+    player_name: Option<String>,
     legend: Option<&'static str>,
     pre_rank: Option<String>,
     named_player: bool,
@@ -170,8 +171,10 @@ impl PlayerIdentity {
             && let Some(name) = row.username(img, ocr)
         {
             if self.last_name.as_ref() == Some(&name) {
-                *hint = Some(name);
-                data.lock().unwrap().named_player = true;
+                *hint = Some(name.clone());
+                let mut snap = data.lock().unwrap();
+                snap.named_player = true;
+                snap.player_name = Some(name);
             } else {
                 self.last_name = Some(name);
             }
@@ -399,10 +402,13 @@ pub(crate) fn tail_sample_due(ms: i64, next: &mut i64) -> bool {
     true
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug, PartialEq)]
 pub(crate) struct Counts {
+    pub player_name: Option<String>,
+    pub legend: Option<String>,
     pub map_scans: u32,
     pub map: Option<String>,
+    pub rings_count: u32,
     pub kills: i64,
     pub knocks: i64,
     pub assists: i64,
@@ -410,6 +416,10 @@ pub(crate) struct Counts {
     pub damage: u32,
     pub deaths: i64,
     pub summary: bool,
+    pub summary_captured: bool,
+    pub ranked_captured: bool,
+    pub placement: Option<i64>,
+    pub rp_delta: Option<i64>,
     pub rank_tier: Option<String>,
     pub rank_points: Option<i64>,
 }
@@ -480,16 +490,28 @@ impl Snapshot {
         }
         missing
     }
+    fn has_summary_card(&self) -> bool {
+        self.summary.kills.is_some()
+            || self.summary.assists.is_some()
+            || self.summary.knocks.is_some()
+            || self.summary.damage.is_some()
+            || self.summary.survival_secs.is_some()
+    }
     fn counts(&self) -> Counts {
         let mut c = Counts {
+            player_name: self.player_name.clone(),
+            legend: self.legend.map(str::to_owned),
             map_scans: self.map_scans,
             map: self.map.as_ref().map(|m| m.0.clone()),
+            rings_count: self.rings.len() as u32,
             rank_tier: self
                 .summary
                 .rank_tier
                 .clone()
                 .or_else(|| self.pre_rank.clone()),
             rank_points: self.summary.rank_points,
+            placement: self.summary.placement,
+            rp_delta: self.summary.rp_delta,
             participations: self
                 .summary
                 .participations
@@ -503,6 +525,8 @@ impl Snapshot {
                 .and_then(|v| u32::try_from(v).ok())
                 .unwrap_or_default(),
             summary: self.summary != SummaryStats::default(),
+            summary_captured: self.has_summary_card(),
+            ranked_captured: self.summary.rp_delta.is_some() || self.summary.rank_points.is_some(),
             ..Default::default()
         };
         for e in self
@@ -975,6 +999,8 @@ pub(crate) type ReadFrame = Box<dyn FnOnce() -> Result<RgbImage> + Send>;
 type ReadTail = Box<dyn FnOnce() -> Result<GrayImage> + Send>;
 pub(crate) struct ReplaySnapshot {
     pub review: Review,
+    pub player_name: Option<String>,
+    pub summary_captured: bool,
     pub elims: Option<i64>,
     pub damage: Option<i64>,
     pub summary: SummaryStats,
@@ -1048,11 +1074,15 @@ impl LiveMatchAnalyzer {
                 .map_err(|_| anyhow::anyhow!("live analyzer panicked"))?;
         }
         let mut s = std::mem::take(&mut *self.state.lock().unwrap());
+        let summary_captured = s.has_summary_card();
+        let player_name = s.player_name.clone();
         s.summary.legend = s.legend.map(str::to_owned);
         s.summary.rank_tier = s.summary.rank_tier.or(s.pre_rank.take());
         let lines = std::mem::take(&mut s.lines);
         Ok(ReplaySnapshot {
             lines,
+            player_name,
+            summary_captured,
             elims: s.elims,
             damage: s.live_damage,
             summary: s.summary.clone(),
@@ -1075,6 +1105,11 @@ impl LiveMatchAnalyzer {
             }
         }
         let state = Shared::default();
+        if let Some(name) = hint.as_ref().filter(|s| !s.is_empty()) {
+            let mut snap = state.lock().unwrap();
+            snap.named_player = true;
+            snap.player_name = Some(name.clone());
+        }
         let (tx, rx) = sync_channel::<(i64, ReadFrame, bool)>(1);
         let (map_tx, map_rx) = sync_channel::<(i64, Arc<RgbImage>, bool, FrameGeometry)>(1);
         let (ocr_tx, ocr_rx) = sync_channel::<(i64, Arc<RgbImage>, bool, bool, FrameGeometry)>(1);
@@ -1412,12 +1447,20 @@ impl LiveMatchAnalyzer {
     pub fn counts(&self) -> Option<Counts> {
         self.state.try_lock().ok().map(|s| s.counts())
     }
-    pub fn finish(self, video: &Path, db: &Path, end: i64) -> Result<Review> {
+    pub(crate) fn finish_with_snapshot(
+        self,
+        video: &Path,
+        db: &Path,
+        end: i64,
+    ) -> Result<ReplaySnapshot> {
         let start = self.start;
         let snapshot = self.drain(start, end, video)?;
-        let review = snapshot.review;
-        Store::open(db)?.save(&review)?;
-        Ok(review)
+        Store::open(db)?.save(&snapshot.review)?;
+        Ok(snapshot)
+    }
+    #[cfg(test)]
+    pub fn finish(self, video: &Path, db: &Path, end: i64) -> Result<Review> {
+        Ok(self.finish_with_snapshot(video, db, end)?.review)
     }
 }
 

@@ -1,62 +1,187 @@
 import { createRoot } from "react-dom/client";
 import { listen } from "@tauri-apps/api/event";
-type Status = {
-  state: string;
-  live_kills: number;
-  live_knocks: number;
-  live_assists: number;
-  live_participations: number;
-  live_damage: number;
-  actual_fps: number;
-  last_event?: { seq: number; kind: string; title: string; detail?: string };
+import {
+  createOverlayTracker,
+  deriveOverlayView,
+  OverlayDot,
+  OverlayStatus,
+  OverlayTone,
+} from "./overlay_model";
+
+const dotColors: Record<OverlayDot, string> = {
+  rec: "#ff4856",
+  select: "#ffb020",
+  watch: "#38bdf8",
+  standby: "#34d399",
 };
-const titles: Record<string, string> = {
-  apex_detected: "Apex 已检测",
-  match_started: "对局开始 · 自动录制中",
-  analysis_started: "对局结束 · 正在后台分析",
-  bookmark_added: "已添加高光书签",
+
+const promptStyles: Record<
+  OverlayTone,
+  { color: string; bg: string; border: string }
+> = {
+  hint: {
+    color: "#fde68a",
+    bg: "rgba(245, 158, 11, 0.14)",
+    border: "#f59e0b",
+  },
+  ok: {
+    color: "#6ee7b7",
+    bg: "rgba(16, 185, 129, 0.16)",
+    border: "#10b981",
+  },
+  info: {
+    color: "#bae6fd",
+    bg: "rgba(56, 189, 248, 0.14)",
+    border: "#38bdf8",
+  },
+  error: {
+    color: "#fca5a5",
+    bg: "rgba(239, 68, 68, 0.18)",
+    border: "#ef4444",
+  },
 };
+
 const root = createRoot(document.getElementById("hud")!);
-listen<[Status & { auto: boolean }, boolean]>(
-  "hud",
-  ({ payload: [s, toast] }) => {
-    const e = s.last_event;
-    root.render(
-      <div
-        style={{
-          display: "grid",
-          justifyItems: "end",
-          gap: 8,
-          font: "600 14px/20px system-ui",
-          color: "#fff",
-        }}
-      >
-        <style>{`span{display:inline-block;max-width:100%;box-sizing:border-box;overflow:hidden;text-overflow:ellipsis;padding:8px 16px;background:#10151ee8;border:1px solid #ffffff24;border-radius:22px;white-space:nowrap;font-variant-numeric:tabular-nums}b{color:#ff4856}@keyframes toast{0%,100%{opacity:0}6%,85%{opacity:1}}`}</style>
-        {s.state === "recording" && (
-          <span>
-            <b>•</b> {s.auto ? "自动" : "手动"} REC ·{" "}
-            {Math.round(s.actual_fps) || "–"}fps · 击倒 {s.live_knocks}
-            <br />
-            击杀 {s.live_kills} · 助攻 {s.live_assists} · 老板分{" "}
-            {s.live_participations} · 伤害 {s.live_damage}
+const tracker = createOverlayTracker();
+let latestPayload: [OverlayStatus, boolean] | null = null;
+let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+
+function renderLatest() {
+  if (expiryTimer) {
+    clearTimeout(expiryTimer);
+    expiryTimer = null;
+  }
+  if (!latestPayload) return;
+  const [status, toast] = latestPayload;
+  const now = Date.now();
+  const view = deriveOverlayView(tracker, status, now, toast);
+  if (view.nextExpiryMs && view.nextExpiryMs > now) {
+    expiryTimer = setTimeout(renderLatest, view.nextExpiryMs - now + 20);
+  }
+  if (!view.visible) {
+    root.render(null);
+    return;
+  }
+  const tone = view.promptLine ? promptStyles[view.promptLine.tone] : null;
+  root.render(
+    <div className="hud-wrap">
+      <style>{`
+        .hud-wrap {
+          display: flex;
+          justify-content: flex-end;
+          padding: 2px 4px;
+          font: 600 13px/19px "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+          color: #f4f7fb;
+          pointer-events: none;
+          user-select: none;
+          font-variant-numeric: tabular-nums;
+        }
+        .hud-card {
+          display: inline-flex;
+          flex-direction: column;
+          gap: 3px;
+          max-width: 100%;
+          box-sizing: border-box;
+          padding: 8px 14px;
+          background: rgba(13, 18, 26, 0.88);
+          border: 1px solid rgba(255, 255, 255, 0.15);
+          border-radius: 15px;
+          box-shadow: 0 6px 18px rgba(0, 0, 0, 0.34);
+        }
+        .hud-line1 {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          white-space: nowrap;
+          overflow: hidden;
+        }
+        .hud-left {
+          flex-shrink: 0;
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+        }
+        .hud-dot {
+          font-size: 11px;
+          line-height: 1;
+        }
+        .hud-sep {
+          color: rgba(255, 255, 255, 0.34);
+          flex-shrink: 0;
+        }
+        .hud-right {
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          color: #dbe7f5;
+        }
+        .hud-right-muted {
+          color: #94a3b8;
+          font-weight: 500;
+        }
+        .hud-line2 {
+          color: #cbd5e1;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          font-size: 12.5px;
+          line-height: 18px;
+        }
+        .hud-line3 {
+          margin-top: 2px;
+          padding: 3px 8px;
+          border-radius: 8px;
+          font-size: 12px;
+          line-height: 17px;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+      `}</style>
+      <div className="hud-card">
+        <div className="hud-line1">
+          <span className="hud-left">
+            <span className="hud-dot" style={{ color: dotColors[view.dot] }}>
+              ●
+            </span>
+            <span>{view.headerLeft}</span>
           </span>
+          {view.headerRight && (
+            <>
+              <span className="hud-sep">·</span>
+              <span
+                className={
+                  view.headerRightMuted
+                    ? "hud-right hud-right-muted"
+                    : "hud-right"
+                }
+              >
+                {view.headerRight}
+              </span>
+            </>
+          )}
+        </div>
+        {view.countersLine && (
+          <div className="hud-line2">{view.countersLine}</div>
         )}
-        {toast && e && (
-          <span
-            key={e.seq}
+        {view.promptLine && tone && (
+          <div
+            className="hud-line3"
             style={{
-              animation: "toast 4s both",
-              borderLeft: "3px solid #ff4856",
+              color: tone.color,
+              background: tone.bg,
+              borderLeft: `2.5px solid ${tone.border}`,
             }}
           >
-            {e.kind === "match_started" && !s.auto
-              ? "手动录制中"
-              : ["analysis_ready", "kill", "knock"].includes(e.kind) && e.detail
-                ? e.detail
-                : (titles[e.kind] ?? e.title)}
-          </span>
+            {view.promptLine.text}
+          </div>
         )}
-      </div>,
-    );
-  },
-);
+      </div>
+    </div>,
+  );
+}
+
+listen<[OverlayStatus, boolean]>("hud", ({ payload }) => {
+  latestPayload = payload;
+  renderLatest();
+});
