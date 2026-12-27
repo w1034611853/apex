@@ -85,6 +85,7 @@ pub(super) fn tsv(raw: &str, size: (u32, u32)) -> Vec<OcrBox> {
 pub enum OcrScreenKind {
     Summary,
     Ranked,
+    PreMatch,
     Lobby,
     Unknown,
 }
@@ -140,10 +141,13 @@ pub fn classify_ocr_screen(boxes: &[OcrBox]) -> OcrScreenKind {
     let s = boxes.iter().map(OcrBox::key).collect::<Vec<_>>().join(" ");
     // A breakdown can list kills too. A ranked navigation tab by itself
     // is weaker evidence than the actual squad card labels.
-    if ranked_progress(boxes)
-        || s.contains("ENTRYCOST")
-        || (has(&s, RP) && semantic(&s).rp_delta.is_some())
+    if ranked_progress(boxes) {
+        OcrScreenKind::Ranked
+    } else if has(&s, &["大厅段位", "大廳段位", "小队段位", "小隊段位"])
+        || has(&s, &["排位赛", "排位賽"]) && has(&s, ENTRY_COST)
     {
+        OcrScreenKind::PreMatch
+    } else if s.contains("ENTRYCOST") || (has(&s, RP) && semantic(&s).rp_delta.is_some()) {
         OcrScreenKind::Ranked
     } else if has(&s, WIN)
         || has(&s, PLACE)
@@ -178,23 +182,7 @@ fn nearby<'a, T>(
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|p| p.1)
 }
-fn edit_distance(a: &str, b: &str) -> usize {
-    let mut previous: Vec<usize> = (0..=b.chars().count()).collect();
-    for (i, a) in a.chars().enumerate() {
-        let mut current = vec![i + 1];
-        for (j, b) in b.chars().enumerate() {
-            current.push(
-                (previous[j] + usize::from(a != b))
-                    .min(previous[j + 1] + 1)
-                    .min(current[j] + 1),
-            );
-        }
-        previous = current;
-    }
-    previous[b.chars().count()]
-}
-
-fn fuzzy_header<'a>(boxes: &'a [OcrBox], hint: &str) -> Option<&'a OcrBox> {
+pub fn summary_player_name(boxes: &[OcrBox], hint: &str) -> Option<String> {
     let name = hint
         .split_whitespace()
         .collect::<String>()
@@ -202,25 +190,20 @@ fn fuzzy_header<'a>(boxes: &'a [OcrBox], hint: &str) -> Option<&'a OcrBox> {
     boxes
         .iter()
         .filter(|b| (0.22..0.55).contains(&b.y))
-        .filter_map(|b| {
-            let key = b.key();
-            (key.chars().count().abs_diff(name.chars().count()) <= 1)
-                .then(|| (edit_distance(&key, &name), b))
+        .find(|b| {
+            b.key() == name
+                || b.key()
+                    .split_once(']')
+                    .is_some_and(|(_, suffix)| suffix == name)
         })
-        .filter(|(distance, _)| *distance <= 3)
-        .min_by_key(|(distance, _)| *distance)
-        .map(|(_, b)| b)
-}
-
-pub fn summary_player_name(boxes: &[OcrBox], hint: &str) -> Option<String> {
-    fuzzy_header(boxes, hint).map(|b| {
-        b.text
-            .trim()
-            .rsplit_once(']')
-            .map_or(b.text.trim(), |(_, name)| name.trim())
-            .split_whitespace()
-            .collect()
-    })
+        .map(|b| {
+            b.text
+                .trim()
+                .rsplit_once(']')
+                .map_or(b.text.trim(), |(_, name)| name.trim())
+                .split_whitespace()
+                .collect()
+        })
 }
 
 /// Use the same name match for the spatial parser and the fixed center ROI.
@@ -242,11 +225,13 @@ pub fn player_column(boxes: &[OcrBox], hint: &str) -> Option<f32> {
             let first = candidates.next()?;
             (name.chars().count() >= 3 && candidates.next().is_none()).then_some(first)
         })
-        .or_else(|| fuzzy_header(boxes, hint))
         .map(OcrBox::center)
 }
 
 pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) -> SummaryStats {
+    if classify_ocr_screen(boxes) == OcrScreenKind::PreMatch {
+        return SummaryStats::default();
+    }
     if let [b] = boxes
         && b.w == 1.
         && b.h == 1.
@@ -612,7 +597,7 @@ fn champion_jpeg() {
 }
 
 #[test]
-fn sharp_summary_name_corrects_close_legend_select_reading() {
+fn summary_name_confirmation_does_not_merge_distinct_accounts() {
     let bx = |x, text: &str| OcrBox {
         text: text.into(),
         x,
@@ -626,12 +611,33 @@ fn sharp_summary_name_corrects_close_legend_select_reading() {
         bx(0.70, "SpIkEN9Zzz"),
     ];
     assert_eq!(
-        summary_player_name(&boxes, "MisakaMikoto6606").as_deref(),
+        summary_player_name(&boxes, "MisakaMikoto008").as_deref(),
         Some("MisakaMikoto008")
     );
+    assert_eq!(summary_player_name(&boxes, "MisakaMikoto6606"), None);
+    assert_eq!(player_column(&boxes, "MisakaMikoto6606"), None);
+    assert!(player_column(&boxes, "MisakaMikoto008").is_some());
+}
+
+#[test]
+fn pre_match_loading_rp_is_never_a_match_result() {
+    let bx = |x, y, text: &str| OcrBox {
+        text: text.into(),
+        x,
+        y,
+        w: 0.16,
+        h: 0.03,
+    };
+    let loading = [
+        bx(0.02, 0.04, "排位赛 世界尽头"),
+        bx(0.02, 0.12, "小队段位：白金 MisakaMikoto6606"),
+        bx(0.02, 0.82, "大厅段位：白金 I"),
+        bx(0.04, 0.87, "203 RP"),
+        bx(0.82, 0.87, "参赛花费：48 RP"),
+    ];
+    assert_eq!(classify_ocr_screen(&loading), OcrScreenKind::PreMatch);
     assert_eq!(
-        player_column(&boxes, "MisakaMikoto6606"),
-        player_column(&boxes, "MisakaMikoto008")
+        parse_spatial_summary(&loading, None),
+        SummaryStats::default()
     );
-    assert_eq!(summary_player_name(&boxes, "completely-different"), None);
 }

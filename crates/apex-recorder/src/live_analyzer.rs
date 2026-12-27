@@ -395,7 +395,7 @@ impl RankedObserver {
         img: &RgbImage,
         ocr: &dyn summary_ocr::OcrBackend,
     ) -> Option<SummaryStats> {
-        self.observe_inner(t, img, ocr, None, None, None)
+        self.observe_inner(t, img, ocr, true, None, None, None)
     }
 
     pub(crate) fn observe_for_match(
@@ -403,11 +403,12 @@ impl RankedObserver {
         t: i64,
         img: &RgbImage,
         ocr: &dyn summary_ocr::OcrBackend,
+        post_match: bool,
         placement: Option<i64>,
         kills: Option<i64>,
         assists: Option<i64>,
     ) -> Option<SummaryStats> {
-        self.observe_inner(t, img, ocr, placement, kills, assists)
+        self.observe_inner(t, img, ocr, post_match, placement, kills, assists)
     }
 
     fn observe_inner(
@@ -415,10 +416,15 @@ impl RankedObserver {
         t: i64,
         img: &RgbImage,
         ocr: &dyn summary_ocr::OcrBackend,
+        post_match: bool,
         placement: Option<i64>,
         kills: Option<i64>,
         assists: Option<i64>,
     ) -> Option<SummaryStats> {
+        if !post_match {
+            self.previous = None;
+            return None;
+        }
         let boxes = ocr.recognize_boxes(img).ok()?;
         if summary_ocr::classify_ocr_screen(&boxes) != summary_ocr::OcrScreenKind::Ranked {
             self.previous = None;
@@ -2278,6 +2284,11 @@ fn ranked_panel_prefers_enlarged_digits_over_repeated_full_frame_errors() {
     }
     let mut observer = RankedObserver::default();
     let frame = RgbImage::new(1920, 1080);
+    assert!(
+        observer
+            .observe_for_match(0, &frame, &Panel, false, None, None, None)
+            .is_none()
+    );
     assert!(observer.observe(0, &frame, &Panel).is_none());
     let stats = observer.observe(500, &frame, &Panel).unwrap();
     assert_eq!(
@@ -2366,9 +2377,13 @@ fn real_nas_ranked_and_summary_frames() {
         let img = image::open(dir.join(file)).unwrap().to_rgb8();
         let boxes = ocr.recognize_boxes(&img).unwrap();
         assert_eq!(
-            summary_ocr::summary_player_name(&boxes, "MisakaMikoto6606").as_deref(),
+            summary_ocr::summary_player_name(&boxes, "MisakaMikoto008").as_deref(),
             Some("MisakaMikoto008"),
             "{file}: {boxes:?}"
+        );
+        assert_eq!(
+            summary_ocr::summary_player_name(&boxes, "MisakaMikoto6606"),
+            None
         );
         let stats = summary_ocr::parse_spatial_summary(&boxes, Some("MisakaMikoto008"));
         assert_eq!((stats.rp_delta, stats.rank_points), (None, None), "{file}");
