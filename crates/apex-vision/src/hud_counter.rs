@@ -264,7 +264,11 @@ impl HudCounterTracker {
                     continue;
                 } else if let Some(at) = self.damage_seen_ms {
                     let dt = (t - at).clamp(0, 60000) / 1000;
-                    if v - old > (600 * dt).max(450) {
+                    // A single changing high digit (e.g. 6 read as 8) can
+                    // persist for three ticks on a translucent plate. Wait
+                    // for a fourth sample before raising the monotone floor.
+                    let high_digit = old >= 100 && v - old >= 200 && v % 100 == old % 100;
+                    if high_digit || v - old > (600 * dt).max(450) {
                         self.pending[i] = None;
                         let streak = match self.damage_jump {
                             Some((prev, last, n))
@@ -275,7 +279,7 @@ impl HudCounterTracker {
                             _ => 1,
                         };
                         self.damage_jump = Some((v, t, streak));
-                        if streak >= 3 {
+                        if streak >= if high_digit { 4 } else { 3 } {
                             self.confirmed[i] = Some(v);
                             self.damage_seen_ms = Some(t);
                             self.damage_jump = None;
@@ -444,4 +448,20 @@ fn last_damage_point_requires_adjacent_confirmed_plate() {
     h.update(5000, None, true);
     h.update(6000, Some([2, 1, 1073]), false);
     assert_eq!(h.damage(), Some(1072));
+}
+
+#[test]
+fn changing_only_high_digits_needs_more_than_three_ticks() {
+    let mut h = HudCounterTracker::default();
+    for (i, d) in [635, 635, 835, 835, 835, 635, 687, 687]
+        .into_iter()
+        .enumerate()
+    {
+        h.update(i as i64 * 1000, Some([2, 4, d]), false);
+    }
+    assert_eq!(h.damage(), Some(687));
+    for t in 8..12 {
+        h.update(t * 1000, Some([2, 4, 887]), false);
+    }
+    assert_eq!(h.damage(), Some(887));
 }
