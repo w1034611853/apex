@@ -85,6 +85,7 @@ pub(super) fn tsv(raw: &str, size: (u32, u32)) -> Vec<OcrBox> {
 pub enum OcrScreenKind {
     Summary,
     Ranked,
+    PreMatch,
     Lobby,
     Unknown,
 }
@@ -96,6 +97,17 @@ const D: &[&str] = &["伤害", "傷害", "DAMAGE"];
 const PLACE: &[&str] = &["小队排名", "小隊排名", "SQUADPLACED"];
 const WIN: &[&str] = &["捍卫者", "捍衛者", "冠军", "冠軍", "CHAMPION"];
 const RP: &[&str] = &["排位", "積分", "积分", "RP", "RANKED"];
+const ENTRY_COST: &[&str] = &[
+    "ENTRYCOST",
+    "入场费",
+    "入場費",
+    "门票",
+    "門票",
+    "参赛花费",
+    "參賽花費",
+    "参赛费用",
+    "參賽費用",
+];
 fn unsigned_balance(text: &str) -> Option<i64> {
     let digits = text.trim_end_matches("RP").replace(',', "");
     if digits.len() > 6 || !digits.bytes().all(|v| v.is_ascii_digit()) {
@@ -119,15 +131,23 @@ pub fn ranked_progress(boxes: &[OcrBox]) -> bool {
             && boxes
                 .iter()
                 .any(|b| change_slot(b) && b.key().starts_with(['+', '-', '−', '＋', '－']))
+        || boxes.iter().any(|b| {
+            (0.35..0.40).contains(&b.x) && (0.13..0.18).contains(&b.y) && b.key().contains("排位")
+        }) && boxes
+            .iter()
+            .any(|b| (0.24..0.42).contains(&b.y) && b.x > 0.34 && b.key().contains("RP"))
 }
 pub fn classify_ocr_screen(boxes: &[OcrBox]) -> OcrScreenKind {
     let s = boxes.iter().map(OcrBox::key).collect::<Vec<_>>().join(" ");
     // A breakdown can list kills too. A ranked navigation tab by itself
     // is weaker evidence than the actual squad card labels.
-    if ranked_progress(boxes)
-        || s.contains("ENTRYCOST")
-        || (has(&s, RP) && semantic(&s).rp_delta.is_some())
+    if ranked_progress(boxes) {
+        OcrScreenKind::Ranked
+    } else if has(&s, &["大厅段位", "大廳段位", "小队段位", "小隊段位"])
+        || has(&s, &["排位赛", "排位賽"]) && has(&s, ENTRY_COST)
     {
+        OcrScreenKind::PreMatch
+    } else if s.contains("ENTRYCOST") || (has(&s, RP) && semantic(&s).rp_delta.is_some()) {
         OcrScreenKind::Ranked
     } else if has(&s, WIN)
         || has(&s, PLACE)
@@ -162,6 +182,30 @@ fn nearby<'a, T>(
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|p| p.1)
 }
+pub fn summary_player_name(boxes: &[OcrBox], hint: &str) -> Option<String> {
+    let name = hint
+        .split_whitespace()
+        .collect::<String>()
+        .to_ascii_uppercase();
+    boxes
+        .iter()
+        .filter(|b| (0.22..0.55).contains(&b.y))
+        .find(|b| {
+            b.key() == name
+                || b.key()
+                    .split_once(']')
+                    .is_some_and(|(_, suffix)| suffix == name)
+        })
+        .map(|b| {
+            b.text
+                .trim()
+                .rsplit_once(']')
+                .map_or(b.text.trim(), |(_, name)| name.trim())
+                .split_whitespace()
+                .collect()
+        })
+}
+
 /// Use the same name match for the spatial parser and the fixed center ROI.
 /// Prefer a full name over another squad member with a shared prefix.
 pub fn player_column(boxes: &[OcrBox], hint: &str) -> Option<f32> {
@@ -185,11 +229,17 @@ pub fn player_column(boxes: &[OcrBox], hint: &str) -> Option<f32> {
 }
 
 pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) -> SummaryStats {
+    if classify_ocr_screen(boxes) == OcrScreenKind::PreMatch {
+        return SummaryStats::default();
+    }
     if let [b] = boxes
         && b.w == 1.
         && b.h == 1.
     {
-        return semantic(&b.text);
+        let mut stats = semantic(&b.text);
+        stats.rank_points =
+            super::absolute_rank_points(stats.rank_tier.as_deref(), stats.rank_points);
+        return stats;
     }
     let mut stats = SummaryStats::default();
     let top = || boxes.iter().filter(|b| b.y < 0.30);
@@ -240,15 +290,15 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
                 .iter()
                 .filter(|b| b.x < 0.50)
                 .find_map(|b| semantic(&b.text).rank_tier);
+            stats.rank_points =
+                super::absolute_rank_points(stats.rank_tier.as_deref(), stats.rank_points);
             return stats;
         }
-        let fees: Vec<_> = boxes
-            .iter()
-            .filter(|b| b.key().contains("ENTRYCOST"))
-            .collect();
+        let fees: Vec<_> = boxes.iter().filter(|b| has(&b.key(), ENTRY_COST)).collect();
         let eligible = |b: &&OcrBox| {
             // The live rank badge shows a provisional change next to squad counts.
             !(b.x > 0.90 && b.y < 0.20)
+                && !has(&b.key(), ENTRY_COST)
                 && !fees.iter().any(|fee| {
                     (fee.y - b.y).abs() < 0.02 && (fee.x..=fee.x + fee.w + 0.18).contains(&b.x)
                 })
@@ -256,26 +306,39 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
         for b in boxes.iter().filter(eligible) {
             let key = b.key();
             let parsed = semantic(&b.text);
-            if has(&key, RP) || parsed.rank_tier.is_some() {
-                let tier_anchor = b.x < 0.50 && parsed.rank_tier.is_some();
-                if b.x < 0.50 {
-                    stats.rank_tier = parsed.rank_tier.or(stats.rank_tier);
-                }
+            let tier_anchor = b.x < 0.50 && parsed.rank_tier.is_some();
+            if tier_anchor {
+                stats.rank_tier = parsed.rank_tier.clone().or(stats.rank_tier);
+            }
+            let final_change = tier_anchor
+                || has(
+                    &key,
+                    &[
+                        "赢得的排位点数",
+                        "失去的排位点数",
+                        "排位分变化",
+                        "RANKEDPOINTS",
+                        "TOTALRPCHANGE",
+                    ],
+                );
+            if final_change {
                 stats.rp_delta = parsed.rp_delta.or(stats.rp_delta).or_else(|| {
                     nearby(b, boxes.iter().filter(eligible), |v| {
                         let start = v.find(['+', '-', '−', '＋', '－'])?;
                         semantic(&format!("{}RP", &v[start..])).rp_delta
                     })
                 });
-                if stats.rank_points.is_none() && tier_anchor {
-                    stats.rank_points = parsed.rank_points.or_else(|| {
-                        nearby(b, boxes.iter().filter(eligible), |v| {
-                            unsigned_balance(v).filter(|n| *n >= 100)
-                        })
-                    });
-                }
+            }
+            if stats.rank_points.is_none() && tier_anchor {
+                stats.rank_points = parsed.rank_points.or_else(|| {
+                    nearby(b, boxes.iter().filter(eligible), |v| {
+                        unsigned_balance(v).filter(|n| *n >= 100)
+                    })
+                });
             }
         }
+        stats.rank_points =
+            super::absolute_rank_points(stats.rank_tier.as_deref(), stats.rank_points);
         return stats;
     }
     let mut anchors: Vec<_> = boxes
@@ -389,7 +452,7 @@ fn spatial() {
             None
         );
     }
-    for (points, expected) in [("59RP", 59), ("429 RP", 429), ("12,450RP", 12450)] {
+    for (points, expected) in [("59RP", None), ("429 RP", None), ("12,450RP", Some(12450))] {
         let actual = parse_spatial_summary(
             &[
                 bx(0.44, 0.20, "-38"),
@@ -401,7 +464,7 @@ fn spatial() {
             ],
             None,
         );
-        assert_eq!(actual.rank_points, Some(expected));
+        assert_eq!(actual.rank_points, expected);
         assert_eq!(actual.rp_delta, Some(-38));
         assert_eq!(actual.rank_tier, None);
     }
@@ -463,7 +526,10 @@ fn spatial() {
     let ranked = [
         bx(0.1, 0.2, "Entry cost"),
         bx(0.22, 0.2, "-45 RP"),
-        bx(0.1, 0.3, "Kills"),
+        bx(0.1, 0.25, "参赛花费"),
+        bx(0.22, 0.25, "-48 RP"),
+        bx(0.1, 0.3, "击杀上限调整"),
+        bx(0.22, 0.3, "-8 RP"),
         bx(0.1, 0.5, "Gold III +128"),
     ];
     assert_eq!(parse_spatial_summary(&ranked, None).rp_delta, Some(128));
@@ -471,7 +537,7 @@ fn spatial() {
         &[
             bx(0.3, 0.2, "Diamond II"),
             bx(0.3, 0.25, "12,345"),
-            bx(0.6, 0.4, "RP"),
+            bx(0.6, 0.4, "TOTAL RP CHANGE"),
             bx(0.7, 0.4, "-45"),
         ],
         None,
@@ -527,5 +593,51 @@ fn champion_jpeg() {
         (s.placement, s.kills, s.assists, s.damage, s.survival_secs),
         (Some(1), Some(5), Some(5), Some(1800), Some(788)),
         "{b:?}"
+    );
+}
+
+#[test]
+fn summary_name_confirmation_does_not_merge_distinct_accounts() {
+    let bx = |x, text: &str| OcrBox {
+        text: text.into(),
+        x,
+        y: 0.30,
+        w: 0.16,
+        h: 0.03,
+    };
+    let boxes = [
+        bx(0.06, "星大派大星ovo"),
+        bx(0.38, "MisakaMikoto008"),
+        bx(0.70, "SpIkEN9Zzz"),
+    ];
+    assert_eq!(
+        summary_player_name(&boxes, "MisakaMikoto008").as_deref(),
+        Some("MisakaMikoto008")
+    );
+    assert_eq!(summary_player_name(&boxes, "MisakaMikoto6606"), None);
+    assert_eq!(player_column(&boxes, "MisakaMikoto6606"), None);
+    assert!(player_column(&boxes, "MisakaMikoto008").is_some());
+}
+
+#[test]
+fn pre_match_loading_rp_is_never_a_match_result() {
+    let bx = |x, y, text: &str| OcrBox {
+        text: text.into(),
+        x,
+        y,
+        w: 0.16,
+        h: 0.03,
+    };
+    let loading = [
+        bx(0.02, 0.04, "排位赛 世界尽头"),
+        bx(0.02, 0.12, "小队段位：白金 MisakaMikoto6606"),
+        bx(0.02, 0.82, "大厅段位：白金 I"),
+        bx(0.04, 0.87, "203 RP"),
+        bx(0.82, 0.87, "参赛花费：48 RP"),
+    ];
+    assert_eq!(classify_ocr_screen(&loading), OcrScreenKind::PreMatch);
+    assert_eq!(
+        parse_spatial_summary(&loading, None),
+        SummaryStats::default()
     );
 }

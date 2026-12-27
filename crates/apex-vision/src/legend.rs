@@ -203,25 +203,27 @@ impl SelectRow {
     }
     pub fn username(&self, img: &RgbImage, ocr: &dyn OcrBackend) -> Option<String> {
         let (x, y, end, bottom) = self.ink(img)?;
-        let (w, h) = (end - x + 1, bottom - y);
-        let mut mask = RgbImage::from_pixel(w + 16, h + 16, Rgb([255; 3]));
-        for j in 0..h {
-            for i in 0..w {
-                if amber(img.get_pixel(x + i, y + j).0) {
-                    mask.put_pixel(i + 8, j + 8, Rgb([0; 3]));
-                }
+        let left = x.saturating_sub(4);
+        let top = y.saturating_sub(4);
+        let right = (end + 5).min(img.width());
+        let bottom = (bottom + 4).min(img.height());
+        let crop = imageops::crop_imm(img, left, top, right - left, bottom - top).to_image();
+        let scale = if bottom - top < 45 { 3 } else { 2 };
+        let crop = imageops::resize(
+            &crop,
+            crop.width() * scale,
+            crop.height() * scale,
+            imageops::CatmullRom,
+        );
+        let mask = RgbImage::from_fn(crop.width(), crop.height(), |x, y| {
+            if amber(crop.get_pixel(x, y).0) {
+                Rgb([0; 3])
+            } else {
+                Rgb([255; 3])
             }
-        }
-        if h < 30 {
-            mask = imageops::resize(
-                &mask,
-                mask.width() * 2,
-                mask.height() * 2,
-                imageops::CatmullRom,
-            );
-        }
+        });
         let text = ocr
-            .recognize_text(&mask)
+            .recognize_username(&mask)
             .ok()?
             .split_whitespace()
             .collect::<String>();
@@ -517,6 +519,24 @@ mod tests {
                 assert_eq!(scores.winner(0.72, 0.14), Some(r.zh), "{}", r.en);
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires APEX_LEGEND_JPEG and Tesseract"]
+    fn real_amber_username_is_not_thickened_into_sixes() {
+        let img = image::open(std::env::var("APEX_LEGEND_JPEG").unwrap())
+            .unwrap()
+            .to_rgb8();
+        let row = self_row(
+            &img,
+            FrameGeometry::new(img.width(), img.height(), AspectMode::Auto),
+        )
+        .unwrap();
+        assert_eq!(
+            row.username(&img, &crate::summary_ocr::Tesseract)
+                .as_deref(),
+            Some("MisakaMikoto008")
+        );
     }
 
     #[test]

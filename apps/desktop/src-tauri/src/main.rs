@@ -148,6 +148,10 @@ fn delete_account(app: AppHandle, account_name: String) -> Result<u64> {
     run(&app, |db, _| Ok(db.delete_account(&account_name)?))
 }
 #[tauri::command]
+fn rename_account(app: AppHandle, old_name: String, new_name: String) -> Result<u64> {
+    run(&app, |db, _| Ok(db.rename_account(&old_name, &new_name)?))
+}
+#[tauri::command]
 fn seed_demo_data(app: AppHandle) -> Result<()> {
     run(&app, |db, _| {
         for mut r in serde_json::from_str::<Vec<Review>>(include_str!("../../src/demo.json"))? {
@@ -323,6 +327,7 @@ fn main() {
             get_heatmap,
             list_accounts,
             delete_account,
+            rename_account,
             seed_demo_data,
             analyze_match
         ])

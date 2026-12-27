@@ -11,6 +11,9 @@ pub trait OcrBackend {
     fn recognize_text(&self, img: &RgbImage) -> io::Result<String> {
         self.full_frame(&imageops::grayscale(img))
     }
+    fn recognize_username(&self, img: &RgbImage) -> io::Result<String> {
+        self.recognize_text(img)
+    }
     fn recognize_boxes(&self, img: &RgbImage) -> io::Result<Vec<OcrBox>> {
         Ok(vec![OcrBox {
             text: self.recognize_text(img)?,
@@ -27,6 +30,12 @@ pub trait OcrBackend {
 }
 pub struct Tesseract;
 impl OcrBackend for Tesseract {
+    fn recognize_username(&self, img: &RgbImage) -> io::Result<String> {
+        run_tesseract(
+            &image::DynamicImage::ImageLuma8(imageops::grayscale(img)),
+            &["--psm", "13", "-l", "eng"],
+        )
+    }
     fn recognize_boxes(&self, img: &RgbImage) -> io::Result<Vec<OcrBox>> {
         let gray = imageops::grayscale(img);
         let read = |g: &image::DynamicImage| {
@@ -290,12 +299,68 @@ pub fn parse(
         .collect()
 }
 
+pub fn absolute_rank_points(tier: Option<&str>, points: Option<i64>) -> Option<i64> {
+    let points = points.filter(|v| *v >= 0)?;
+    let Some(tier) = tier else {
+        return (points >= 1000).then_some(points);
+    };
+    let normalized = tier.to_ascii_lowercase();
+    let minimum = if ["菜鸟", "菜鳥", "rookie"]
+        .iter()
+        .any(|v| normalized.contains(v))
+    {
+        0
+    } else if ["青铜", "青銅", "bronze"]
+        .iter()
+        .any(|v| normalized.contains(v))
+    {
+        1000
+    } else if ["白银", "白銀", "silver"]
+        .iter()
+        .any(|v| normalized.contains(v))
+    {
+        3000
+    } else if ["黄金", "黃金", "gold"]
+        .iter()
+        .any(|v| normalized.contains(v))
+    {
+        5000
+    } else if ["白金", "铂金", "鉑金", "platinum"]
+        .iter()
+        .any(|v| normalized.contains(v))
+    {
+        8000
+    } else if ["钻石", "鑽石", "diamond"]
+        .iter()
+        .any(|v| normalized.contains(v))
+    {
+        11000
+    } else if ["大师", "大師", "猎杀", "獵殺", "master", "predator"]
+        .iter()
+        .any(|v| normalized.contains(v))
+    {
+        15000
+    } else {
+        return None;
+    };
+    (points >= minimum).then_some(points)
+}
+
 pub struct AutoOcrBackend;
 pub fn default_ocr_backend() -> AutoOcrBackend {
     AutoOcrBackend
 }
 
 impl OcrBackend for AutoOcrBackend {
+    fn recognize_username(&self, img: &RgbImage) -> io::Result<String> {
+        #[cfg(windows)]
+        if let Ok(text) = WindowsOcrBackend.recognize_username(img)
+            && !text.trim().is_empty()
+        {
+            return Ok(text);
+        }
+        Tesseract.recognize_username(img)
+    }
     fn recognize_boxes(&self, img: &RgbImage) -> io::Result<Vec<OcrBox>> {
         #[cfg(windows)]
         if let Ok(b) = WindowsOcrBackend.recognize_boxes(img) {
@@ -548,8 +613,22 @@ fn semantic(raw: &str) -> SummaryStats {
             .find(|v| rest.starts_with(v))
             .map_or_else(||tier.to_owned(),|v|format!("{tier} {v}"))
     });
-    let rp_delta = num(capture!(r"([+-][0-9]+)(?:RP|排位分|積分|积分|点数|點數)"))
-        .or_else(|| num(capture!(r"(?:RP|排位分|積分|积分|点数|點數):?([+-][0-9]+)")))
+    static ENTRY_COST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)(?:entrycost|入场费|入場費|门票|門票|参赛花费|參賽花費|参赛费用|參賽費用)[:：]?[+-][0-9]+(?:RP|排位分|積分|积分|点数|點數)?",
+        )
+        .unwrap()
+    });
+    let ranked_text = ENTRY_COST.replace_all(&text, "");
+    static SIGNED_RP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)(?:([+-][0-9]+)(?:RP|排位分|積分|积分|点数|點數)|(?:RP|排位分|積分|积分|点数|點數):?([+-][0-9]+))",
+        )
+        .unwrap()
+    });
+    let rp_delta = SIGNED_RP
+        .captures(&ranked_text)
+        .and_then(|m| num(m.get(1).or(m.get(2)).map(|v| v.as_str())))
         .filter(|v| (-150..=1000).contains(v));
     // A signed entry fee or bonus must never become the unsigned RP balance.
     static SIGNED: std::sync::LazyLock<regex::Regex> =
@@ -745,4 +824,33 @@ fn strict_card_rows() {
         let s = semantic(&format!("击杀/助攻/击倒 {bad}"));
         assert_eq!((s.kills, s.assists, s.knocks), (None, None, None));
     }
+}
+
+#[test]
+fn division_local_and_implausible_total_rp_are_rejected() {
+    for (tier, points, expected) in [
+        ("白金 III", 683, None),
+        ("黄金 III", 442, None),
+        ("Platinum I", 951, None),
+        ("白金 I", 203, None),
+        ("白金", 203, None),
+        ("白金 I", 11203, Some(11203)),
+        ("钻石 IV", 999, None),
+        ("钻石 IV", 11999, Some(11999)),
+        ("大师", 14999, None),
+        ("大师", 15000, Some(15000)),
+    ] {
+        assert_eq!(
+            absolute_rank_points(Some(tier), Some(points)),
+            expected,
+            "{tier} {points}"
+        );
+    }
+    assert_ne!(absolute_rank_points(Some("白金 I"), Some(203)), Some(203));
+    assert_eq!(absolute_rank_points(None, Some(203)), None);
+    assert_eq!(absolute_rank_points(None, Some(11203)), Some(11203));
+    assert_eq!(
+        semantic("参赛花费 -48 RP 赢得的排位点数 +207 RP").rp_delta,
+        Some(207)
+    );
 }

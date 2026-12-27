@@ -183,7 +183,7 @@ fn upgrade_keeps_existing_stats() -> rusqlite::Result<()> {
             participations: Some(1),
             damage: Some(1024),
             survival_secs: Some(60),
-            rp_delta: Some(-5),
+            rp_delta: None,
             ..Default::default()
         })
     );
@@ -397,5 +397,66 @@ fn ranked_updates_backfill_account_without_overwriting_it() -> rusqlite::Result<
     )
     .unwrap();
     assert_eq!(deserialized.account_name, "MisakaMikoto008");
+    Ok(())
+}
+
+#[test]
+fn rename_account_renames_and_merges_without_losing_match_data() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    for (id, account) in [
+        ("typo", "MisakaMikoto6606"),
+        ("correct", "MisakaMikoto008"),
+        ("other", "xgboost"),
+    ] {
+        let mut review = sample(id, "Olympus");
+        review.game.account_name = account.into();
+        db.save(&review)?;
+    }
+
+    assert_eq!(
+        db.rename_account(" MisakaMikoto6606 ", " MisakaMikoto008 ")?,
+        1
+    );
+    let accounts = db.list_accounts()?;
+    assert_eq!(
+        accounts
+            .iter()
+            .map(|a| (a.account_name.as_str(), a.match_count))
+            .collect::<Vec<_>>(),
+        [("MisakaMikoto008", 2), ("xgboost", 1)]
+    );
+    let typo = db.review("typo")?.unwrap();
+    assert_eq!(typo.game.account_name, "MisakaMikoto008");
+    assert_eq!(typo.combat_events.len(), 3);
+    assert_eq!(typo.track_points.len(), 1);
+    assert_eq!(typo.ring_zones.len(), 1);
+
+    assert_eq!(db.rename_account("MisakaMikoto008", "Renamed")?, 2);
+    assert_eq!(
+        db.list_for_account(Filter::default(), Some("Renamed"))?
+            .len(),
+        2
+    );
+    assert_eq!(db.review("other")?.unwrap().game.account_name, "xgboost");
+    Ok(())
+}
+
+#[test]
+fn implausible_ranked_stats_are_rejected_on_save_and_update() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let mut review = sample("champion", "Olympus");
+    let stats = review.stats.as_mut().unwrap();
+    stats.placement = Some(1);
+    stats.kills = Some(3);
+    stats.assists = Some(10);
+    stats.rp_delta = Some(-8);
+    stats.rank_tier = Some("白金 I".into());
+    stats.rank_points = Some(203);
+    db.save(&review)?;
+    let stats = db.stats("champion")?.unwrap();
+    assert_eq!((stats.rp_delta, stats.rank_points), (None, None));
+
+    assert!(!db.update_match_ranked_stats("champion", Some("白金 I"), Some(203), Some(-8),)?);
+    assert!(db.update_match_ranked_stats("champion", Some("白金 I"), Some(11203), Some(203),)?);
     Ok(())
 }
