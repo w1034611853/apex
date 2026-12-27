@@ -399,7 +399,7 @@ impl MapTracker {
         }
         let extra: &[u32] = match self.pack.season.as_str() {
             "s2026-ranked/worlds_edge" => &[106, 95],
-            "s2026-ranked/e_district" => &[79],
+            "s2026-ranked/e_district" => &[79, 100],
             "s2026-ranked/storm_point" => &[67],
             _ => &[],
         };
