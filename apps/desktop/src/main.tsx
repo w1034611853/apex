@@ -273,10 +273,47 @@ const pois: Record<string, string[]> = {
   "Broken Moon": ["The Core", "Terraformer", "The Divide"],
   "E-District": ["Resort", "City Hall", "Stadium"],
 };
+const mapKeys: Record<string, string> = {
+  世界尽头: "worlds_edge",
+  "World's Edge": "worlds_edge",
+  风暴点: "storm_point",
+  "Storm Point": "storm_point",
+  电涌区: "e_district",
+  "E-District": "e_district",
+};
+function trackSegments(points: Review["track_points"]) {
+  const segments: Review["track_points"][] = [];
+  for (const point of points) {
+    const previous = segments.at(-1)?.at(-1);
+    if (
+      previous &&
+      point.timestamp_ms - previous.timestamp_ms <= 30000 &&
+      Math.hypot(point.map_x - previous.map_x, point.map_y - previous.map_y) <=
+        250
+    ) {
+      segments.at(-1)!.push(point);
+    } else {
+      segments.push([point]);
+    }
+  }
+  return segments;
+}
 function Grid({ name, children }: { name: string; children: ReactNode }) {
+  const key = mapKeys[name];
   return (
-    <div className="grid">
-      <svg viewBox="0 0 1000 1000">
+    <div className="grid" style={{ overflow: "hidden" }}>
+      <svg viewBox="0 0 1000 1000" style={{ overflow: "hidden" }}>
+        {desktop && key && (
+          <image
+            href={`apexmedia://localhost/map/${key}.jpg`}
+            x={0}
+            y={0}
+            width={1000}
+            height={1000}
+            opacity={0.85}
+            preserveAspectRatio="none"
+          />
+        )}
         {Array.from({ length: 10 }, (_, i) => (
           <text key={i} x={40 + i * 100} y={32} fill="#79899c" fontSize={22}>
             {String.fromCharCode(65 + i)}
@@ -373,7 +410,7 @@ function Replay({ r }: { r: Review }) {
         }
       >
         <Grid name={r.game.map_name}>
-          <svg viewBox="0 0 1000 1000">
+          <svg viewBox="0 0 1000 1000" style={{ overflow: "hidden" }}>
             {r.ring_zones
               .filter((z) => rings.includes(z.round))
               .map((z) => (
@@ -388,15 +425,16 @@ function Replay({ r }: { r: Review }) {
                   strokeDasharray="11 6"
                 />
               ))}
-            <polyline
-              points={r.track_points
-                .map((q) => q.map_x + "," + q.map_y)
-                .join(" ")}
-              stroke="#ade4ef"
-              strokeWidth="5"
-              strokeLinejoin="round"
-              fill="none"
-            />
+            {trackSegments(r.track_points).map((segment, i) => (
+              <polyline
+                key={i}
+                points={segment.map((q) => q.map_x + "," + q.map_y).join(" ")}
+                stroke="#ade4ef"
+                strokeWidth="5"
+                strokeLinejoin="round"
+                fill="none"
+              />
+            ))}
             {r.combat_events.map(
               (e) =>
                 e.map_x != null &&

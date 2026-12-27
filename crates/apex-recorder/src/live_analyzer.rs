@@ -575,14 +575,28 @@ impl Snapshot {
         let (times, mut fixes): (Vec<_>, Vec<_>) =
             self.path.into_iter().filter(|_| side != 0).unzip();
         minimap::smooth(&mut fixes, side as f32 / 2.);
-        let track_points: Vec<_> = times
+        let mut normalized: Vec<_> = times
             .into_iter()
             .zip(fixes)
+            .map(|(t, fix)| {
+                (
+                    t,
+                    fix.map(|p| minimap::Fix {
+                        x: p.x / 512.,
+                        y: p.y / 512.,
+                        ..p
+                    }),
+                )
+            })
+            .collect();
+        minimap::filter_normalized(&mut normalized);
+        let track_points: Vec<_> = normalized
+            .into_iter()
             .filter_map(|(timestamp_ms, f)| {
                 f.map(|p| TrackPoint {
                     timestamp_ms,
-                    map_x: p.x as f64 * 1000. / 512.,
-                    map_y: p.y as f64 * 1000. / 512.,
+                    map_x: p.x as f64 * 1000.,
+                    map_y: p.y as f64 * 1000.,
                     confidence: p.confidence.clamp(0., 1.).into(),
                 })
             })

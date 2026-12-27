@@ -34,6 +34,27 @@ pub fn serve(req: Request<Vec<u8>>, allowed: impl FnOnce(&Path) -> bool) -> Resp
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
         return error(405);
     }
+    if let Some(key) = req
+        .uri()
+        .path()
+        .strip_prefix("/map/")
+        .and_then(|path| path.strip_suffix(".jpg"))
+    {
+        let Some(jpeg) = apex_pipeline::embedded_map_jpeg(key) else {
+            return error(404);
+        };
+        return Response::builder()
+            .header("Content-Type", "image/jpeg")
+            .header("Content-Length", jpeg.len())
+            .header("Cache-Control", "public, max-age=31536000, immutable")
+            .header("X-Content-Type-Options", "nosniff")
+            .body(if req.method() == Method::HEAD {
+                vec![]
+            } else {
+                jpeg.to_vec()
+            })
+            .unwrap();
+    }
     let Ok(raw) = percent_encoding::percent_decode_str(req.uri().path().trim_start_matches('/'))
         .decode_utf8()
     else {
@@ -145,6 +166,30 @@ mod tests {
         }
         assert_eq!(range("bytes=0-", 0), None);
     }
+    #[test]
+    fn serves_embedded_maps() {
+        let res = serve(
+            Request::get("apexmedia://localhost/map/worlds_edge.jpg")
+                .body(vec![])
+                .unwrap(),
+            |_| panic!("embedded maps do not use filesystem scope"),
+        );
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.headers()["content-type"], "image/jpeg");
+        assert_eq!(
+            res.headers()["cache-control"],
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(&res.body()[..2], &[0xff, 0xd8]);
+        let missing = serve(
+            Request::get("apexmedia://localhost/map/unknown.jpg")
+                .body(vec![])
+                .unwrap(),
+            |_| true,
+        );
+        assert_eq!(missing.status(), 404);
+    }
+
     #[test]
     fn slices() {
         let path = std::env::temp_dir().join(format!("apex test {}.mp4", std::process::id()));

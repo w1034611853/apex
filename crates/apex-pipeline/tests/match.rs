@@ -144,15 +144,17 @@ fn automatic_map_and_death() -> anyhow::Result<()> {
             Rgb([90; 3])
         }
     });
-    frame.save(input.join("0.png"))?;
+    for i in 0..21 {
+        frame.save(input.join(format!("{i:02}.png")))?;
+    }
     let mut recap = RgbImage::new(640, 360);
     for y in 234..239 {
         for x in 240..390 {
             recap.put_pixel(x, y, Rgb(if x < 300 { [220, 40, 40] } else { [255; 3] }));
         }
     }
-    recap.save(input.join("1.png"))?;
-    recap.save(input.join("2.png"))?;
+    recap.save(input.join("21.png"))?;
+    recap.save(input.join("22.png"))?;
     let review = analyze(
         &mut Store::open(root.join("auto.db"))?,
         Match {
@@ -183,7 +185,7 @@ fn automatic_map_and_death() -> anyhow::Result<()> {
             .filter(|e| e.kind == "death")
             .map(|e| e.timestamp_ms)
             .collect::<Vec<_>>(),
-        [250]
+        [5250]
     );
     Ok(())
 }

@@ -32,6 +32,20 @@ const EMBEDDED: &[(&str, &str, &[u8])] = &[
 
 pub const EMBEDDED_PACK_COUNT: usize = EMBEDDED.len();
 
+pub fn embedded_map_jpeg(map_name_or_id: &str) -> Option<&'static [u8]> {
+    let name = match map_name_or_id.trim().to_lowercase().as_str() {
+        "世界尽头" | "worlds_edge" | "world's edge" | "s2026-ranked/worlds_edge" => {
+            "worlds_edge"
+        }
+        "风暴点" | "storm_point" | "storm point" | "s2026-ranked/storm_point" => "storm_point",
+        "电涌区" | "e_district" | "e-district" | "s2026-ranked/e_district" => "e_district",
+        _ => return None,
+    };
+    EMBEDDED
+        .iter()
+        .find_map(|(key, _, jpeg)| (*key == name).then_some(*jpeg))
+}
+
 /// Live capture and startup diagnostics use the same bytes, independently
 /// of the launch directory, loose JSON files, and temporary directories.
 pub fn embedded_maps() -> impl Iterator<Item = (Pack, image::GrayImage)> {
@@ -82,6 +96,23 @@ fn embedded_maps_are_present_and_decodable() {
         assert_eq!(pack.season, format!("s2026-ranked/{name}"));
         assert_eq!(img.dimensions(), (512, 512));
     }
+}
+
+#[test]
+fn embedded_map_jpeg_accepts_ids_and_display_names() {
+    for names in [
+        ["世界尽头", "worlds_edge", "World's Edge"],
+        ["风暴点", "storm_point", "Storm Point"],
+        ["电涌区", "e_district", "E-District"],
+    ] {
+        for name in names {
+            let jpeg = embedded_map_jpeg(name).unwrap();
+            assert!(jpeg.len() > 4);
+            assert_eq!(&jpeg[..2], &[0xff, 0xd8]);
+            assert_eq!(&jpeg[jpeg.len() - 2..], &[0xff, 0xd9]);
+        }
+    }
+    assert!(embedded_map_jpeg("unknown").is_none());
 }
 
 pub fn analyze_match_auto(

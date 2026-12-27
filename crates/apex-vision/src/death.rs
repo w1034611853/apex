@@ -180,6 +180,8 @@ pub struct LifeDetector {
     state: LifeState,
     pending: Option<Pending>,
     alive_since: Option<i64>,
+    hud_since: Option<i64>,
+    gameplay_ready: bool,
 }
 #[derive(Default, PartialEq, Eq, Debug)]
 pub struct LifeEvents {
@@ -200,6 +202,17 @@ impl LifeDetector {
         in_match_hud: bool,
     ) -> LifeEvents {
         let mut out = LifeEvents::default();
+        if in_match_hud {
+            let start = *self.hud_since.get_or_insert(ms);
+            self.gameplay_ready |= ms - start >= 5000 || ms >= 25000;
+        } else {
+            self.hud_since = None;
+        }
+        if !self.gameplay_ready {
+            self.pending = None;
+            self.alive_since = None;
+            return out;
+        }
         let eliminated = spectating
             || matches!(
                 cue,
@@ -257,17 +270,19 @@ impl LifeDetector {
 #[test]
 fn one_life_counts_once_until_confirmed_respawn() {
     let mut life = LifeDetector::default();
+    life.feed(0, None, false, false, true);
+    life.feed(5000, None, false, false, true);
     assert_eq!(
-        life.feed(0, Some(Signal::Waiting), false, false, false)
+        life.feed(6000, Some(Signal::Waiting), false, false, false)
             .death,
         None
     );
     assert_eq!(
-        life.feed(250, Some(Signal::Waiting), false, false, false)
+        life.feed(6250, Some(Signal::Waiting), false, false, false)
             .death,
-        Some(0)
+        Some(6000)
     );
-    for t in [500, 1000, 15000] {
+    for t in [6500, 7000, 15000] {
         assert_eq!(life.feed(t, None, true, true, false).death, None);
     }
     for t in [16000, 17000, 18000] {
@@ -286,14 +301,16 @@ fn one_life_counts_once_until_confirmed_respawn() {
 #[test]
 fn downed_is_not_death_and_enemy_wipe_is_not_an_input() {
     let mut life = LifeDetector::default();
-    life.feed(0, Some(Signal::Downed), false, false, true);
+    life.feed(0, None, false, false, true);
+    life.feed(5000, None, false, false, true);
+    life.feed(6000, Some(Signal::Downed), false, false, true);
     assert_eq!(
-        life.feed(250, Some(Signal::Downed), false, false, true)
+        life.feed(6250, Some(Signal::Downed), false, false, true)
             .downed,
-        Some(0)
+        Some(6000)
     );
     assert_eq!(
-        life.feed(500, Some(Signal::Downed), false, false, true)
+        life.feed(6500, Some(Signal::Downed), false, false, true)
             .death,
         None
     );
@@ -312,14 +329,42 @@ fn downed_is_not_death_and_enemy_wipe_is_not_an_input() {
 #[test]
 fn recap_requires_post_match_context() {
     let mut life = LifeDetector::default();
-    life.feed(0, Some(Signal::Recap), false, false, true);
-    life.feed(250, Some(Signal::Recap), false, false, true);
+    life.feed(0, None, false, false, true);
+    life.feed(5000, None, false, false, true);
+    life.feed(6000, Some(Signal::Recap), false, false, true);
+    life.feed(6250, Some(Signal::Recap), false, false, true);
     assert_eq!(life.state(), LifeState::Alive);
-    life.feed(500, Some(Signal::Recap), false, true, false);
+    life.feed(6500, Some(Signal::Recap), false, true, false);
     assert_eq!(
-        life.feed(750, Some(Signal::Recap), false, true, false)
+        life.feed(6750, Some(Signal::Recap), false, true, false)
             .death,
-        Some(500)
+        Some(6500)
+    );
+}
+
+#[test]
+fn loading_cues_stay_silent_until_live_hud_is_confirmed() {
+    let mut life = LifeDetector::default();
+    for ms in (0..=25000).step_by(250) {
+        assert_eq!(
+            life.feed(ms, Some(Signal::Waiting), false, false, false),
+            LifeEvents::default()
+        );
+    }
+    life.feed(26000, None, false, false, true);
+    life.feed(30000, None, false, false, true);
+    assert_eq!(
+        life.feed(30500, None, true, false, false),
+        LifeEvents::default()
+    );
+    life.feed(31000, None, false, false, true);
+    assert_eq!(
+        life.feed(32000, None, true, false, false),
+        LifeEvents::default()
+    );
+    assert_eq!(
+        life.feed(32250, None, true, false, false).death,
+        Some(32000)
     );
 }
 

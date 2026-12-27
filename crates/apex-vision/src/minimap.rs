@@ -146,6 +146,62 @@ fn ncc(m: &GrayImage, t: &GrayImage, x: i32, y: i32, s: u32) -> f32 {
     }
     (ab - a * b / n) / (va * vb).sqrt()
 }
+fn normalized_jump(a: (i64, Fix), b: (i64, Fix)) -> f32 {
+    let dt_secs = (b.0 - a.0).max(0) as f32 / 1000.;
+    0.14_f32.max(0.045 * dt_secs)
+}
+
+fn coherent(path: &[(i64, Option<Fix>)], indices: &[usize]) -> bool {
+    indices.windows(2).all(|pair| {
+        let (a, b) = (path[pair[0]], path[pair[1]]);
+        match (a, b) {
+            ((at, Some(a)), (bt, Some(b))) => {
+                (a.x - b.x).hypot(a.y - b.y) <= normalized_jump((at, a), (bt, b))
+            }
+            _ => false,
+        }
+    })
+}
+
+pub fn filter_normalized(path: &mut [(i64, Option<Fix>)]) {
+    for (_, fix) in path.iter_mut() {
+        if let Some(fix) = fix {
+            fix.x = fix.x.clamp(0., 1.);
+            fix.y = fix.y.clamp(0., 1.);
+        }
+    }
+    let mut anchor: Option<(i64, Fix)> = None;
+    let mut pending: Vec<usize> = Vec::new();
+    for i in 0..path.len() {
+        let (t, Some(fix)) = path[i] else {
+            continue;
+        };
+        let Some((last_t, last)) = anchor else {
+            anchor = Some((t, fix));
+            continue;
+        };
+        if (last.x - fix.x).hypot(last.y - fix.y) <= normalized_jump((last_t, last), (t, fix)) {
+            for &rejected in &pending {
+                path[rejected].1 = None;
+            }
+            pending.clear();
+            anchor = Some((t, fix));
+            continue;
+        }
+        pending.push(i);
+        if pending.len() >= 3 && coherent(path, &pending[pending.len() - 3..]) {
+            for &rejected in &pending[..pending.len() - 3] {
+                path[rejected].1 = None;
+            }
+            pending.clear();
+            anchor = Some((t, fix));
+        }
+    }
+    for rejected in pending {
+        path[rejected].1 = None;
+    }
+}
+
 pub fn smooth(path: &mut [Option<Fix>], jump: f32) {
     let dist = |a: Fix, b: Fix| (a.x - b.x).hypot(a.y - b.y);
     for (k, t) in path.to_vec().windows(3).enumerate() {
@@ -208,6 +264,54 @@ pub fn overlay(map: &mut RgbImage, path: &[Option<Fix>], events: &[usize]) {
             dot(f.x, f.y, 5, [255, 85, 20])
         }
     }
+}
+
+#[test]
+fn normalized_filter_removes_boomerangs_and_preserves_coherent_moves() {
+    let fix = |x, y| Fix {
+        x,
+        y,
+        confidence: 0.9,
+    };
+    let mut spike = vec![
+        (0, Some(fix(0.4, 0.7))),
+        (2000, Some(fix(1.2, 0.95))),
+        (4000, Some(fix(0.42, 0.71))),
+        (6000, Some(fix(1.1, 0.9))),
+        (8000, Some(fix(1.12, 0.91))),
+        (10000, Some(fix(0.43, 0.7))),
+    ];
+    filter_normalized(&mut spike);
+    assert!(spike[0].1.is_some());
+    for i in [1, 3, 4] {
+        assert!(spike[i].1.is_none());
+    }
+    assert!(spike[2].1.is_some());
+    let end = spike[5].1.unwrap();
+    assert!((end.x - 0.43).abs() < 1e-6);
+
+    let mut smooth_curve = vec![
+        (0, Some(fix(0.1, 0.1))),
+        (2000, Some(fix(0.12, 0.12))),
+        (4000, Some(fix(0.14, 0.13))),
+        (6000, Some(fix(0.17, 0.16))),
+    ];
+    filter_normalized(&mut smooth_curve);
+    assert!(smooth_curve.iter().all(|(_, fix)| fix.is_some()));
+
+    let mut evac = vec![
+        (0, Some(fix(0.4, 0.7))),
+        (2000, Some(fix(0.8, 0.8))),
+        (4000, Some(fix(0.81, 0.81))),
+        (6000, Some(fix(0.8, 0.79))),
+    ];
+    filter_normalized(&mut evac);
+    assert!(evac.iter().all(|(_, fix)| fix.is_some()));
+
+    let mut clamped = vec![(0, Some(fix(1.2, -0.2)))];
+    filter_normalized(&mut clamped);
+    let end = clamped[0].1.unwrap();
+    assert_eq!((end.x, end.y), (1., 0.));
 }
 
 #[test]
