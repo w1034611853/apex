@@ -41,7 +41,7 @@ jobs:
             apps/desktop/src-tauri
       - run: python scripts/fetch-map-assets.py
       - run: cargo test -p apex-recorder -p apex-store -p apex-pipeline
-      - run: npm ci && npx tauri build --bundles nsis
+      - run: npm ci && npx tauri build --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
         working-directory: apps/desktop
       - name: Check embedded maps in the shipped executable
         run: python scripts/fetch-map-assets.py --check-embedded "$env:RELEASE_DIR/apex-desktop.exe"

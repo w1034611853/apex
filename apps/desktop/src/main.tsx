@@ -65,6 +65,8 @@ import {
   Actor,
 } from "./data";
 import BatchImportCard from "./BatchImportCard";
+import UpdateModal from "./UpdateModal";
+import { useUpdater } from "./updater";
 import "./style.css";
 const options = (values: string[]) =>
   values.map((value) => ({ value, label: value }));
@@ -748,9 +750,11 @@ type LiveStatus = {
 function RecorderPanel({
   visible,
   refresh,
+  onRecordingChange,
 }: {
   visible: boolean;
   refresh: (id?: string, savedAccount?: string) => void;
+  onRecordingChange: (recording: boolean) => void;
 }) {
   const [s, set] = useState<LiveStatus>({
     state: "idle",
@@ -795,6 +799,9 @@ function RecorderPanel({
       !!s.queue_status?.queued_count ||
       s.analysis === "排队中" ||
       s.analysis === "分析中";
+  useEffect(() => {
+    onRecordingChange(recording);
+  }, [recording, onRecordingChange]);
   useEffect(() => {
     if (!desktop) return;
     let live = true;
@@ -1303,9 +1310,15 @@ function Diagnostics({
 function ImportView({
   reload,
   refresh,
+  version,
+  checkUpdates,
+  checkingUpdates,
 }: {
   reload: (id?: string) => void;
   refresh: () => Promise<void>;
+  version: string;
+  checkUpdates: () => void;
+  checkingUpdates: boolean;
 }) {
   const [hint, setHint] = useState("");
   const [report, setReport] = useState<SimulationReport>();
@@ -1457,6 +1470,12 @@ function ImportView({
             message="零注入 · 本地分析"
             description="录屏和复盘数据保存在本机，不读取游戏内存，不向游戏注入代码或叠加层。"
           />
+          <Space wrap>
+            <Tag>当前版本 v{version}</Tag>
+            <Button loading={checkingUpdates} onClick={checkUpdates}>
+              检查更新
+            </Button>
+          </Space>
           <Button disabled={busy} onClick={() => run()}>
             载入演示数据
           </Button>
@@ -1617,10 +1636,17 @@ function App() {
       () => localStorage.getItem(ACCOUNT_PREFERENCE) ?? ALL_ACCOUNTS,
     ),
     [managing, setManaging] = useState(false),
+    [updateOpen, setUpdateOpen] = useState(false),
+    [recording, setRecording] = useState(false),
     [revision, setRevision] = useState(0),
     [id, choose] = useState(""),
     [r, show] = useState<Review>();
+  const updater = useUpdater(recording);
   const accountName = account === ALL_ACCOUNTS ? null : account;
+  function openUpdates(runCheck = false) {
+    setUpdateOpen(true);
+    if (runCheck || !updater.state.update) void updater.check();
+  }
   function open(id: string) {
     choose(id);
     go("1");
@@ -1739,6 +1765,16 @@ function App() {
             label: pages[i],
           }))}
         />
+        <div className="sidebar-footer">
+          {updater.state.update && (
+            <Button className="update-pill" onClick={() => openUpdates()}>
+              有新版本 v{updater.state.update.version}
+            </Button>
+          )}
+          <Button type="text" onClick={() => openUpdates()}>
+            v{updater.state.currentVersion} · 检查更新
+          </Button>
+        </div>
       </Layout.Sider>
       <Layout.Content>
         <header>
@@ -1787,16 +1823,32 @@ function App() {
             await refresh(undefined, false, undefined, selected);
           }}
         />
+        <UpdateModal
+          open={updateOpen}
+          close={() => setUpdateOpen(false)}
+          recording={recording}
+          state={updater.state}
+          check={() => void updater.check()}
+          install={() => void updater.install()}
+          restart={() => void updater.restart()}
+        />
         <RecorderPanel
           visible={page === "3"}
           refresh={(ready, savedAccount) =>
             void refresh(ready, false, savedAccount)
           }
+          onRecordingChange={setRecording}
         />
         {page === "3" ? (
           <>
             <BatchImportCard refreshAll={async () => refresh()} />
-            <ImportView reload={reload} refresh={async () => refresh()} />
+            <ImportView
+              reload={reload}
+              refresh={async () => refresh()}
+              version={updater.state.currentVersion}
+              checkUpdates={() => openUpdates(true)}
+              checkingUpdates={updater.state.phase === "checking"}
+            />
           </>
         ) : !rows.length ? (
           <Empty description="当前账号暂无对局">

@@ -1,6 +1,7 @@
 {
   "productName": "Apex Replay",
   "identifier": "local.apex.replay",
+  "version": "0.2.0",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:5173",
@@ -17,6 +18,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -29,6 +31,15 @@
         "installMode": "currentUser",
         "installerIcon": "icons/icon.ico"
       }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDBDM0I4NTcxMzI0QkM5RTcKUldUbnlVc3ljWVU3RERBVW9aYjZOMGF3Q09UUGR2dENGNm55eUJYSUloeDB2elRvdkU3bWxXR0sK",
+      "endpoints": [
+        "https://github.com/w1034611853/apex/releases/latest/download/latest.json"
+      ],
+      "windows": { "installMode": "passive" }
     }
   }
 }

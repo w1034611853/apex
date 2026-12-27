@@ -312,7 +312,10 @@ async fn simulate_live_video(
     .map_err(|e| e.to_string())?
 }
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default().plugin(tauri_plugin_process::init());
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    builder
         .register_asynchronous_uri_scheme_protocol("apexmedia", |ctx, request, responder| {
             let scope = ctx.app_handle().asset_protocol_scope();
             tauri::async_runtime::spawn_blocking(move || {

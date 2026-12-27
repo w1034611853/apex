@@ -46,6 +46,49 @@ h1 {
 .ant-menu {
   padding: 8px;
 }
+.ant-layout-sider-children {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+}
+.sidebar-footer {
+  margin-top: auto;
+  padding: 20px 12px;
+  border-top: 1px solid #282f3a;
+}
+.sidebar-footer .ant-btn {
+  width: 100%;
+  margin-top: 8px;
+  padding-inline: 8px;
+  color: #9ba5b7;
+  font-size: 12px;
+}
+.sidebar-footer .update-pill {
+  border: 1px solid #71323a;
+  background: #361d24;
+  color: #ff8585;
+}
+.ant-layout-sider-collapsed .sidebar-footer {
+  display: none;
+}
+.update-modal-body {
+  width: 100%;
+  padding-top: 8px;
+}
+.update-version-line {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.update-notes {
+  max-height: 220px;
+  margin: 12px 0 0;
+  padding: 12px;
+  overflow: auto;
+  background: #10131a;
+  border-left: 2px solid #da292a;
+  white-space: pre-wrap;
+}
 .metrics,
 .split {
   display: grid;

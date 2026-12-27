@@ -1,0 +1,106 @@
+name: Signed Windows release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (for example v0.2.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  guard-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: bash scripts/check-forbidden-apis.sh
+      - run: python scripts/fetch-map-assets.py
+      - run: cargo test -p apex-vision -p apex-events -p apex-store -p apex-pipeline -p apex-recorder -p apex-probe
+      - run: npm ci && npm test && npm run build
+        working-directory: apps/desktop
+
+  release-windows:
+    needs: guard-and-test
+    runs-on: windows-latest
+    env:
+      RELEASE_DIR: apps/desktop/src-tauri/target/release
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            apps/desktop/src-tauri
+      - name: Resolve release tag
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag="${{ inputs.tag }}"
+          else
+            tag="$GITHUB_REF_NAME"
+          fi
+          case "$tag" in v*) ;; *) echo "Release tag must start with v" >&2; exit 1 ;; esac
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+      - run: python scripts/fetch-map-assets.py
+      - run: cargo test -p apex-recorder -p apex-store -p apex-pipeline
+      - name: Build signed NSIS release
+        working-directory: apps/desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: npm ci && npx tauri build --bundles nsis
+      - name: Stage release files
+        shell: pwsh
+        run: |
+          $setup = @(Get-ChildItem "$env:RELEASE_DIR/bundle/nsis" -Filter "*-setup.exe" -File)
+          if ($setup.Count -ne 1) { throw "Expected one signed NSIS setup executable, found $($setup.Count)" }
+          $signature = "$($setup[0].FullName).sig"
+          if (!(Test-Path $signature -PathType Leaf)) { throw "Missing updater signature: $signature" }
+          New-Item -ItemType Directory -Path release -Force | Out-Null
+          Copy-Item $setup[0].FullName "release/$($setup[0].Name)" -Force
+          Copy-Item $signature "release/$($setup[0].Name).sig" -Force
+          $portable = "apex-replay-$env:TAG-windows-x64-portable.exe"
+          Copy-Item "$env:RELEASE_DIR/apex-desktop.exe" "release/$portable" -Force
+          "SETUP_NAME=$($setup[0].Name)" >> $env:GITHUB_ENV
+          "PORTABLE_NAME=$portable" >> $env:GITHUB_ENV
+      - name: Check embedded maps in the shipped executable
+        run: python scripts/fetch-map-assets.py --check-embedded "$env:RELEASE_DIR/apex-desktop.exe"
+      - name: Audit application and installer PE imports
+        shell: pwsh
+        run: |
+          python -u scripts/check-pe-imports.py --list "$env:RELEASE_DIR/apex-desktop.exe" "release/$env:SETUP_NAME" 2>&1 |
+            Tee-Object -FilePath pe-audit.txt
+          if ($LASTEXITCODE -ne 0) { throw "PE audit failed; release has not been published" }
+      - name: Generate updater manifest
+        run: python scripts/generate-updater-manifest.py --tag "$env:TAG" --nsis-dir release --repo w1034611853/apex --notes "Apex Replay $env:TAG" --output release/latest.json
+      - name: Create or update GitHub Release
+        shell: pwsh
+        run: |
+          $files = @(
+            "release/latest.json",
+            "release/$env:SETUP_NAME",
+            "release/$env:SETUP_NAME.sig",
+            "release/$env:PORTABLE_NAME"
+          )
+          gh release view "$env:TAG" --repo "$env:GITHUB_REPOSITORY" --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$env:TAG" $files --repo "$env:GITHUB_REPOSITORY" --clobber
+          } else {
+            gh release create "$env:TAG" $files --repo "$env:GITHUB_REPOSITORY" --title "$env:TAG" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "GitHub Release operation failed" }
