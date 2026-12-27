@@ -102,7 +102,7 @@ impl<S: RecordingSink> Session<S> {
     pub fn new(sink: S, epoch_ms: i64, queue: Queue) -> Result<Self> {
         Self::build(sink, epoch_ms, Some(queue))
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn live(sink: S, epoch_ms: i64) -> Result<Self> {
         Self::build(sink, epoch_ms, None)
     }

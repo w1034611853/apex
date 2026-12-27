@@ -39,6 +39,7 @@ import {
   Pause,
   ShieldCheck,
   ChevronsUp,
+  RefreshCw,
 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
@@ -673,6 +674,7 @@ type LiveStatus = {
   saved_matches_count?: number;
   ranked_revision?: number;
   last_saved_match_id?: string;
+  last_saved_account_name?: string | null;
   last_live_error?: string;
   dropped_frames?: number;
   templates_loaded?: boolean;
@@ -706,7 +708,7 @@ function RecorderPanel({
   refresh,
 }: {
   visible: boolean;
-  refresh: (id?: string) => void;
+  refresh: (id?: string, savedAccount?: string) => void;
 }) {
   const [s, set] = useState<LiveStatus>({
     state: "idle",
@@ -773,12 +775,18 @@ function RecorderPanel({
       });
     };
   }, [visible, active, pending]);
+  const announcedSave = useRef<string>();
   useEffect(() => {
-    const id = s.last_saved_match_id ?? s.queue_status?.last_analyzed_match_id;
+    const savedId = s.last_saved_match_id;
+    const newSave = !!savedId && announcedSave.current !== savedId;
+    if (savedId && newSave) announcedSave.current = savedId;
+    const id = savedId ?? s.queue_status?.last_analyzed_match_id;
     if (id || s.last_live_error || s.queue_status?.last_analysis_error)
-      refresh(id);
+      refresh(id, newSave ? (s.last_saved_account_name ?? "") : undefined);
   }, [
+    s.saved_matches_count,
     s.last_saved_match_id,
+    s.last_saved_account_name,
     s.ranked_revision,
     s.last_live_error,
     s.queue_status?.last_analyzed_match_id,
@@ -1521,7 +1529,11 @@ function App() {
     setTotals(summary || undefined);
     return data;
   }
-  async function refresh(ready?: string, navigate = false) {
+  async function refresh(
+    ready?: string,
+    navigate = false,
+    savedAccount?: string,
+  ) {
     try {
       const accountList = await listAccounts();
       setAccounts(accountList);
@@ -1541,6 +1553,18 @@ function App() {
       const data = await loadRows(accountName);
       set(data);
       setRevision((value) => value + 1);
+      if (
+        ready &&
+        savedAccount !== undefined &&
+        account !== ALL_ACCOUNTS &&
+        account !== savedAccount
+      ) {
+        message.open({
+          content: `新对局已保存至「${accountLabel(savedAccount)}」，点击切换查看`,
+          onClick: () => selectAccount(savedAccount),
+          style: { cursor: "pointer" },
+        });
+      }
       if (navigate) {
         if (ready && data.some((row) => row.game.id === ready)) open(ready);
         else {
@@ -1564,6 +1588,17 @@ function App() {
   }
   useEffect(() => {
     void refresh();
+  }, [account, page]);
+  useEffect(() => {
+    const refreshOnFocus = () => {
+      if (document.visibilityState === "visible") void refresh();
+    };
+    window.addEventListener("focus", refreshOnFocus);
+    document.addEventListener("visibilitychange", refreshOnFocus);
+    return () => {
+      window.removeEventListener("focus", refreshOnFocus);
+      document.removeEventListener("visibilitychange", refreshOnFocus);
+    };
   }, [account]);
   useEffect(() => {
     let live = true;
@@ -1614,6 +1649,9 @@ function App() {
                 })),
               ]}
             />
+            <Button icon={<RefreshCw size={16} />} onClick={() => void refresh()}>
+              刷新
+            </Button>
             <Button onClick={() => setManaging(true)}>账号管理</Button>
             <Tag color={desktop ? "cyan" : "orange"}>
               {desktop ? "本地数据库" : "浏览器演示"}
@@ -1628,7 +1666,9 @@ function App() {
         />
         <RecorderPanel
           visible={page === "3"}
-          refresh={(ready) => void refresh(ready)}
+          refresh={(ready, savedAccount) =>
+            void refresh(ready, false, savedAccount)
+          }
         />
         {page === "3" ? (
           <ImportView reload={reload} refresh={async () => refresh()} />

@@ -1054,6 +1054,17 @@ impl LiveMatchAnalyzer {
         Self::spawn(start, summary_ocr::Templates, Vec::new)
     }
     #[cfg(test)]
+    pub(crate) fn spawn_named(start: i64, name: &str) -> Self {
+        Self::launch(
+            start,
+            summary_ocr::Templates,
+            Vec::new,
+            false,
+            Some(name.into()),
+            AspectMode::Auto,
+        )
+    }
+    #[cfg(test)]
     fn spawn(
         start: i64,
         ocr: impl summary_ocr::OcrBackend + Send + 'static,
@@ -1472,15 +1483,24 @@ impl LiveMatchAnalyzer {
         video: &Path,
         db: &Path,
         end: i64,
+        session_account_name: Option<&str>,
     ) -> Result<ReplaySnapshot> {
         let start = self.start;
-        let snapshot = self.drain(start, end, video)?;
+        let mut snapshot = self.drain(start, end, video)?;
+        if snapshot.review.game.account_name.is_empty()
+            && let Some(name) = session_account_name
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        {
+            snapshot.review.game.account_name = name.into();
+            snapshot.player_name = Some(name.into());
+        }
         Store::open(db)?.save(&snapshot.review)?;
         Ok(snapshot)
     }
     #[cfg(test)]
     pub fn finish(self, video: &Path, db: &Path, end: i64) -> Result<Review> {
-        Ok(self.finish_with_snapshot(video, db, end)?.review)
+        Ok(self.finish_with_snapshot(video, db, end, None)?.review)
     }
 }
 

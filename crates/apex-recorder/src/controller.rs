@@ -107,6 +107,8 @@ pub struct RecorderStatus {
     pub saved_matches_count: u64,
     pub ranked_revision: u64,
     pub last_saved_match_id: Option<String>,
+    #[serde(default)]
+    pub last_saved_account_name: Option<String>,
     pub last_live_error: Option<String>,
     pub queue_status: QueueStatus,
     pub scene_kind: String,
@@ -200,6 +202,7 @@ impl RecorderStatus {
 #[derive(Default)]
 struct Inner {
     status: RecorderStatus,
+    session_account_name: Option<String>,
     stop: Option<bool>,
     start: Option<Instant>,
     marks: Vec<(u64, String)>,
@@ -293,6 +296,7 @@ impl RecorderController {
         let mut i = self.0.lock().unwrap();
         ensure!(i.status.state == "idle", "recorder busy");
         ensure!((1..=120).contains(&c.fps), "invalid FPS");
+        i.session_account_name = None;
         i.status.actual_fps = 0.;
         i.status.dropped_frames = 0;
         i.status.scene_kind = "other".into();
@@ -319,6 +323,7 @@ impl RecorderController {
                 i.status.last_error = Some(format!("{e:#}"))
             }
             i.start = None;
+            i.session_account_name = None;
             i.status.state = "idle";
             i.status.actual_fps = 0.;
             i.status.match_state = "idle".into();
@@ -485,6 +490,7 @@ fn manual_done(
     let mut guard = s.lock().unwrap();
     guard.status.saved_matches_count += 1;
     guard.status.last_saved_match_id = Some(id.clone());
+    guard.status.last_saved_account_name = Some(String::new());
     guard.status.last_live_error = None;
     guard.status.queue_status.last_analyzed_match_id = Some(id);
     guard.status.analysis = "已完成".into();
@@ -550,6 +556,8 @@ fn record(c: &RecorderConfig, s: &Shared) -> Result<()> {
             i.status.last_error = Some(format!("{e:#}"))
         }
         i.start = None;
+        i.session_account_name = None;
+        i.status.live_player_name = None;
         i.status.actual_fps = 0.;
         i.status.match_state = "idle".into();
         i.status.scene_kind = "other".into();
@@ -632,6 +640,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         }
         Ok(())
     }));
+    let (save_tx, save_worker) = start_save_worker(c, s);
 
     let matcher = session.take_matcher();
     let aspect_mode = c.aspect_mode;
@@ -662,21 +671,30 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
             sink.stop_ranked();
             set_ranked_watching(s, false);
         }
-        if let Some(job) = session.feed(t, &scene, None)?
-            && let Some(id) = persist(sink.completed(), c, s, &job.path, job.ended_at)
-            && !boundary
-            && session.state() == State::Idle
-        {
-            sink.watch_ranked(
-                t,
-                ranked_worker(
-                    id,
-                    c.db_path.clone(),
-                    s.clone(),
-                    apex_vision::summary_ocr::default_ocr_backend(),
-                ),
-            );
-            set_ranked_watching(s, true);
+        if let Some(job) = session.feed(t, &scene, None)? {
+            let id = format!("apex-{}", job.started_at);
+            let (saved_tx, saved_rx) = std::sync::mpsc::sync_channel(1);
+            save_tx
+                .send(SaveJob {
+                    engine: sink.completed(),
+                    path: job.path,
+                    end: job.ended_at,
+                    saved: saved_tx,
+                })
+                .context("save worker stopped")?;
+            if !boundary && session.state() == State::Idle {
+                sink.watch_ranked(
+                    t,
+                    ranked_worker(
+                        id,
+                        c.db_path.clone(),
+                        s.clone(),
+                        apex_vision::summary_ocr::default_ocr_backend(),
+                        Some(saved_rx),
+                    ),
+                );
+                set_ranked_watching(s, true);
+            }
         }
         sink.post_match(scene.match_context || session.state() == State::TentativeEnd);
         if matches!(session.state(), State::InMatch | State::TentativeEnd)
@@ -738,9 +756,23 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
     for (t, scene) in rx {
         feed(t, scene)?;
     }
+    drop(feed);
     if let Some(job) = session.finish(start.elapsed().as_millis() as u64)? {
-        persist(sink.completed(), c, s, &job.path, job.ended_at);
+        let (saved_tx, saved_rx) = std::sync::mpsc::sync_channel(1);
+        save_tx
+            .send(SaveJob {
+                engine: sink.completed(),
+                path: job.path,
+                end: job.ended_at,
+                saved: saved_tx,
+            })
+            .context("save worker stopped")?;
+        let _ = saved_rx.recv();
     }
+    drop(save_tx);
+    save_worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("save worker crashed"))?;
 
     stopped
 }
@@ -753,9 +785,13 @@ fn ranked_worker(
     db: PathBuf,
     shared: Shared,
     ocr: impl apex_vision::summary_ocr::OcrBackend + Send + 'static,
+    saved: Option<std::sync::mpsc::Receiver<bool>>,
 ) -> std::sync::mpsc::SyncSender<(i64, crate::live_analyzer::ReadFrame)> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<(i64, crate::live_analyzer::ReadFrame)>(1);
     thread::spawn(move || {
+        if saved.is_some_and(|saved| !saved.recv().unwrap_or(false)) {
+            return;
+        }
         #[cfg(windows)]
         let _runtime = apex_pipeline::decode::Runtime::start().ok();
         let mut observer = crate::live_analyzer::RankedObserver::default();
@@ -824,6 +860,31 @@ fn ranked_worker(
 }
 
 #[cfg(any(windows, test))]
+struct SaveJob {
+    engine: Option<crate::live_analyzer::LiveMatchAnalyzer>,
+    path: PathBuf,
+    end: i64,
+    saved: std::sync::mpsc::SyncSender<bool>,
+}
+
+#[cfg(any(windows, test))]
+fn start_save_worker(
+    c: &RecorderConfig,
+    s: &Shared,
+) -> (std::sync::mpsc::Sender<SaveJob>, thread::JoinHandle<()>) {
+    let (tx, rx) = std::sync::mpsc::channel::<SaveJob>();
+    let c = c.clone();
+    let s = s.clone();
+    let worker = thread::spawn(move || {
+        for job in rx {
+            let saved = persist(job.engine, &c, &s, &job.path, job.end).is_some();
+            let _ = job.saved.send(saved);
+        }
+    });
+    (tx, worker)
+}
+
+#[cfg(any(windows, test))]
 fn persist(
     engine: Option<crate::live_analyzer::LiveMatchAnalyzer>,
     c: &RecorderConfig,
@@ -831,14 +892,20 @@ fn persist(
     path: &std::path::Path,
     end: i64,
 ) -> Option<String> {
-    let result = engine
-        .context("实时分析器不可用")
-        .and_then(|engine| engine.finish_with_snapshot(path, &c.db_path, end));
+    let session_account_name = s.lock().unwrap().session_account_name.clone();
+    let result = engine.context("实时分析器不可用").and_then(|engine| {
+        engine.finish_with_snapshot(path, &c.db_path, end, session_account_name.as_deref())
+    });
     let mut guard = s.lock().unwrap();
+    let guard = &mut *guard;
     let status = &mut guard.status;
     match result {
         Ok(snapshot) => {
             let review = snapshot.review;
+            let account_name = review.game.account_name.clone();
+            if !account_name.is_empty() {
+                guard.session_account_name = Some(account_name.clone());
+            }
             if let Some(name) = snapshot.player_name {
                 status.live_player_name = Some(name);
             }
@@ -890,6 +957,7 @@ fn persist(
             }
             status.saved_matches_count += 1;
             status.last_saved_match_id = Some(review.game.id);
+            status.last_saved_account_name = Some(account_name);
             status.last_live_error = None;
             status.analysis = "复盘已就绪".into();
             status.toast("analysis_ready", "复盘已就绪", parts.join(" · "));
@@ -914,7 +982,11 @@ fn update_live_counts(s: &Shared, c: crate::live_analyzer::Counts) {
     } else if c.knocks > status.live_knocks {
         status.toast("knock", "击倒", format!("本局 {} 次", c.knocks))
     }
-    if let Some(name) = c.player_name {
+    if let Some(name) = c
+        .player_name
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+    {
         status.live_player_name = Some(name);
     }
     if let Some(legend) = c.legend {
@@ -1157,6 +1229,7 @@ fn continuous_live_matches_update_counts_finalize_and_persist() -> Result<()> {
         config.db_path.clone(),
         shared.clone(),
         Ranked,
+        None,
     );
     for (t, v) in [(0, 0), (500, 1), (1000, 2), (1500, 2)] {
         tx.send((
@@ -1185,6 +1258,106 @@ fn continuous_live_matches_update_counts_finalize_and_persist() -> Result<()> {
     assert_eq!(status.saved_matches_count, 2);
     assert_eq!(status.last_saved_match_id.as_deref(), Some("apex-15000"));
     assert_eq!(status.last_live_error, None);
+    Ok(())
+}
+
+#[test]
+fn three_consecutive_matches_requeue_inherit_account_and_save_immediately() -> Result<()> {
+    use apex_events::SceneFrame;
+    let d = tempfile::tempdir()?;
+    let config = RecorderConfig {
+        db_path: d.path().join("review.sqlite"),
+        output_dir: d.path().into(),
+        auto_analyze: false,
+        ..Default::default()
+    };
+    let shared = Shared::default();
+    let paths = ["first.mp4", "second.mp4", "third.mp4"].map(|name| d.path().join(name));
+    let mut session = Session::live(FileSink(paths.clone().into()), 10000)?;
+    session.auto_analyze = false;
+    let (save_tx, save_worker) = start_save_worker(&config, &shared);
+    let save = |job: &CompletedRecording,
+                engine: crate::live_analyzer::LiveMatchAnalyzer|
+     -> Result<std::sync::mpsc::Receiver<bool>> {
+        let (saved_tx, saved_rx) = std::sync::mpsc::sync_channel(1);
+        save_tx
+            .send(SaveJob {
+                engine: Some(engine),
+                path: job.path.clone(),
+                end: job.ended_at,
+                saved: saved_tx,
+            })
+            .context("save worker stopped")?;
+        Ok(saved_rx)
+    };
+    let select = SceneFrame::legend_select();
+    let hud = SceneFrame::new("in_match_hud");
+    let lobby = SceneFrame::new("lobby");
+    let mut summary = SceneFrame::new("summary");
+    summary.match_context = true;
+
+    session.feed(0, &select, None)?;
+    session.feed(1000, &hud, None)?;
+    let first = (2..=10)
+        .find_map(|t| session.feed(t * 1000, &summary, None).transpose())
+        .transpose()?
+        .expect("first summary finalizes without a lobby");
+    let first_engine =
+        crate::live_analyzer::LiveMatchAnalyzer::spawn_named(first.started_at, "MisakaMikoto6606");
+    let first_saved = save(&first, first_engine)?;
+    assert_eq!(session.state(), State::Idle);
+
+    let second_start = session.feed(11000, &select, None)?;
+    assert!(second_start.is_none());
+    assert_eq!(session.state(), State::InMatch);
+    ensure!(first_saved.recv()?, "first match did not save");
+    assert_eq!(shared.lock().unwrap().status.saved_matches_count, 1);
+    session.feed(12000, &hud, None)?;
+    session.feed(20000, &summary, None)?;
+    let second = (21..=28)
+        .find_map(|t| session.feed(t * 1000, &lobby, None).transpose())
+        .transpose()?
+        .expect("second match finalizes after returning to lobby");
+    let second_saved = save(
+        &second,
+        crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(second.started_at),
+    )?;
+    assert_eq!(session.state(), State::Idle);
+
+    for t in 29..=32 {
+        session.feed(t * 1000, &hud, None)?;
+    }
+    assert_eq!(session.state(), State::InMatch);
+    ensure!(second_saved.recv()?, "second match did not save");
+    assert_eq!(shared.lock().unwrap().status.saved_matches_count, 2);
+    let third = (40..=48)
+        .find_map(|t| session.feed(t * 1000, &summary, None).transpose())
+        .transpose()?
+        .expect("third summary finalizes without identity frames");
+    let third_saved = save(
+        &third,
+        crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(third.started_at),
+    )?;
+    ensure!(third_saved.recv()?, "third match did not save");
+    drop(save_tx);
+    save_worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("save worker crashed"))?;
+
+    let status = shared.lock().unwrap().status.clone();
+    assert_eq!(status.saved_matches_count, 3);
+    assert_eq!(status.last_saved_match_id.as_deref(), Some("apex-39000"));
+    drop(status);
+    let saved = apex_store::Store::open(&config.db_path)?.list(apex_store::Filter::default())?;
+    assert_eq!(saved.len(), 3);
+    assert_eq!(
+        saved.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["apex-39000", "apex-21000", "apex-10000"]
+    );
+    assert!(saved.iter().all(|m| m.account_name == "MisakaMikoto6606"));
+    assert_eq!(paths[0], first.path);
+    assert_eq!(paths[1], second.path);
+    assert_eq!(paths[2], third.path);
     Ok(())
 }
 
@@ -1361,7 +1534,13 @@ fn recorder_status_tracks_live_identity_prompts_and_resets_per_match_cleanly() -
             Ok("钻石 III +207 RP 总RP 11420".into())
         }
     }
-    let tx = ranked_worker(match_id, config.db_path.clone(), shared.clone(), RankedPage);
+    let tx = ranked_worker(
+        match_id,
+        config.db_path.clone(),
+        shared.clone(),
+        RankedPage,
+        None,
+    );
     for t in [0, 500] {
         tx.send((t, Box::new(|| Ok(image::RgbImage::new(640, 360)))))
             .unwrap();
