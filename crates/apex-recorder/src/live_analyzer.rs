@@ -1210,14 +1210,18 @@ impl LiveMatchAnalyzer {
     ) -> Self {
         Self::launch(start, ocr, load, false, None, aspect_mode)
     }
-    pub(crate) fn replay(hint: Option<String>, packs: Vec<std::path::PathBuf>) -> Self {
+    pub(crate) fn replay(
+        hint: Option<String>,
+        packs: Vec<std::path::PathBuf>,
+        aspect_mode: AspectMode,
+    ) -> Self {
         Self::launch(
             0,
             summary_ocr::default_ocr_backend(),
             move || packs.iter().filter_map(|p| MapTracker::load(p)).collect(),
             true,
             hint,
-            AspectMode::Auto,
+            aspect_mode,
         )
     }
     pub(crate) fn push(&self, t: i64, img: RgbImage, post: bool) -> Result<()> {

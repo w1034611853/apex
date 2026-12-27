@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod batch;
 mod desktop;
 mod media;
 use apex_store::{AccountSummary, Filter, HeatPoint, Match, Review, Stats, Store};
@@ -337,6 +338,7 @@ fn main() {
             });
         })
         .manage(RecorderController::default())
+        .manage(apex_recorder::batch_import::BatchImportController::default())
         .setup(desktop::setup)
         .on_window_event(|w, e| {
             if w.label() == "main" && matches!(e, tauri::WindowEvent::Destroyed) {
@@ -366,7 +368,10 @@ fn main() {
             delete_account,
             rename_account,
             seed_demo_data,
-            analyze_match
+            analyze_match,
+            batch::start_batch_folder_import,
+            batch::get_batch_import_status,
+            batch::cancel_batch_folder_import
         ])
         .run(tauri::generate_context!())
         .expect("launch desktop")

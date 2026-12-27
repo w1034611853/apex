@@ -61,6 +61,7 @@ import {
   Heat,
   AccountSummary,
 } from "./data";
+import BatchImportCard from "./BatchImportCard";
 import "./style.css";
 const options = (values: string[]) =>
   values.map((value) => ({ value, label: value }));
@@ -1747,7 +1748,10 @@ function App() {
           }
         />
         {page === "3" ? (
-          <ImportView reload={reload} refresh={async () => refresh()} />
+          <>
+            <BatchImportCard refreshAll={async () => refresh()} />
+            <ImportView reload={reload} refresh={async () => refresh()} />
+          </>
         ) : !rows.length ? (
           <Empty description="当前账号暂无对局">
             <Button type="primary" onClick={() => go("3")}>
