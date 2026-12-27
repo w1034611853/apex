@@ -161,6 +161,51 @@ impl OcrBackend for Templates {
         Ok(result)
     }
 }
+pub fn card_counts(raw: &str) -> Option<[i64; 3]> {
+    let text = raw.replace(' ', "").replace('／', "/");
+    let mut parts = text.split('/');
+    let mut values = [0; 3];
+    for value in &mut values {
+        let p = parts.next()?;
+        if !p.bytes().all(|b| b.is_ascii_digit()) || (p.len() > 1 && p.starts_with('0')) {
+            return None;
+        }
+        *value = p.parse().ok()?;
+        if *value > 60 {
+            return None;
+        }
+    }
+    parts.next().is_none().then_some(values)
+}
+
+pub fn card_damage(raw: &str) -> Option<i64> {
+    let text = raw.replace(' ', "").replace('，', ",");
+    if let Some((a, b)) = text.split_once(',')
+        && (!(1..=2).contains(&a.len()) || b.len() != 3 || b.contains(','))
+    {
+        return None;
+    }
+    let digits = text.replace(',', "");
+    if !digits.bytes().all(|b| b.is_ascii_digit()) || (digits.len() > 1 && digits.starts_with('0'))
+    {
+        return None;
+    }
+    digits.parse().ok().filter(|v| (0..=30000).contains(v))
+}
+
+pub fn card_time(raw: &str) -> Option<i64> {
+    let text = raw.replace(' ', "").replace('：', ":");
+    let (m, s) = text.split_once(':')?;
+    if !(1..=2).contains(&m.len())
+        || s.len() != 2
+        || !m.bytes().chain(s.bytes()).all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let (m, s) = (m.parse::<i64>().ok()?, s.parse::<i64>().ok()?);
+    (m < 60 && s < 60).then_some(m * 60 + s)
+}
+
 fn parse_value(name: &str, text: &str) -> Option<i64> {
     let text: String = text
         .chars()
@@ -176,11 +221,10 @@ fn parse_value(name: &str, text: &str) -> Option<i64> {
         .collect();
     let s = text.trim_matches(|c: char| c.is_alphabetic() || matches!(c, '#' | '＃' | ':' | '|'));
     if name == "survival_time" {
-        let (m, s) = s.split_once(':')?;
-        let sec = s.parse::<i64>().ok()?;
-        let min = m.parse::<i64>().ok()?;
-        (min >= 0 && (0..60).contains(&sec)).then_some(())?;
-        return min.checked_mul(60)?.checked_add(sec);
+        return card_time(s);
+    }
+    if name == "damage" {
+        return card_damage(s);
     }
     let s = if name == "placement" {
         s.split('/').next()?
@@ -394,7 +438,7 @@ pub fn parse_summary_from_full_frame(
 fn semantic(raw: &str) -> SummaryStats {
     let text: String = raw
         .chars()
-        .filter(|c| !c.is_whitespace() && !matches!(c, ',' | '，'))
+        .filter(|c| !c.is_whitespace())
         .map(|c| match c {
             '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
             '：' => ':',
@@ -402,6 +446,7 @@ fn semantic(raw: &str) -> SummaryStats {
             '＋' => '+',
             '／' => '/',
             '＃' => '#',
+            '，' => ',',
             'Ⅰ' => 'I',
             _ => c,
         })
@@ -434,7 +479,8 @@ fn semantic(raw: &str) -> SummaryStats {
     // A signed entry fee or bonus must never become the unsigned RP balance.
     static SIGNED: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"[+-][0-9]+").unwrap());
-    let unsigned = SIGNED.replace_all(&text, "|");
+    let ungrouped = text.replace(',', "");
+    let unsigned = SIGNED.replace_all(&ungrouped, "|");
     static POINTS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
         r"(?i)(?:RP|排位分|積分|积分|点数|點數):?([0-9]+)|([0-9]+)(?:RP|排位分|積分|积分|点数|點數)"
@@ -445,18 +491,20 @@ fn semantic(raw: &str) -> SummaryStats {
         .filter_map(|m| num(m.get(1).or(m.get(2)).map(|v| v.as_str())))
         .filter(|n| *n >= 100)
         .max();
-    let survival_secs =
-        capture!(r"(?:存活时间|存活時間|生存时间|生存時間|survived):?([0-9]+:[0-9]{2})")
-            .and_then(|v| parse_value("survival_time", v));
+    let survival_secs = capture!(r"(?:存活时间|存活時間|生存时间|生存時間|survived):?([0-9:]+)")
+        .and_then(card_time);
     let legend = capture!(
         r"(?:传奇|傳奇|legend):?([a-zA-Z\p{Han}]+?)(?:击杀|擊殺|kills|伤害|傷害|damage|助攻|assists|第|#|$)"
     ).or_else(||capture!(
         "(Wraith|Horizon|Bangalore|Pathfinder|Bloodhound|Lifeline|Gibraltar|Valkyrie|Octane|Mirage|Caustic|Wattson|Crypto|Revenant|Loba|Rampart|Fuse|Seer|Ash|MadMaggie|Newcastle|Vantage|Catalyst|Ballistic|Conduit|Alter|Sparrow|恶灵|惡靈|地平线|地平線|班加罗尔|邦加羅爾|探路者|寻血猎犬|尋血獵犬|命脉|命脈|直布罗陀|直布羅陀|瓦尔基里|瓦爾基里|动力小子|動力小子|幻象|侵蚀|腐蝕|沃特森|密客|亡灵|亡靈|罗芭|蘿芭|兰伯特|兰帕特|轰哥|席尔|艾许|艾許|疯玛吉|瘋狂瑪吉|纽卡斯尔|万蒂奇|卡特莉丝|弹道|导管|变幻|雀鹰)"
     )).map(str::to_owned);
-    let mut triple=capture!(r"(?:击杀|擊殺|kills)/(?:助攻|assists)/(?:击倒|擊倒|knocks|participations):?([0-9]+/[0-9]+/[0-9]+)").unwrap_or_default().split('/');
-    let kills = num(triple.next());
-    let assists = num(triple.next());
-    let third = num(triple.next());
+    let triple = capture!(
+        r"(?:击杀|擊殺|kills)/(?:助攻|assists)/(?:击倒|擊倒|knocks|participations):?([0-9/,]+)(?:$|造成|伤害|傷害|damage|生存|存活|time)"
+    )
+    .and_then(card_counts);
+    let kills = triple.map(|v| v[0]);
+    let assists = triple.map(|v| v[1]);
+    let third = triple.map(|v| v[2]);
     let participation = text.to_ascii_lowercase().contains("/participations");
     SummaryStats {
         knocks: third.filter(|_| !participation),
@@ -471,7 +519,7 @@ fn semantic(raw: &str) -> SummaryStats {
         participations: third
             .filter(|_| participation)
             .or_else(|| num(capture!(r"(?:参与|參與|participations):?([0-9]+)"))),
-        damage: num(capture!(r"(?:伤害|傷害|damage(?:dealt)?):?([0-9]+)")),
+        damage: capture!(r"(?:伤害|傷害|damage(?:dealt)?):?([0-9,]+)").and_then(card_damage),
     }
 }
 #[test]
@@ -590,4 +638,31 @@ fn squad_ocr_isolates_player_and_merges_rank() {
         (stats.rp_delta, stats.rank_points),
         (Some(128), Some(12450))
     );
+}
+
+#[test]
+fn strict_card_rows() {
+    assert_eq!(card_counts("11 / 9 / 14"), Some([11, 9, 14]));
+    for bad in [
+        "1V/1/1", "2/07/2", "1/0/017", "1//2", "1/2", "1/2/3/4", "1/2/3V", "-1/2/3", "1/2/3/",
+    ] {
+        assert_eq!(card_counts(bad), None, "{bad}");
+    }
+    assert_eq!(card_time("7:31"), Some(451));
+    assert_eq!(card_time("12：05"), Some(725));
+    for bad in [
+        "7:1", "07:60", "07:31:2", "07:031", "7.31", "+7:31", "01:02v",
+    ] {
+        assert_eq!(card_time(bad), None, "{bad}");
+    }
+    for good in ["2103", "2，103", "2,103"] {
+        assert_eq!(card_damage(good), Some(2103));
+    }
+    for bad in ["2,10", "2,,103", "2,1030", "02,103", "2,1,3", "2103V"] {
+        assert_eq!(card_damage(bad), None);
+    }
+    for bad in ["2/07/2", "1/0/017", "1V/1/1", "1/2/3/4", "1/2/3V"] {
+        let s = semantic(&format!("击杀/助攻/击倒 {bad}"));
+        assert_eq!((s.kills, s.assists, s.knocks), (None, None, None));
+    }
 }

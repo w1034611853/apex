@@ -17,7 +17,6 @@ pub struct HudCounterTracker {
     confirmed: [Option<i64>; 3],
     damage_seen_ms: Option<i64>,
     damage_jump: Option<(i64, i64, u8)>,
-    damage_drop: Option<(i64, i64, u8)>,
     pending: [Option<(i64, i64)>; 3],
 }
 pub fn read(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<[i64; 3]> {
@@ -49,13 +48,8 @@ pub fn read_with_geometry(
     )
 }
 
-fn ranked_digit(
-    gray: &image::GrayImage,
-    start: u32,
-    width: u32,
-    top_y: u32,
-    height: u32,
-) -> Option<i64> {
+fn ranked_digit(gray: &image::GrayImage, start: u32, width: u32) -> Option<i64> {
+    let (top_y, height) = (75, 15);
     let ink = |x, y| gray.get_pixel(x, y)[0] > 190;
     // Sample the four vertical and three horizontal strokes in a
     // normalized ten-column glyph. Each density is on a 0..=9 scale.
@@ -78,17 +72,9 @@ fn ranked_digit(
         density(3, 7, 0),
     ];
     let patterns = [
-        if height == 12 {
-            [7, 7, 7, 8, 0, 5, 5]
-        } else {
-            [8, 8, 6, 8, 0, 7, 7]
-        },
+        [8, 8, 6, 8, 0, 7, 7],
         [0, 9, 0, 9, 4, 4, 8],
-        if height == 12 {
-            [4, 9, 5, 0, 3, 4, 5]
-        } else {
-            [5, 9, 2, 0, 3, 8, 7]
-        },
+        [5, 9, 2, 0, 3, 8, 7],
         [0, 1, 5, 9, 6, 7, 7],
         [1, 6, 6, 8, 2, 1, 4],
         [8, 0, 5, 9, 6, 6, 6],
@@ -114,26 +100,6 @@ fn ranked_digit(
     (error < 25 && (width <= height / 2) == (digit == 1)).then_some(digit)
 }
 
-// Short damage glyphs are especially easy to confuse in general-purpose OCR.
-// Accept only a complete four-digit row. Fall back to OCR on broken runs.
-fn ranked_damage(gray: &image::GrayImage, mut x: u32) -> Option<i64> {
-    let active = |x| (77..89).filter(|&y| gray.get_pixel(x, y)[0] > 190).count() >= 2;
-    let mut total = 0;
-    for _ in 0..4 {
-        x = (x..373).find(|&i| active(i))?;
-        let start = x;
-        while x < 373 && active(x) {
-            x += 1;
-        }
-        let width = x - start;
-        if !(3..=11).contains(&width) {
-            return None;
-        }
-        total = total * 10 + ranked_digit(gray, start, width, 77, 12)?;
-    }
-    (total >= 1000 && !(x..373).any(active)).then_some(total)
-}
-
 // The ranked plate moves with the widths of all four counters. Find ink
 // runs first so a moving icon or a clipped digit cannot become a new total.
 fn ranked_counters(gray: &image::GrayImage) -> Option<(i64, i64)> {
@@ -154,7 +120,7 @@ fn ranked_counters(gray: &image::GrayImage) -> Option<(i64, i64)> {
         if !(4..=13).contains(&width) {
             continue;
         }
-        let Some(digit) = ranked_digit(gray, start, width, 75, 15) else {
+        let Some(digit) = ranked_digit(gray, start, width) else {
             continue;
         };
         let slot = match start {
@@ -217,7 +183,8 @@ fn read_strip(
                 .find(|&x| gray.get_pixel(x, 92)[0] > 165 && gray.get_pixel(x + 4, 92)[0] < 165);
             let damage = bevel
                 .and_then(|edge| {
-                    ranked_damage(&gray, edge + 51).or_else(|| digits(edge + 51, 373, 74, 17))
+                    crate::digit_template::damage(&gray, edge + 51)
+                        .or_else(|| digits(edge + 51, 373, 74, 17))
                 })
                 .filter(|v| (1..=9999).contains(v));
             if let Some((k, a)) = ranked_counters(&gray) {
@@ -239,7 +206,7 @@ fn read_strip(
             .iter()
             .filter(|b| (b.y + b.h / 2. - row.y - row.h / 2.).abs() < 0.10)
             .flat_map(|b| b.text.split_whitespace())
-            .filter_map(|v| v.replace(',', "").parse::<u32>().ok().map(i64::from))
+            .filter_map(crate::summary_ocr::card_damage)
             .collect();
         // Participation is displayed between assists and damage.
         if let [k @ 0..=60, a @ 0..=60, 0..=60, d @ 0..=30000] = values[..]
@@ -260,6 +227,9 @@ impl HudCounterTracker {
     pub fn elims(&self) -> Option<i64> {
         self.confirmed[0]
     }
+    pub fn assists(&self) -> Option<i64> {
+        self.confirmed[1]
+    }
     pub fn damage(&self) -> Option<i64> {
         self.confirmed[2]
     }
@@ -273,7 +243,6 @@ impl HudCounterTracker {
         let Some(values) = sample.filter(|_| !spectating) else {
             self.pending = [None; 3];
             self.damage_jump = None;
-            self.damage_drop = None;
             return events;
         };
         for i in [2, 0, 1] {
@@ -281,27 +250,18 @@ impl HudCounterTracker {
             if i == 2
                 && let Some(old) = self.damage()
             {
-                if (1..old).contains(&v) && old - v > 450 {
+                // The plate is cumulative. Repeated frames with the same
+                // glyph error are not independent evidence for a rollback.
+                if v < old {
                     self.pending[i] = None;
                     self.damage_jump = None;
-                    let streak = match self.damage_drop {
-                        Some((prev, last, n)) if prev == v && (1..=2500).contains(&(t - last)) => {
-                            n + 1
-                        }
-                        _ => 1,
-                    };
-                    self.damage_drop = Some((v, t, streak));
-                    if streak >= 3 {
-                        self.confirmed[i] = Some(v);
-                        self.damage_seen_ms = Some(t);
-                        self.damage_drop = None;
-                    }
                     continue;
                 }
-                self.damage_drop = None;
                 if old == v {
                     self.damage_seen_ms = Some(t);
                     self.damage_jump = None;
+                    self.pending[i] = Some((v, t));
+                    continue;
                 } else if let Some(at) = self.damage_seen_ms {
                     let dt = (t - at).clamp(0, 60000) / 1000;
                     if v - old > (600 * dt).max(450) {
@@ -334,11 +294,13 @@ impl HudCounterTracker {
                 self.pending[i] = None;
                 continue;
             }
+            // The final point of damage may appear for one tick. Accept +1
+            // only immediately after a confirmed reading, never across a gap.
             if let Some((prev, at)) = self.pending[i]
-                && prev == v
+                && (prev == v || (i == 2 && self.damage() == Some(prev) && v - prev == 1))
                 && (1..=2500).contains(&(t - at))
             {
-                self.pending[i] = None;
+                self.pending[i] = (i == 2).then_some((v, t));
                 if i == 2 {
                     self.damage_seen_ms = Some(t);
                 }
@@ -432,7 +394,7 @@ fn damage_spike_needs_three_consecutive_ticks() {
     for t in 12..=14 {
         h.update(t * 1000, Some([0, 0, 4001]), false);
     }
-    assert_eq!(h.damage(), Some(4001));
+    assert_eq!(h.damage(), Some(5403));
 }
 #[test]
 fn moving_ranked_plate_reads_two_digits_without_damage_ocr() {
@@ -464,21 +426,22 @@ fn moving_ranked_plate_reads_two_digits_without_damage_ocr() {
 }
 
 #[test]
-fn four_digit_damage_requires_four_complete_glyphs() {
-    let mut gray = image::GrayImage::new(519, 129);
-    for x in [338, 346, 354, 362] {
-        for y in 77..89 {
-            for dx in 0..4 {
-                if dx >= 2 || y < 80 {
-                    gray.put_pixel(x + dx, y, image::Luma([255]));
-                }
-            }
-        }
+fn repeated_low_read_is_not_a_correction() {
+    let mut h = HudCounterTracker::default();
+    for (i, d) in [839, 839, 356, 356, 356].into_iter().enumerate() {
+        h.update(i as i64 * 1000, Some([2, 1, d]), false);
     }
-    assert_eq!(ranked_damage(&gray, 330), Some(1111));
-    assert_eq!(ranked_damage(&gray, 346), None);
-    for y in 77..89 {
-        gray.put_pixel(370, y, image::Luma([255]));
+    assert_eq!(h.damage(), Some(839));
+}
+
+#[test]
+fn last_damage_point_requires_adjacent_confirmed_plate() {
+    let mut h = HudCounterTracker::default();
+    for (i, d) in [956, 956, 1071, 1071, 1072].into_iter().enumerate() {
+        h.update(i as i64 * 1000, Some([2, 1, d]), false);
     }
-    assert_eq!(ranked_damage(&gray, 330), None);
+    assert_eq!(h.damage(), Some(1072));
+    h.update(5000, None, true);
+    h.update(6000, Some([2, 1, 1073]), false);
+    assert_eq!(h.damage(), Some(1072));
 }

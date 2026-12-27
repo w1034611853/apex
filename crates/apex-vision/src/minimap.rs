@@ -18,7 +18,7 @@ fn edges(i: &GrayImage, d: u32) -> GrayImage {
 pub struct Tracker {
     fine: GrayImage,
     coarse: GrayImage,
-    prior: Option<(u32, u32)>,
+    prior: Option<Fix>,
 }
 impl Tracker {
     pub fn new(map: &GrayImage) -> Self {
@@ -29,67 +29,104 @@ impl Tracker {
         }
     }
     pub fn locate(&mut self, t: &GrayImage) -> Option<Fix> {
+        let local = self.prior.and_then(|p| self.search(t, Some(p)));
+        self.prior = local
+            .filter(|p| p.confidence >= 0.45)
+            .or_else(|| self.search(t, None).filter(|p| p.confidence >= 0.38));
+        self.prior
+    }
+
+    /// Return the peak (including weak competitors) in unpadded map coordinates.
+    /// A prior restricts the search to a local window, even after a scale change.
+    pub fn search(&self, t: &GrayImage, prior: Option<Fix>) -> Option<Fix> {
         let (w, h) = t.dimensions();
-        if w.min(h) < 16 {
+        if w.min(h) < 16 || w > self.fine.width() || h > self.fine.height() {
             return None;
         }
-        let xmax = self.fine.width().checked_sub(w)?;
-        let ymax = self.fine.height().checked_sub(h)?;
-        let fine = edges(t, 1);
-        let coarse = edges(&image::imageops::blur(t, 2.0), 4);
-        let step = (w.min(h) / 32).clamp(1, 6);
-        let search = |prior: Option<(u32, u32)>| {
-            let r = w / 2;
-            let (l, u, right, bottom) = prior.map_or((0, 0, xmax, ymax), |(x, y)| {
-                (
-                    x.saturating_sub(r),
-                    y.saturating_sub(r),
-                    (x + r).min(xmax),
-                    (y + r).min(ymax),
-                )
-            });
-            let mut best = [(-1f32, 0, 0); 8];
-            let stride = (w.min(h) / 16).max(1);
-            for y in (u..=bottom).step_by(step as usize) {
-                for x in (l..=right).step_by(step as usize) {
-                    let score = ncc(&self.coarse, &coarse, x, y, stride);
-                    if score > best[0].0 {
-                        best[0] = (score, x, y);
-                        best.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                    }
-                }
-            }
-            let mut peak = (0., 0, 0);
-            for (_, x, y) in best {
-                for j in y.saturating_sub(step - 1)..=(y + step - 1).min(ymax) {
-                    for i in x.saturating_sub(step - 1)..=(x + step - 1).min(xmax) {
-                        let c = ncc(&self.fine, &fine, i, j, (w.min(h) / 48).max(1));
-                        if c > peak.0 {
-                            peak = (c, i, j)
-                        }
-                    }
-                }
-            }
-            peak
+        let bounds = |size: u32, len: u32, center: Option<f32>| {
+            // The legacy 26px view has too few samples for a partial match.
+            let pad = if len < 32 {
+                0
+            } else {
+                (size / 8).min(len / 2) as i32
+            };
+            let lo = -pad;
+            let hi = (size - len) as i32 + pad;
+            center.map_or((lo, hi), |c| {
+                let x = (c - len as f32 / 2.).round() as i32;
+                let r = len as i32 / 2;
+                ((x - r).max(lo), (x + r).min(hi))
+            })
         };
-        let mut p = search(self.prior);
-        if self.prior.is_some() && p.0 < 0.45 {
-            p = search(None)
+        let (l, right) = bounds(self.fine.width(), w, prior.map(|p| p.x));
+        let (u, bottom) = bounds(self.fine.height(), h, prior.map(|p| p.y));
+        let fine = edges(t, 1);
+        // A single straight overlay edge can have high variance but is not
+        // terrain. Require texture beyond a thin header or loading bar.
+        if fine.as_raw().iter().filter(|&&v| v > 12).count() * 20 < fine.as_raw().len() {
+            return None;
         }
-        let (c, x, y) = p;
-        self.prior = (c >= 0.38).then_some((x, y));
-        self.prior.map(|_| Fix {
+        let coarse = edges(&image::imageops::blur(t, 2.0), 4);
+        let step = (w.min(h) / 32).clamp(1, 6) as i32;
+        let mut peaks = [[(-1f32, 0, 0); 8]; 2];
+        let stride = (w.min(h) / 16).max(1);
+        for y in (u..=bottom).step_by(step as usize) {
+            for x in (l..=right).step_by(step as usize) {
+                // Partial windows have noisier scores. Reserve separate
+                // refinement slots so they cannot displace interior peaks.
+                let border = x < 0
+                    || y < 0
+                    || x + w as i32 > self.fine.width() as i32
+                    || y + h as i32 > self.fine.height() as i32;
+                let best = &mut peaks[border as usize];
+                let score = ncc(&self.coarse, &coarse, x, y, stride);
+                if score > best[0].0 {
+                    best[0] = (score, x, y);
+                    best.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                }
+            }
+        }
+        let mut peak = (0., 0, 0);
+        for (score, x, y) in peaks.into_iter().flatten() {
+            if score <= 0. {
+                continue;
+            }
+            for j in (y - step + 1).max(u)..=(y + step - 1).min(bottom) {
+                for i in (x - step + 1).max(l)..=(x + step - 1).min(right) {
+                    let c = ncc(&self.fine, &fine, i, j, (w.min(h) / 48).max(1));
+                    if c > peak.0 {
+                        peak = (c, i, j)
+                    }
+                }
+            }
+        }
+        let (c, x, y) = peak;
+        (c > 0.).then_some(Fix {
             x: x as f32 + w as f32 / 2.,
             y: y as f32 + h as f32 / 2.,
             confidence: c,
         })
     }
 }
-fn ncc(m: &GrayImage, t: &GrayImage, x: u32, y: u32, s: u32) -> f32 {
+fn ncc(m: &GrayImage, t: &GrayImage, x: i32, y: i32, s: u32) -> f32 {
+    // Clip the support, never correlate against invented black pixels.
+    let span = |offset: i32, size: u32, len: u32| {
+        let start = (-offset).max(0) as u32;
+        let end = len.min((size as i32 - offset) as u32);
+        (start, end)
+    };
+    let (l, r) = span(x, m.width(), t.width());
+    let (u, bottom) = span(y, m.height(), t.height());
+    if (r - l) * (bottom - u) * 2 < t.width() * t.height() {
+        return 0.;
+    }
     let (mut a, mut b, mut aa, mut bb, mut ab, mut n) = (0., 0., 0., 0., 0., 0.);
-    for j in (2..t.height() - 4).step_by(s as usize) {
-        for i in (2..t.width() - 4).step_by(s as usize) {
-            let u = m.as_raw()[((y + j) * m.width() + x + i) as usize] as f32;
+    // Exclude the atlas rim as well as the tile rim. In particular the
+    // first two rows of World's Edge correlate with the recap header.
+    for j in (u + 2..bottom - 4).step_by(s as usize) {
+        for i in (l + 2..r - 4).step_by(s as usize) {
+            let u = m.as_raw()[((y + j as i32) as u32 * m.width() + (x + i as i32) as u32) as usize]
+                as f32;
             let v = t.as_raw()[(j * t.width() + i) as usize] as f32;
             a += u;
             b += v;
@@ -99,10 +136,15 @@ fn ncc(m: &GrayImage, t: &GrayImage, x: u32, y: u32, s: u32) -> f32 {
             n += 1.;
         }
     }
-    (ab - a * b / n)
-        / ((aa - a * a / n).max(0.) * (bb - b * b / n).max(0.))
-            .sqrt()
-            .max(1.)
+    if n < 16. {
+        return 0.;
+    }
+    let va = aa - a * a / n;
+    let vb = bb - b * b / n;
+    if va < 9. * n || vb < 9. * n {
+        return 0.;
+    }
+    (ab - a * b / n) / (va * vb).sqrt()
 }
 pub fn smooth(path: &mut [Option<Fix>], jump: f32) {
     let dist = |a: Fix, b: Fix| (a.x - b.x).hypot(a.y - b.y);
@@ -166,4 +208,37 @@ pub fn overlay(map: &mut RgbImage, path: &[Option<Fix>], events: &[usize]) {
             dot(f.x, f.y, 5, [255, 85, 20])
         }
     }
+}
+
+#[test]
+fn edge_fix_uses_only_real_terrain_and_keeps_map_coordinates() {
+    let mut seed = 42u32;
+    let map = GrayImage::from_fn(160, 160, |_, _| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        Luma([(seed >> 24) as u8])
+    });
+    let tracker = Tracker::new(&map);
+    for (left, top) in [(-12, 70), (60, -12), (72, 126), (126, 58)] {
+        let tile = GrayImage::from_fn(48, 48, |x, y| {
+            map.get_pixel_checked((x as i32 + left) as u32, (y as i32 + top) as u32)
+                .copied()
+                .unwrap_or(Luma([0]))
+        });
+        let f = tracker.search(&tile, None).unwrap();
+        assert_eq!((f.x, f.y), ((left + 24) as f32, (top + 24) as f32));
+        assert!(f.confidence > 0.99);
+        let small = GrayImage::from_fn(32, 32, |x, y| {
+            map.get_pixel_checked((x as i32 + left + 8) as u32, (y as i32 + top + 8) as u32)
+                .copied()
+                .unwrap_or(Luma([0]))
+        });
+        let other = tracker.search(&small, Some(f)).unwrap();
+        assert_eq!((other.x, other.y), (f.x, f.y));
+    }
+    assert!(tracker.search(&GrayImage::new(48, 48), None).is_none());
+    let header = GrayImage::from_fn(96, 96, |_, y| Luma([if y < 20 { 90 } else { 10 }]));
+    assert!(tracker.search(&header, None).is_none());
+    let tile = image::imageops::crop_imm(&map, 0, 0, 48, 48).to_image();
+    assert_eq!(ncc(&map, &tile, -20, -20, 1), 0.);
+    assert_eq!(ncc(&GrayImage::new(160, 160), &tile, 0, 0, 1), 0.);
 }

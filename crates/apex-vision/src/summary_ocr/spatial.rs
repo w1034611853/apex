@@ -30,7 +30,7 @@ impl OcrBox {
             .split_whitespace()
             .collect::<String>()
             .to_ascii_uppercase()
-            .replace(['，', ','], "")
+            .replace('，', ",")
     }
 }
 // PSM 6 often returns all three squad cards in one line. Split large gutters
@@ -202,7 +202,13 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
                     stats.rank_points = stats.rank_points.max(parsed.rank_points).max(nearby(
                         b,
                         boxes.iter().filter(eligible),
-                        |v| v.parse::<u32>().ok().filter(|n| *n >= 100).map(i64::from),
+                        |v| {
+                            v.replace(',', "")
+                                .parse::<u32>()
+                                .ok()
+                                .filter(|n| *n >= 100)
+                                .map(i64::from)
+                        },
                     ));
                 }
             }
@@ -259,16 +265,13 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
         let s = semantic(&b.text);
         stats.legend = stats.legend.or(s.legend);
         if has(&key, K) {
-            let triple = nearby(b, card(), |v| {
-                let mut vals = v.split('/').map(|x| x.parse::<i64>().ok());
-                Some((vals.next()??, vals.next()??, vals.next()??))
-            });
-            stats.kills = s.kills.or(triple.map(|v| v.0)).or(stats.kills);
-            stats.assists = s.assists.or(triple.map(|v| v.1)).or(stats.assists);
+            let triple = nearby(b, card(), super::card_counts);
+            stats.kills = s.kills.or(triple.map(|v| v[0])).or(stats.kills);
+            stats.assists = s.assists.or(triple.map(|v| v[1])).or(stats.assists);
             if key.contains("PARTICIPATIONS") {
-                stats.participations = s.participations.or(triple.map(|v| v.2))
+                stats.participations = s.participations.or(triple.map(|v| v[2]))
             } else {
-                stats.knocks = s.knocks.or(triple.map(|v| v.2))
+                stats.knocks = s.knocks.or(triple.map(|v| v[2]))
             }
         }
         if has(&key, D) {
@@ -280,7 +283,7 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
                         card().filter(|v| {
                             (v.x - b.x).abs() < 0.045 && (-0.01..0.08).contains(&(v.y - b.y))
                         }),
-                        |v| v.parse::<u32>().ok().map(i64::from),
+                        super::card_damage,
                     )
                 })
                 .or(stats.damage)

@@ -1,3 +1,4 @@
+pub mod digit_template;
 pub mod death;
 pub mod geometry;
 pub mod hud_counter;
