@@ -762,7 +762,16 @@ fn ranked_worker(
         let mut saved = apex_vision::summary_ocr::SummaryStats::default();
         for (t, read) in rx {
             let Ok(img) = read() else { continue };
-            let Some(stats) = observer.observe(t, &img, &ocr) else {
+            let (placement, kills, assists) = {
+                let guard = shared.lock().unwrap();
+                (
+                    guard.status.live_placement,
+                    Some(guard.status.live_kills),
+                    Some(guard.status.live_assists),
+                )
+            };
+            let Some(stats) = observer.observe_for_match(t, &img, &ocr, placement, kills, assists)
+            else {
                 continue;
             };
             let mut next = saved.clone();
@@ -1178,7 +1187,7 @@ fn continuous_live_matches_update_counts_finalize_and_persist() -> Result<()> {
             stats.rank_points,
             stats.rp_delta
         ),
-        (Some("Gold III"), Some(429), Some(-38))
+        (Some("Gold III"), None, Some(-38))
     );
     assert_eq!(store.stats("apex-10000")?.unwrap().rp_delta, None);
     let status = &shared.lock().unwrap().status;

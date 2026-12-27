@@ -48,6 +48,7 @@ import {
   list,
   listAccounts,
   deleteAccount,
+  renameAccount,
   review,
   heat,
   position,
@@ -1390,6 +1391,9 @@ function AccountManager({
   onDeleted: () => Promise<void>;
 }) {
   const [deleting, setDeleting] = useState("");
+  const [renaming, setRenaming] = useState<AccountSummary | null>(null);
+  const [newName, setNewName] = useState("");
+  const [saving, setSaving] = useState(false);
   async function remove(account: AccountSummary) {
     setDeleting(account.account_name);
     try {
@@ -1402,6 +1406,27 @@ function AccountManager({
       fail(e);
     } finally {
       setDeleting("");
+    }
+  }
+  async function rename() {
+    if (!renaming) return;
+    const name = newName.trim();
+    if (!name) {
+      message.warning("请输入新的账号名称");
+      return;
+    }
+    setSaving(true);
+    try {
+      const count = await renameAccount(renaming.account_name, name);
+      message.success(
+        `已将 ${count} 场战绩改名 / 合并到「${accountLabel(name)}」`,
+      );
+      setRenaming(null);
+      await onDeleted();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setSaving(false);
     }
   }
   return (
@@ -1431,24 +1456,58 @@ function AccountManager({
           {
             title: "操作",
             render: (_, a) => (
-              <Popconfirm
-                title={`确认删除账号「${accountLabel(a.account_name)}」的全部 ${a.match_count} 条战绩记录？仅删除本地数据库记录，不会删除磁盘上的 MP4 录像文件。`}
-                okText="确认删除"
-                cancelText="取消"
-                okButtonProps={{
-                  danger: true,
-                  loading: deleting === a.account_name,
-                }}
-                onConfirm={() => remove(a)}
-              >
-                <Button danger size="small" disabled={!!deleting}>
-                  删除账号
+              <Space>
+                <Button
+                  size="small"
+                  disabled={!!deleting || saving}
+                  onClick={() => {
+                    setNewName(a.account_name);
+                    setRenaming(a);
+                  }}
+                >
+                  改名 / 合并
                 </Button>
-              </Popconfirm>
+                <Popconfirm
+                  title={`确认删除账号「${accountLabel(a.account_name)}」的全部 ${a.match_count} 条战绩记录？仅删除本地数据库记录，不会删除磁盘上的 MP4 录像文件。`}
+                  okText="确认删除"
+                  cancelText="取消"
+                  okButtonProps={{
+                    danger: true,
+                    loading: deleting === a.account_name,
+                  }}
+                  onConfirm={() => remove(a)}
+                >
+                  <Button danger size="small" disabled={!!deleting || saving}>
+                    删除账号
+                  </Button>
+                </Popconfirm>
+              </Space>
             ),
           },
         ]}
       />
+      <Modal
+        title={`改名 / 合并「${accountLabel(renaming?.account_name ?? "")}」`}
+        open={renaming !== null}
+        onOk={rename}
+        onCancel={() => setRenaming(null)}
+        okText="确认改名 / 合并"
+        cancelText="取消"
+        confirmLoading={saving}
+        okButtonProps={{ disabled: !newName.trim() }}
+      >
+        <Input
+          autoFocus
+          value={newName}
+          maxLength={40}
+          placeholder="输入正确的账号名称"
+          onChange={(e) => setNewName(e.target.value)}
+          onPressEnter={rename}
+        />
+        <Typography.Text type="secondary">
+          如果新名称已存在，两个账号的本地战绩会自动合并。
+        </Typography.Text>
+      </Modal>
     </Modal>
   );
 }

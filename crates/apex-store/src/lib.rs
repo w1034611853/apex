@@ -50,6 +50,42 @@ pub struct Stats {
     pub rank_tier: Option<String>,
     pub rank_points: Option<i64>,
 }
+fn minimum_rank_points(tier: Option<&str>) -> i64 {
+    let tier = tier.unwrap_or_default().to_ascii_lowercase();
+    if ["菜鸟", "菜鳥", "rookie"].iter().any(|v| tier.contains(v)) {
+        0
+    } else if ["青铜", "青銅", "bronze"].iter().any(|v| tier.contains(v)) {
+        1000
+    } else if ["白银", "白銀", "silver"].iter().any(|v| tier.contains(v)) {
+        3000
+    } else if ["黄金", "黃金", "gold"].iter().any(|v| tier.contains(v)) {
+        5000
+    } else if ["白金", "铂金", "鉑金", "platinum"]
+        .iter()
+        .any(|v| tier.contains(v))
+    {
+        8000
+    } else if ["钻石", "鑽石", "diamond"].iter().any(|v| tier.contains(v)) {
+        11000
+    } else if ["大师", "大師", "猎杀", "獵殺", "master", "predator"]
+        .iter()
+        .any(|v| tier.contains(v))
+    {
+        15000
+    } else {
+        1000
+    }
+}
+
+fn plausible_rp_delta(stats: &Stats, value: Option<i64>) -> Option<i64> {
+    value.filter(|delta| {
+        *delta >= 0
+            || stats.placement != Some(1)
+                && !(stats.placement.is_some_and(|p| p <= 3)
+                    && stats.kills.unwrap_or_default() + stats.assists.unwrap_or_default() > 0)
+    })
+}
+
 impl Stats {
     fn sanitized(mut self) -> Self {
         let plausible = |value: Option<i64>, max: i64| value.filter(|v| (0..=max).contains(v));
@@ -57,6 +93,10 @@ impl Stats {
         self.assists = plausible(self.assists, 60);
         self.participations = plausible(self.participations, 60);
         self.damage = plausible(self.damage, 30000);
+        self.rank_points = self
+            .rank_points
+            .filter(|v| *v >= minimum_rank_points(self.rank_tier.as_deref()));
+        self.rp_delta = plausible_rp_delta(&self, self.rp_delta);
         self
     }
 }
@@ -275,6 +315,10 @@ impl Store {
         account_name: Option<&str>,
     ) -> Result<bool> {
         let tx = self.0.transaction()?;
+        let current = read_stats(&tx, id)?.unwrap_or_default();
+        let effective_tier = rank_tier.or(current.rank_tier.as_deref());
+        let rank_points = rank_points.filter(|v| *v >= minimum_rank_points(effective_tier));
+        let rp_delta = plausible_rp_delta(&current, rp_delta);
         let stats_changed = tx.execute(
             "UPDATE match_stats SET
                 rank_tier=COALESCE(?2,rank_tier),
@@ -377,6 +421,16 @@ impl Store {
         let deleted = tx.execute("DELETE FROM matches WHERE account_name=?1", [account_name])?;
         tx.commit()?;
         Ok(deleted as u64)
+    }
+
+    pub fn rename_account(&self, old_name: &str, new_name: &str) -> Result<u64> {
+        let tx = self.0.unchecked_transaction()?;
+        let renamed = tx.execute(
+            "UPDATE matches SET account_name=?2 WHERE account_name=?1",
+            params![old_name.trim(), new_name.trim()],
+        )?;
+        tx.commit()?;
+        Ok(renamed as u64)
     }
 
     pub fn stats(&self, id: &str) -> Result<Option<Stats>> {
