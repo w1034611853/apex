@@ -17,15 +17,28 @@ MAPS = {
 
 
 def check_embedded(exe: Path):
-    """Compare the final PE with the JPEGs generated for this cargo profile."""
+    """Compare the executable with the JPEGs produced by apex-pipeline's build.rs."""
     binary = exe.read_bytes()
+    build = exe.parent / "build"
+    # Cargo 1.101 puts the hash in a subdirectory. Older versions append
+    # it to the crate name. Cached profiles can contain both layouts.
+    outputs = [*build.glob("apex-pipeline/*/out"), *build.glob("apex-pipeline-*/out")]
     for name in MAPS:
-        for path in (exe.parent / "build").glob(f"apex-pipeline-*/out/{name}.jpg"):
+        found_jpeg = False
+        for out in outputs:
+            path = out / f"{name}.jpg"
+            if not path.is_file():
+                continue
             data = path.read_bytes()
-            if data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9") and data in binary:
-                print(f"{name}: {len(data)} JPEG bytes in {exe.name}")
+            if not (data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")):
+                continue
+            found_jpeg = True
+            if data in binary:
+                print(f"{name}: {len(data)} JPEG bytes in {exe.name} from {path}")
                 break
         else:
+            if not found_jpeg:
+                raise SystemExit(f"{build}: no usable {name}.jpg from apex-pipeline to compare with {exe.name}")
             raise SystemExit(f"{exe}: missing embedded map {name}")
 
 
