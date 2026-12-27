@@ -17,6 +17,7 @@ use image::{
     imageops::{self, Triangle},
 };
 use std::{
+    collections::VecDeque,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -120,6 +121,121 @@ impl Snapshot {
 }
 
 type Shared = Arc<Mutex<Snapshot>>;
+
+const TAIL_CAPACITY: usize = 92;
+#[derive(Default)]
+struct HudTail {
+    frames: VecDeque<(i64, Vec<u8>)>,
+}
+impl HudTail {
+    fn push(&mut self, t: i64, plate: &GrayImage) {
+        if plate.dimensions() != (hud_counter::TAIL_WIDTH, hud_counter::TAIL_HEIGHT) {
+            return;
+        }
+        let packed = plate
+            .as_raw()
+            .chunks_exact(2)
+            .map(|px| (px[0] & 0xf0) | (px[1] >> 4))
+            .collect();
+        if self.frames.len() == TAIL_CAPACITY {
+            self.frames.pop_front();
+        }
+        self.frames.push_back((t, packed));
+    }
+
+    fn push_frame(&mut self, t: i64, img: &RgbImage, geometry: FrameGeometry) {
+        if let Some(plate) = hud_counter::tail_plate(img, geometry) {
+            self.push(t, &plate);
+        }
+    }
+
+    fn take(&mut self) -> Vec<(i64, Option<[i64; 3]>)> {
+        self.frames
+            .drain(..)
+            .map(|(t, packed)| {
+                let pixels = packed
+                    .into_iter()
+                    .flat_map(|v| [v & 0xf0, v << 4])
+                    .collect();
+                let plate =
+                    GrayImage::from_raw(hud_counter::TAIL_WIDTH, hud_counter::TAIL_HEIGHT, pixels);
+                (t, plate.as_ref().and_then(hud_counter::read_tail))
+            })
+            .collect()
+    }
+}
+
+fn recover_tail(counters: &mut HudCounterTracker, tail: &Mutex<HudTail>, state: &Shared) {
+    let samples = tail.lock().unwrap().take();
+    if samples.is_empty() {
+        return;
+    }
+    let jumps = counters.recover_tail(samples);
+    let mut snapshot = state.lock().unwrap();
+    snapshot.deltas.extend(jumps);
+    snapshot.elims = counters.elims();
+    snapshot.live_assists = counters.assists();
+    snapshot.live_damage = counters.damage();
+}
+
+#[derive(Default)]
+struct RpPlateau {
+    candidate: Option<(i64, i64, i64)>,
+    confirmed: Option<i64>,
+}
+impl RpPlateau {
+    fn update(&mut self, t: i64, value: Option<i64>) {
+        let Some(value) = value else {
+            self.candidate = None;
+            return;
+        };
+        match self.candidate {
+            Some((old, first, last)) if old == value && t > last && t - last <= 750 => {
+                self.candidate = Some((value, first, t));
+                if t - first >= 250 {
+                    self.confirmed = Some(value);
+                }
+            }
+            _ => self.candidate = Some((value, t, t)),
+        }
+    }
+}
+
+fn summary_tabs(img: &RgbImage) -> bool {
+    let tab = |x: u32| {
+        let [r, g, b] = img
+            .get_pixel(x * img.width() / 1920, 45 * img.height() / 1080)
+            .0;
+        g > r.saturating_add(25) && g > b && b > r && (65..130).contains(&g)
+    };
+    img.width() >= 640
+        && img.height() >= 360
+        && (tab(30) && tab(1070) || tab(30) && tab(1200) || tab(1070) && tab(1200))
+}
+
+fn rp_delta(img: &RgbImage, ocr: &dyn summary_ocr::OcrBackend) -> Option<i64> {
+    if img.width() * 9 != img.height() * 16 {
+        return None;
+    }
+    let amount = imageops::crop_imm(
+        img,
+        842 * img.width() / 1920,
+        210 * img.height() / 1080,
+        108 * img.width() / 1920,
+        34 * img.height() / 1080,
+    )
+    .to_image();
+    let digits = imageops::grayscale(&imageops::resize(&amount, 324, 102, imageops::CatmullRom));
+    let raw = ocr.read(&digits).ok()?;
+    let delta = raw
+        .trim()
+        .replace('−', "-")
+        .parse::<i64>()
+        .ok()
+        .filter(|_| raw.trim().starts_with(['+', '-', '−']))?;
+    (-150..=1000).contains(&delta).then_some(delta)
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct Counts {
     pub kills: i64,
@@ -648,6 +764,7 @@ fn track(
     state.lock().unwrap().events = detected;
 }
 type ReadFrame = Box<dyn FnOnce() -> Result<RgbImage> + Send>;
+type ReadTail = Box<dyn FnOnce() -> Result<GrayImage> + Send>;
 pub(crate) struct ReplaySnapshot {
     pub review: Review,
     pub elims: Option<i64>,
@@ -658,6 +775,7 @@ pub(crate) struct ReplaySnapshot {
 pub(crate) struct LiveMatchAnalyzer {
     workers: Vec<thread::JoinHandle<()>>,
     tx: SyncSender<(i64, ReadFrame, bool)>,
+    tail_tx: SyncSender<(i64, ReadTail)>,
     state: Shared,
     start: i64,
 }
@@ -712,6 +830,7 @@ impl LiveMatchAnalyzer {
     }
     pub(crate) fn drain(self, start: i64, end: i64, path: &Path) -> Result<ReplaySnapshot> {
         drop(self.tx);
+        drop(self.tail_tx);
         for worker in self.workers {
             worker
                 .join()
@@ -746,6 +865,19 @@ impl LiveMatchAnalyzer {
         let (tx, rx) = sync_channel::<(i64, ReadFrame, bool)>(1);
         let (map_tx, map_rx) = sync_channel::<(i64, Arc<RgbImage>, bool, FrameGeometry)>(1);
         let (ocr_tx, ocr_rx) = sync_channel::<(i64, Arc<RgbImage>, bool, bool, FrameGeometry)>(1);
+        let (tail_tx, tail_rx) = sync_channel::<(i64, ReadTail)>(1);
+        let tail = Arc::new(Mutex::new(HudTail::default()));
+        let tail_data = tail.clone();
+        let tail_worker = thread::spawn(move || {
+            if !replay {
+                low_priority();
+            }
+            for (t, read) in tail_rx {
+                if let Ok(plate) = read() {
+                    tail_data.lock().unwrap().push(t, &plate);
+                }
+            }
+        });
         let data = state.clone();
         let maps_worker = thread::spawn(move || {
             if !replay {
@@ -762,6 +894,7 @@ impl LiveMatchAnalyzer {
             }
         });
         let data = state.clone();
+        let ocr_tail = tail.clone();
         let center_player = hint.as_deref().is_none_or(str::is_empty);
         let ocr_worker = thread::spawn(move || {
             if !replay {
@@ -772,7 +905,8 @@ impl LiveMatchAnalyzer {
             let matcher = crate::session::bundled_matcher().ok();
             let mut counters = HudCounterTracker::default();
             let mut next_full = 0;
-            let mut pending_rp = None;
+            let mut rp = RpPlateau::default();
+            let mut was_post = false;
             for (t, source, post, spec, geometry) in ocr_rx {
                 let normalized;
                 let img = if geometry.horizontal_stretch_factor == 1.0 {
@@ -789,12 +923,7 @@ impl LiveMatchAnalyzer {
                         .0;
                     g > r.saturating_add(25) && g > b && b > r && (65..130).contains(&g)
                 };
-                let post = post
-                    || (img.width() >= 640
-                        && img.height() >= 360
-                        && tab(30)
-                        && tab(1070)
-                        && tab(1200));
+                let post = post || summary_tabs(img);
                 // The elimination banner precedes the animated squad ribbon.
                 // Detect the three large white glyphs of 排名第 before reading digits.
                 let recap =
@@ -806,6 +935,13 @@ impl LiveMatchAnalyzer {
                 // inexpensive color/shape evidence before throttling full OCR.
                 let shape = apex_vision::digit_template::player_card(img);
                 let post = post || shape.is_some();
+                if post || spec || recap {
+                    recover_tail(&mut counters, &ocr_tail, &data);
+                }
+                rp.update(t, post.then(|| rp_delta(img, &ocr)).flatten());
+                if let Some(value) = rp.confirmed {
+                    data.lock().unwrap().summary.rp_delta = Some(value);
+                }
                 if !post && !spec && !recap {
                     let sample = hud_counter::read_with_geometry(&source, &ocr, geometry);
                     let jumps = counters.update(t, sample, false);
@@ -817,10 +953,19 @@ impl LiveMatchAnalyzer {
                 } else {
                     counters.update(t, None, true);
                 }
-                if !post && t < next_full {
+                let force_full = post && !was_post || recap;
+                was_post = post;
+                if !force_full && t < next_full {
+                    if let Some(shape) = shape.clone() {
+                        data.lock().unwrap().merge_card(
+                            SummaryStats::default(),
+                            SummaryStats::default(),
+                            shape,
+                        );
+                    }
                     continue;
                 }
-                next_full = t + 4000;
+                next_full = t + if post { 1000 } else { 4000 };
                 if !post && let Some(m) = &matcher {
                     let gray = imageops::grayscale(img);
                     let thumb = imageops::resize(&gray, 640, 360, Triangle);
@@ -883,6 +1028,9 @@ impl LiveMatchAnalyzer {
                     stats.placement = gold_placement(img, &ocr).or(stats.placement);
                 }
                 if let Some(mut stats) = parsed {
+                    if post && kind == summary_ocr::OcrScreenKind::Ranked {
+                        stats.rank_tier = summary_ocr::current_rank_badge(img).or(stats.rank_tier);
+                    }
                     // A gameplay badge or a spectator's RP is not a final balance.
                     if !post {
                         stats.placement = None;
@@ -891,42 +1039,11 @@ impl LiveMatchAnalyzer {
                         stats.rp_delta = None;
                     }
                     if post
-                        && source.width() * 9 == source.height() * 16
                         && boxes
                             .iter()
                             .any(|b| b.text.replace(' ', "").contains("排位点数"))
                     {
-                        let amount = imageops::crop_imm(
-                            img,
-                            842 * img.width() / 1920,
-                            210 * img.height() / 1080,
-                            108 * img.width() / 1920,
-                            34 * img.height() / 1080,
-                        )
-                        .to_image();
-                        let digits = imageops::grayscale(&imageops::resize(
-                            &amount,
-                            324,
-                            102,
-                            imageops::CatmullRom,
-                        ));
-                        if let Ok(raw) = ocr.read(&digits)
-                            && raw.trim().starts_with(['+', '-', '−'])
-                            && let Ok(delta) = raw.trim().replace('−', "-").parse::<i64>()
-                            && (-150..=1000).contains(&delta)
-                        {
-                            stats.rp_delta = Some(delta);
-                        }
-                        // The SC change animates through many signed amounts. Only
-                        // persist a reading repeated on a later sample of this panel.
-                        let current = stats.rp_delta.take();
-                        if let Some(value) = current
-                            && pending_rp
-                                .is_some_and(|(at, v)| t > at && t - at <= 2500 && v == value)
-                        {
-                            stats.rp_delta = Some(value);
-                        }
-                        pending_rp = current.map(|v| (t, v));
+                        stats.rp_delta = rp.confirmed;
                     }
                     let mut snap = data.lock().unwrap();
                     if snap.summary.placement.is_some()
@@ -952,8 +1069,10 @@ impl LiveMatchAnalyzer {
                     }
                 }
             }
+            recover_tail(&mut counters, &ocr_tail, &data);
         });
         let data = state.clone();
+        let event_tail = tail.clone();
         let event_worker = thread::spawn(move || {
             if !replay {
                 low_priority();
@@ -965,8 +1084,8 @@ impl LiveMatchAnalyzer {
                 return;
             };
             let mut events = EventTracker::new(&profile, None);
-            let mut down = apex_vision::death::Detector::default();
-            let mut death = apex_vision::death::Detector::default();
+            let mut life = apex_vision::death::LifeDetector::default();
+            let mut alive_hud = false;
             let mut next = 0;
             let mut next_map = 0;
             let mut previous = None;
@@ -979,6 +1098,15 @@ impl LiveMatchAnalyzer {
             for (t, read, post) in rx {
                 let Ok(img) = read() else { continue };
                 let img = Arc::new(img);
+                let post = post || summary_tabs(&img);
+                let mut tail_geometry = FrameGeometry::new(img.width(), img.height(), aspect_mode);
+                tail_geometry.horizontal_stretch_factor = votes.confirmed().unwrap_or(1.);
+                if replay {
+                    event_tail
+                        .lock()
+                        .unwrap()
+                        .push_frame(t, &img, tail_geometry);
+                }
                 let mut spec = false;
                 if let Ok((b, sp)) = hud(&img, &profile)
                     && let Ok((prepared, icon)) = detector.prepare(&b, &sp)
@@ -995,16 +1123,9 @@ impl LiveMatchAnalyzer {
                     }
                     track(&mut previous, &data, &profile, &mut events, t, frame);
                 }
-                if t >= next {
+                let cue = apex_vision::death::signal(&img);
+                if t >= next || post {
                     next = (t / 1000 + 1) * 1000;
-                    use apex_vision::death::{Signal, signal};
-                    let cue = signal(&img);
-                    if let Some(at) = down.confirm(t, !spec && cue == Some(Signal::Downed)) {
-                        data.lock().unwrap().extra(at, "self_downed")
-                    }
-                    if let Some(at) = death.confirm(t, spec || cue == Some(Signal::Recap)) {
-                        data.lock().unwrap().extra(at, "death")
-                    }
                     let mut geometry = FrameGeometry::new(img.width(), img.height(), aspect_mode);
                     if let Some(matcher) = &matcher {
                         if img.dimensions() != size {
@@ -1020,6 +1141,13 @@ impl LiveMatchAnalyzer {
                         }
                         geometry.horizontal_stretch_factor = votes.confirmed().unwrap_or(1.);
                     }
+                    alive_hud = !post
+                        && !spec
+                        && if matcher.is_some() {
+                            votes.candidate.is_some()
+                        } else {
+                            true
+                        };
                     if enqueue(&map_tx, (t, img.clone(), t >= next_map, geometry), replay)
                         && t >= next_map
                     {
@@ -1040,14 +1168,26 @@ impl LiveMatchAnalyzer {
                         shape,
                     );
                 }
+                let update = life.feed(t, cue, spec, post, alive_hud);
+                let mut snapshot = data.lock().unwrap();
+                if let Some(at) = update.downed {
+                    snapshot.extra(at, "self_downed");
+                }
+                if let Some(at) = update.death {
+                    snapshot.extra(at, "death");
+                }
             }
         });
         Self {
             tx,
+            tail_tx,
             state,
             start,
-            workers: vec![event_worker, maps_worker, ocr_worker],
+            workers: vec![event_worker, maps_worker, tail_worker, ocr_worker],
         }
+    }
+    pub fn submit_tail(&self, t: i64, read: ReadTail) -> bool {
+        self.tail_tx.try_send((t, read)).is_ok()
     }
     pub fn submit(&self, t: i64, read: ReadFrame, post: bool) -> bool {
         self.tx.try_send((t, read, post)).is_ok()
@@ -1061,6 +1201,41 @@ impl LiveMatchAnalyzer {
         Store::open(db)?.save(&review)?;
         Ok(review)
     }
+}
+
+#[test]
+fn rp_requires_a_quarter_second_plateau_not_a_rolling_value() {
+    let mut rp = RpPlateau::default();
+    rp.update(0, Some(174));
+    rp.update(250, Some(196));
+    assert_eq!(rp.confirmed, None);
+    rp.update(500, Some(196));
+    assert_eq!(rp.confirmed, Some(196));
+
+    let mut rolling = RpPlateau::default();
+    for (i, value) in [65, 109, 174, 240, 326].into_iter().enumerate() {
+        rolling.update(i as i64 * 250, Some(value));
+        assert_eq!(rolling.confirmed, None);
+    }
+}
+
+#[test]
+fn hud_tail_is_bounded_and_rejects_blank_frames() {
+    let mut tail = HudTail::default();
+    let plate = GrayImage::new(hud_counter::TAIL_WIDTH, hud_counter::TAIL_HEIGHT);
+    for i in 0..100 {
+        tail.push(i, &plate);
+    }
+    assert_eq!(tail.frames.len(), TAIL_CAPACITY);
+    assert_eq!(tail.frames.front().unwrap().0, 8);
+    let bytes = tail
+        .frames
+        .iter()
+        .map(|(_, frame)| frame.len())
+        .sum::<usize>();
+    assert!(bytes <= 1_200_000, "{bytes}");
+    assert!(tail.take().into_iter().all(|(_, read)| read.is_none()));
+    assert!(tail.frames.is_empty());
 }
 
 #[test]

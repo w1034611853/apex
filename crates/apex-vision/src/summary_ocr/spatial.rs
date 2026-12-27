@@ -172,7 +172,10 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
                     (b.x - label.x).abs() < 0.045 && (0.0..0.055).contains(&(label.y - b.y))
                 })
                 .find_map(|b| semantic(&format!("{}RP", b.key())).rp_delta);
-            stats.rank_tier = boxes.iter().find_map(|b| semantic(&b.text).rank_tier);
+            stats.rank_tier = boxes
+                .iter()
+                .filter(|b| b.x < 0.50)
+                .find_map(|b| semantic(&b.text).rank_tier);
             return stats;
         }
         let fees: Vec<_> = boxes
@@ -190,8 +193,10 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
             let key = b.key();
             let parsed = semantic(&b.text);
             if has(&key, RP) || parsed.rank_tier.is_some() {
-                let tier_anchor = parsed.rank_tier.is_some();
-                stats.rank_tier = parsed.rank_tier.or(stats.rank_tier);
+                let tier_anchor = b.x < 0.50 && parsed.rank_tier.is_some();
+                if b.x < 0.50 {
+                    stats.rank_tier = parsed.rank_tier.or(stats.rank_tier);
+                }
                 stats.rp_delta = parsed.rp_delta.or(stats.rp_delta).or_else(|| {
                     nearby(b, boxes.iter().filter(eligible), |v| {
                         let start = v.find(['+', '-', '−', '＋', '－'])?;
@@ -333,6 +338,7 @@ fn spatial() {
         &[
             bx(0.44, 0.20, "-16"),
             bx(0.44, 0.23, "失去的排位点数"),
+            bx(0.30, 0.37, "白金I"),
             bx(0.56, 0.37, "766RP"),
             bx(0.60, 0.37, "钻石IV"),
             bx(0.04, 0.6, "击杀"),
@@ -341,7 +347,7 @@ fn spatial() {
     );
     assert_eq!(
         (change.rp_delta, change.rank_tier, change.rank_points),
-        (Some(-16), Some("钻石 IV".into()), None)
+        (Some(-16), Some("白金 I".into()), None)
     );
     assert_eq!(
         parse_spatial_summary(&[bx(0.95, 0.10, "-48 RP")], None).rp_delta,

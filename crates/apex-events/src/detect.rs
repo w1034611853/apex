@@ -228,6 +228,15 @@ pub fn name_sig_from_row(
     profile: &Profile,
     pink: bool,
 ) -> Result<Option<NameSig>> {
+    name_sig_from_row_mode(row, profile, pink, false)
+}
+
+fn name_sig_from_row_mode(
+    row: &Image<u8>,
+    profile: &Profile,
+    pink: bool,
+    white_only: bool,
+) -> Result<Option<NameSig>> {
     if row.data.is_empty() {
         return Ok(None);
     }
@@ -239,8 +248,9 @@ pub fn name_sig_from_row(
     let ink = despeckle(&ink, 3)?;
     let cols: Vec<_> = (0..row.width)
         .map(|x| {
-            (0..row.height)
-                .any(|y| red.data[y * row.width + x] != 0 && ink.data[y * row.width + x] != 0)
+            (0..row.height).any(|y| {
+                ink.data[y * row.width + x] != 0 && (white_only || red.data[y * row.width + x] != 0)
+            })
         })
         .collect();
     let segs = segments(&cols);
@@ -280,6 +290,10 @@ pub fn name_sig_from_row(
         bits: small.data.iter().map(|&v| u8::from(v >= 0.5)).collect(),
     }))
 }
+pub fn read_white_name_sig(row: &Image<u8>, profile: &Profile) -> Result<Option<NameSig>> {
+    name_sig_from_row_mode(row, profile, false, true)
+}
+
 pub fn read_name_sig(row: &Image<u8>, profile: &Profile) -> Result<Option<NameSig>> {
     let sig = name_sig_from_row(row, profile, false)?;
     let density = |s: Option<&NameSig>| {

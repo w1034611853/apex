@@ -4,7 +4,10 @@ use crate::mf_writer::Recording;
 use crate::*;
 use anyhow::{Context, Result};
 use apex_events::cv::Image;
-use apex_vision::geometry::AspectMode;
+use apex_vision::{
+    geometry::{AspectMode, FrameGeometry},
+    hud_counter,
+};
 use replayed_capture::{
     AudioBackend, CaptureBackend as Video, GpuTexture, platform, target::CaptureTarget,
     wgc::WgcCapture,
@@ -204,11 +207,26 @@ impl LiveCapture {
                         .pts
                         .saturating_sub(*a.origin.get_or_insert(frame.pts))
                         .as_millis() as i64;
+                    let (w, h) = (frame.width, frame.height);
+                    if let Some(gpu) = frame.texture.clone()
+                        && let Some(region) =
+                            hud_counter::tail_roi(FrameGeometry::new(w, h, self.sink.aspect_mode))
+                        && let Some(engine) = &a.active
+                    {
+                        engine.submit_tail(
+                            ms,
+                            Box::new(move || {
+                                let bgra = crate::mf_writer::readback_region(&gpu, region)?;
+                                let rgb =
+                                    crate::live_analyzer::from_bgra(region.2, region.3, &bgra)?;
+                                Ok(hud_counter::tail_plate_from_roi(&rgb))
+                            }),
+                        );
+                    }
                     if ms >= a.next
                         && let Some(gpu) = frame.texture.clone()
                     {
                         let t = ms / 250 * 250;
-                        let (w, h) = (frame.width, frame.height);
                         if let Some(engine) = &a.active {
                             if engine.submit(
                                 t,

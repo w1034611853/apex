@@ -1,41 +1,134 @@
-//! Self bleedout strip or recap damage rows in the 1080p banner region.
+//! Per-life state and visual cues for self death, downing and respawn.
 use image::RgbImage;
 
 pub fn visible(img: &RgbImage) -> bool {
     signal(img).is_some()
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
     Downed,
     Recap,
+    Waiting,
+    SquadEliminated,
+    Placement,
 }
+
+fn sample(img: &RgbImage, x: u32, y: u32) -> [u8; 3] {
+    img.get_pixel(x * img.width() / 1920, y * img.height() / 1080)
+        .0
+}
+
+fn waiting(img: &RgbImage) -> bool {
+    let (mut green, mut white) = (0, 0);
+    for y in (325..405).step_by(3) {
+        for x in (280..1640).step_by(4) {
+            let [r, g, b] = sample(img, x, y);
+            green += i32::from(g > 100 && g > r.saturating_add(25) && g > b.saturating_add(25));
+            white += i32::from((830..1100).contains(&x) && r.min(g).min(b) > 180);
+        }
+    }
+    green > 800 && white > 50
+}
+
+fn post_chrome(img: &RgbImage) -> bool {
+    let [r, g, b] = sample(img, 30, 45);
+    g > r.saturating_add(25) && g > b && b > r && (65..130).contains(&g)
+}
+
+fn squad_eliminated(img: &RgbImage) -> bool {
+    if !post_chrome(img) {
+        return false;
+    }
+    let (mut red, mut white) = (0, 0);
+    for y in (140..215).step_by(3) {
+        for x in (300..1620).step_by(4) {
+            let [r, g, b] = sample(img, x, y);
+            red += i32::from(r > 90 && r > g.saturating_add(45) && r > b.saturating_add(35));
+            white += i32::from(
+                (800..1120).contains(&x)
+                    && r.min(g).min(b) > 180
+                    && r.max(g).max(b) - r.min(g).min(b) < 60,
+            );
+        }
+    }
+    red > 1000 && white > 100
+}
+
+fn placement(img: &RgbImage) -> bool {
+    if !post_chrome(img) {
+        return false;
+    }
+    let white = |x: u32, y: u32| {
+        let px = sample(img, x, y);
+        px.into_iter().all(|v| v > 180)
+            && px.into_iter().max().unwrap() - px.into_iter().min().unwrap() < 60
+    };
+    [770, 862, 958].into_iter().all(|x| {
+        let count = (455..534)
+            .step_by(3)
+            .flat_map(|y| (x..x + 85).step_by(3).map(move |x| (x, y)))
+            .filter(|&(x, y)| white(x, y))
+            .count();
+        (155..350).contains(&count)
+    })
+}
+
+fn modern_recap(img: &RgbImage) -> bool {
+    let (mut red, mut white, mut dark) = (0, 0, 0);
+    for y in (160..350).step_by(2) {
+        for x in (780..1220).step_by(2) {
+            let [r, g, b] = sample(img, x, y);
+            red += i32::from(
+                y >= 200 && r > 65 && r > g.saturating_add(45) && r > b.saturating_add(35),
+            );
+            if y < 200 && (880..1040).contains(&x) {
+                white += i32::from(r.min(g).min(b) > 180);
+                dark += i32::from(r.max(g).max(b) < 55);
+            }
+        }
+    }
+    red > 3500 && (30..300).contains(&white) && dark > 100
+}
+
 pub fn signal(img: &RgbImage) -> Option<Signal> {
-    // SC recap: red damage header between two dark player cards,
-    // with a second red header over the killer card.
-    if img.width() >= 640 && img.width() * 9 == img.height() * 16 {
-        let sample = |x: u32, y: u32| {
-            img.get_pixel(x * img.width() / 640, y * img.height() / 360)
-                .0
-        };
-        let red =
-            |[r, g, b]: [u8; 3]| r > 65 && r > g.saturating_add(45) && r > b.saturating_add(35);
-        if (69..=72).any(|y| (262..379).filter(|&x| red(sample(x, y))).count() > 75)
-            && (465..525).filter(|&x| red(sample(x, 73))).count() > 40
-            && (270..368)
-                .filter(|&x| sample(x, 188).into_iter().max().unwrap() < 55)
-                .count()
-                > 85
-        {
+    if img.width() * 9 != img.height() * 16 {
+        return None;
+    }
+    if img.height() >= 720 {
+        if waiting(img) {
+            return Some(Signal::Waiting);
+        }
+        if squad_eliminated(img) {
+            return Some(Signal::SquadEliminated);
+        }
+        if placement(img) {
+            return Some(Signal::Placement);
+        }
+        if modern_recap(img) {
             return Some(Signal::Recap);
         }
     }
-    let Some((x, y, w, h)) = crate::layout::bounds(
+    // SC recap: red damage header between two dark player cards,
+    // with a second red header over the killer card.
+    let sample640 = |x: u32, y: u32| {
+        img.get_pixel(x * img.width() / 640, y * img.height() / 360)
+            .0
+    };
+    let red = |[r, g, b]: [u8; 3]| r > 65 && r > g.saturating_add(45) && r > b.saturating_add(35);
+    if (69..=72).any(|y| (262..379).filter(|&x| red(sample640(x, y))).count() > 75)
+        && (465..525).filter(|&x| red(sample640(x, 73))).count() > 40
+        && (270..368)
+            .filter(|&x| sample640(x, 188).into_iter().max().unwrap() < 55)
+            .count()
+            > 85
+    {
+        return Some(Signal::Recap);
+    }
+    let (x, y, w, h) = crate::layout::bounds(
         img.width(),
         img.height(),
         [560. / 1920., 700. / 1080., 800. / 1920., 190. / 1080.],
-    ) else {
-        return None;
-    };
+    )?;
     let (mut dark, mut white, mut red, mut count, mut line) = (0, 0, 0, 0, 0);
     let mut header = 0;
     for j in 0..h {
@@ -57,8 +150,6 @@ pub fn signal(img: &RgbImage) -> Option<Signal> {
             line = line.max(row);
         }
     }
-    // A thin red bar below a bright prompt, or sparse white and red
-    // damage entries against the nearly black recap panel.
     if white * 200 <= count || white * 10 >= count || red * 10 >= count {
         return None;
     }
@@ -71,33 +162,169 @@ pub fn signal(img: &RgbImage) -> Option<Signal> {
     }
 }
 
-#[derive(Default)]
-pub struct Detector {
-    last: Option<i64>,
-    pending: Option<i64>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LifeState {
+    #[default]
+    Alive,
+    Downed,
+    Eliminated,
+    Respawned,
 }
-impl Detector {
-    /// Confirm on a second sample, backdate to onset and rearm after quiet time.
-    pub fn feed(&mut self, ms: i64, img: &RgbImage, spectating: bool) -> Option<i64> {
-        self.confirm(ms, spectating || visible(img))
+#[derive(Clone, Copy)]
+enum Pending {
+    Downed(i64),
+    Eliminated(i64),
+}
+#[derive(Default)]
+pub struct LifeDetector {
+    state: LifeState,
+    pending: Option<Pending>,
+    alive_since: Option<i64>,
+}
+#[derive(Default, PartialEq, Eq, Debug)]
+pub struct LifeEvents {
+    pub downed: Option<i64>,
+    pub death: Option<i64>,
+}
+impl LifeDetector {
+    pub fn state(&self) -> LifeState {
+        self.state
     }
-    pub fn confirm(&mut self, ms: i64, active: bool) -> Option<i64> {
-        if !active {
+
+    pub fn feed(
+        &mut self,
+        ms: i64,
+        cue: Option<Signal>,
+        spectating: bool,
+        post: bool,
+        in_match_hud: bool,
+    ) -> LifeEvents {
+        let mut out = LifeEvents::default();
+        let eliminated = spectating
+            || matches!(
+                cue,
+                Some(Signal::Waiting | Signal::SquadEliminated | Signal::Placement)
+            )
+            || post && cue == Some(Signal::Recap);
+        if matches!(self.state, LifeState::Eliminated | LifeState::Respawned) {
+            if in_match_hud && !spectating && !eliminated {
+                self.state = LifeState::Respawned;
+                let start = *self.alive_since.get_or_insert(ms);
+                if ms - start >= 3000 {
+                    self.state = LifeState::Alive;
+                    self.alive_since = None;
+                }
+            } else {
+                self.alive_since = None;
+            }
             self.pending = None;
-            return None;
+            return out;
         }
-        let start = *self.pending.get_or_insert(ms);
-        if start == ms {
-            return None;
+        if self.state == LifeState::Downed && in_match_hud && cue.is_none() && !spectating {
+            let start = *self.alive_since.get_or_insert(ms);
+            if ms - start >= 3000 {
+                self.state = LifeState::Alive;
+                self.alive_since = None;
+            }
+        } else if self.state != LifeState::Downed {
+            self.alive_since = None;
         }
-        let old = self.last.replace(ms);
-        old.is_none_or(|t| start - t >= 8000).then_some(start)
+        let next = if eliminated {
+            Some(Pending::Eliminated(ms))
+        } else if cue == Some(Signal::Downed) && self.state == LifeState::Alive {
+            Some(Pending::Downed(ms))
+        } else {
+            None
+        };
+        match (self.pending, next) {
+            (Some(Pending::Eliminated(start)), Some(Pending::Eliminated(_))) if ms > start => {
+                out.death = Some(start);
+                self.state = LifeState::Eliminated;
+                self.pending = None;
+            }
+            (Some(Pending::Downed(start)), Some(Pending::Downed(_))) if ms > start => {
+                out.downed = Some(start);
+                self.state = LifeState::Downed;
+                self.pending = None;
+            }
+            (_, Some(pending)) => self.pending = Some(pending),
+            (_, None) => self.pending = None,
+        }
+        out
     }
 }
 
 #[test]
-fn transition() {
-    let mut detector = Detector::default();
+fn one_life_counts_once_until_confirmed_respawn() {
+    let mut life = LifeDetector::default();
+    assert_eq!(
+        life.feed(0, Some(Signal::Waiting), false, false, false)
+            .death,
+        None
+    );
+    assert_eq!(
+        life.feed(250, Some(Signal::Waiting), false, false, false)
+            .death,
+        Some(0)
+    );
+    for t in [500, 1000, 15000] {
+        assert_eq!(life.feed(t, None, true, true, false).death, None);
+    }
+    for t in [16000, 17000, 18000] {
+        life.feed(t, None, false, false, true);
+        assert_eq!(life.state(), LifeState::Respawned);
+    }
+    life.feed(19000, None, false, false, true);
+    assert_eq!(life.state(), LifeState::Alive);
+    life.feed(20000, None, true, false, false);
+    assert_eq!(
+        life.feed(20250, None, true, false, false).death,
+        Some(20000)
+    );
+}
+
+#[test]
+fn downed_is_not_death_and_enemy_wipe_is_not_an_input() {
+    let mut life = LifeDetector::default();
+    life.feed(0, Some(Signal::Downed), false, false, true);
+    assert_eq!(
+        life.feed(250, Some(Signal::Downed), false, false, true)
+            .downed,
+        Some(0)
+    );
+    assert_eq!(
+        life.feed(500, Some(Signal::Downed), false, false, true)
+            .death,
+        None
+    );
+    assert_eq!(life.state(), LifeState::Downed);
+    let mut alive = LifeDetector::default();
+    assert_eq!(
+        alive.feed(0, None, false, false, true),
+        LifeEvents::default()
+    );
+    assert_eq!(
+        alive.feed(250, None, false, false, true),
+        LifeEvents::default()
+    );
+}
+
+#[test]
+fn recap_requires_post_match_context() {
+    let mut life = LifeDetector::default();
+    life.feed(0, Some(Signal::Recap), false, false, true);
+    life.feed(250, Some(Signal::Recap), false, false, true);
+    assert_eq!(life.state(), LifeState::Alive);
+    life.feed(500, Some(Signal::Recap), false, true, false);
+    assert_eq!(
+        life.feed(750, Some(Signal::Recap), false, true, false)
+            .death,
+        Some(500)
+    );
+}
+
+#[test]
+fn downed_strip_still_works() {
     let mut img = RgbImage::new(640, 360);
     assert!(!visible(&img));
     for y in 234..239 {
@@ -110,28 +337,33 @@ fn transition() {
         }
     }
     assert!(visible(&img));
-    assert_eq!(detector.feed(0, &img, false), None);
-    assert_eq!(detector.feed(250, &img, false), Some(0));
-    assert_eq!(detector.feed(15000, &img, true), None);
-    let blank = RgbImage::new(640, 360);
-    detector.feed(15500, &blank, false);
-    assert_eq!(detector.feed(16000, &img, false), None);
-    assert_eq!(detector.feed(16250, &img, false), None);
-    detector.feed(17000, &blank, false);
-    detector.feed(26000, &img, false);
-    assert_eq!(detector.feed(26250, &img, false), Some(26000));
 }
 
 #[test]
-fn recap_requires_both_headers() {
-    let mut img = RgbImage::new(640, 360);
-    let red = image::Rgb([160, 12, 15]);
-    for x in 262..379 {
-        img.put_pixel(x, 70, red);
+fn waiting_and_squad_banner_are_distinct() {
+    let mut waiting_img = RgbImage::new(1920, 1080);
+    for y in 330..400 {
+        for x in 300..1600 {
+            waiting_img.put_pixel(x, y, image::Rgb([70, 140, 45]));
+        }
     }
-    assert!(!visible(&img));
-    for x in 465..525 {
-        img.put_pixel(x, 73, red);
+    for y in 345..380 {
+        for x in 850..1070 {
+            waiting_img.put_pixel(x, y, image::Rgb([220; 3]));
+        }
     }
-    assert!(matches!(signal(&img), Some(Signal::Recap)));
+    assert_eq!(signal(&waiting_img), Some(Signal::Waiting));
+    let mut squad = RgbImage::new(1920, 1080);
+    squad.put_pixel(30, 45, image::Rgb([50, 100, 70]));
+    for y in 140..215 {
+        for x in 300..1620 {
+            squad.put_pixel(x, y, image::Rgb([150, 20, 20]));
+        }
+    }
+    for y in 155..195 {
+        for x in 830..1090 {
+            squad.put_pixel(x, y, image::Rgb([220; 3]));
+        }
+    }
+    assert_eq!(signal(&squad), Some(Signal::SquadEliminated));
 }

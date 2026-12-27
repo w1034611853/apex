@@ -182,7 +182,7 @@ fn analyze_inner(
     let ms = |i: usize| (i as f64 * 1000. / fps).round() as i64;
     let mut path = Vec::new();
     let mut deaths = opts.deaths_ms.clone();
-    let mut death = apex_vision::death::Detector::default();
+    let mut death = apex_vision::death::LifeDetector::default();
     let mut ring_zones = Vec::new();
     let mut next_scan = 0;
     let files = frames(opts.input, fps, tmp.path())?;
@@ -193,8 +193,17 @@ fn analyze_inner(
         let (banner, spec) = hud(&rgb, &profile)?;
         let frame = detector.detect(&banner, &spec)?;
         let t = ms(i);
+        let cue = apex_vision::death::signal(&rgb);
         if opts.deaths_ms.is_empty()
-            && let Some(start) = death.feed(t, &rgb, frame.spectating)
+            && let Some(start) = death
+                .feed(
+                    t,
+                    cue,
+                    frame.spectating,
+                    cue == Some(apex_vision::death::Signal::Recap),
+                    !frame.spectating && cue.is_none(),
+                )
+                .death
         {
             deaths.push(start);
         }

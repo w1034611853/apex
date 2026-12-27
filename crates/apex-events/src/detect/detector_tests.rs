@@ -1,4 +1,17 @@
 use super::*;
+
+#[test]
+fn normal_knock_is_not_a_white_reknock() {
+    let banner = cv::read_png(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/en/pos/knock_a002500.png")
+            .as_path(),
+        false,
+    )
+    .unwrap();
+    assert!(crate::icon_detect::reknock_score(&banner).is_none());
+}
+
 #[test]
 fn player_name_template_cannot_be_mistaken_for_spectating() {
     let p = crate::profile::load_profile(

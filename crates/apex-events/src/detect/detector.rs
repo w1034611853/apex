@@ -1,4 +1,6 @@
-use super::{best_result, crop, keyword_ink, read_name_sig, white_mask, Keywords};
+use super::{
+    best_result, crop, keyword_ink, read_name_sig, read_white_name_sig, white_mask, Keywords,
+};
 use crate::{
     cv::{self, Image},
     icon_detect::{IconDetector, IconFrame, IconParams},
@@ -147,6 +149,29 @@ impl Detector {
         let spectating = self.spectating(spec)?;
         let f = self.icons.features(b)?;
         let r = match f.kind.as_deref() {
+            Some("knock") if f.reknock >= 0.80 => {
+                let name = crop(
+                    b,
+                    f.reknock_x + 98,
+                    0.max(f.reknock_y - 2),
+                    b.width as i32,
+                    f.reknock_y + 23,
+                );
+                let name_sig = read_white_name_sig(&name, &self.profile)?;
+                Prepared::Ready(if spectating || name_sig.is_none() {
+                    empty(spectating, None)
+                } else {
+                    FrameResult {
+                        kind: Some("knock".into()),
+                        score: f.reknock,
+                        x: f.reknock_x,
+                        damage_line: false,
+                        name_sig,
+                        spectating,
+                        hint: None,
+                    }
+                })
+            }
             Some(kind @ ("knock" | "assist_knock")) => Prepared::Pending(Pending {
                 kind: kind.into(),
                 f: f.clone(),

@@ -240,6 +240,22 @@ fn parse_value(name: &str, text: &str) -> Option<i64> {
     }
 }
 #[test]
+fn ranked_badge_reads_current_left_slot() {
+    let mut img = RgbImage::new(1920, 1080);
+    for y in 220..290 {
+        for x in 710..825 {
+            img.put_pixel(x, y, image::Rgb([30, 160, 150]));
+        }
+    }
+    for y in 305..313 {
+        for x in 768..772 {
+            img.put_pixel(x, y, image::Rgb([220; 3]));
+        }
+    }
+    assert_eq!(current_rank_badge(&img).as_deref(), Some("白金 I"));
+}
+
+#[test]
 fn localized_fields() {
     for (key, text, n) in [
         ("placement", "排名 #3", 3),
@@ -426,6 +442,51 @@ pub fn player_card_image(img: &RgbImage) -> Option<RgbImage> {
         let ink = card.get_pixel(x, y).0.into_iter().max().unwrap_or(0) > 115;
         image::Rgb([if ink { 0 } else { 255 }; 3])
     }))
+}
+
+pub fn current_rank_badge(img: &RgbImage) -> Option<String> {
+    if img.height() < 720 || img.width() * 9 != img.height() * 16 {
+        return None;
+    }
+    let pixel = |x: u32, y: u32| {
+        img.get_pixel(x * img.width() / 1920, y * img.height() / 1080)
+            .0
+    };
+    let (mut cyan, mut blue, mut gold) = (0, 0, 0);
+    for y in (220..290).step_by(2) {
+        for x in (710..825).step_by(2) {
+            let [r, g, b] = pixel(x, y);
+            cyan += i32::from(g > 90 && g > r.saturating_add(25) && b > r.saturating_add(20));
+            blue += i32::from(b > 100 && b > g.saturating_add(20) && b > r.saturating_add(30));
+            gold += i32::from(
+                r > 110 && g > 80 && r > b.saturating_add(50) && g > b.saturating_add(30),
+            );
+        }
+    }
+    let tier = if gold > cyan && gold > 100 {
+        "黄金"
+    } else if cyan > 100 && blue * 2 < cyan {
+        "白金"
+    } else if blue > 100 {
+        "钻石"
+    } else {
+        return None;
+    };
+    let white = |x: u32, y: u32| {
+        let px = pixel(x, y);
+        px.iter().all(|v| *v > 160) && px.iter().max().unwrap() - px.iter().min().unwrap() < 65
+    };
+    let mut strokes = 0usize;
+    let mut active = false;
+    for x in 752..790 {
+        let ink = (305..313).filter(|&y| white(x, y)).count() >= 3;
+        if ink && !active {
+            strokes += 1;
+        }
+        active = ink;
+    }
+    let numeral = ["I", "II", "III"].get(strokes.checked_sub(1)?)?;
+    Some(format!("{tier} {numeral}"))
 }
 
 pub fn parse_summary_from_full_frame(

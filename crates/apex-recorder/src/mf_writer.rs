@@ -135,6 +135,18 @@ fn fit(data: &[u8], pitch: usize, (sw, sh): (u32, u32), (w, h): (u32, u32)) -> R
 }
 
 pub(crate) fn readback(frame: &GpuTexture, size: (u32, u32)) -> Result<Vec<u8>> {
+    readback_rect(frame, size, None)
+}
+
+pub(crate) fn readback_region(frame: &GpuTexture, region: (u32, u32, u32, u32)) -> Result<Vec<u8>> {
+    readback_rect(frame, (region.2, region.3), Some(region))
+}
+
+fn readback_rect(
+    frame: &GpuTexture,
+    size: (u32, u32),
+    region: Option<(u32, u32, u32, u32)>,
+) -> Result<Vec<u8>> {
     use ::windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM};
     let src = frame.as_raw();
     let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -146,6 +158,14 @@ pub(crate) fn readback(frame: &GpuTexture, size: (u32, u32)) -> Result<Vec<u8>> 
             desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM && desc.Width > 0 && desc.Height > 0,
             "invalid BGRA texture"
         );
+        if let Some((x, y, w, h)) = region {
+            anyhow::ensure!(
+                w > 0 && h > 0 && x + w <= desc.Width && y + h <= desc.Height,
+                "invalid readback region"
+            );
+            desc.Width = w;
+            desc.Height = h;
+        }
         let device = src.GetDevice()?;
         let ctx = device.GetImmediateContext()?;
         desc.Usage = D3D11_USAGE_STAGING;
@@ -155,7 +175,19 @@ pub(crate) fn readback(frame: &GpuTexture, size: (u32, u32)) -> Result<Vec<u8>> 
         let mut staging = None;
         device.CreateTexture2D(&desc, None, Some(&mut staging))?;
         let dst = staging.context("missing staging texture")?;
-        ctx.CopyResource(&dst, src);
+        if let Some((x, y, w, h)) = region {
+            let area = D3D11_BOX {
+                left: x,
+                top: y,
+                front: 0,
+                right: x + w,
+                bottom: y + h,
+                back: 1,
+            };
+            ctx.CopySubresourceRegion(&dst, 0, 0, 0, 0, src, 0, Some(&area));
+        } else {
+            ctx.CopyResource(&dst, src);
+        }
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
         ctx.Map(&dst, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
         let pitch = map.RowPitch as usize;

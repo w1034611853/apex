@@ -18,6 +18,16 @@ fn runs(width: u32, height: u32, ink: impl Fn(u32, u32) -> bool) -> Vec<(u32, u3
 }
 
 fn glyph(w: u32, h: u32, ink: impl Fn(u32, u32) -> bool, font: &[[u8; 80]]) -> Option<usize> {
+    glyph_with_limit(w, h, ink, font, 1800)
+}
+
+fn glyph_with_limit(
+    w: u32,
+    h: u32,
+    ink: impl Fn(u32, u32) -> bool,
+    font: &[[u8; 80]],
+    limit: u32,
+) -> Option<usize> {
     let mut profile = [0u8; 80];
     for y in 0..40 {
         for x in 0..32 {
@@ -40,10 +50,18 @@ fn glyph(w: u32, h: u32, ink: impl Fn(u32, u32) -> bool, font: &[[u8; 80]]) -> O
             second = second.min(cost);
         }
     }
-    (best.0 < 1800 && second - best.0 > 180).then_some(best.1)
+    (best.0 < limit && second - best.0 > 180).then_some(best.1)
 }
 
 pub(crate) fn damage(gray: &GrayImage, start: u32) -> Option<i64> {
+    damage_with_limit(gray, start, false)
+}
+
+pub(crate) fn damage_tail(gray: &GrayImage, start: u32) -> Option<i64> {
+    damage_with_limit(gray, start, true)
+}
+
+fn damage_with_limit(gray: &GrayImage, start: u32, tail: bool) -> Option<i64> {
     // Bright sky shows through the plate and fills the upper bowl of 6.
     // Estimate the background just above the digits and keep 60 levels
     // of contrast. Broken runs still fall through to the OCR backend.
@@ -60,11 +78,19 @@ pub(crate) fn damage(gray: &GrayImage, start: u32) -> Option<i64> {
             if !(3..=11).contains(&w) {
                 return None;
             }
-            let d = glyph(w, 12, |x, y| ink(l + x, y), &HUD)?;
+            let d = glyph_with_limit(
+                w,
+                12,
+                |x, y| ink(l + x, y),
+                &HUD,
+                if tail { 2600 } else { 1800 },
+            )?;
             ((w <= 6) == (d == 1)).then_some(char::from(b'0' + d as u8))
         };
         if let Some(d) = read(l, r) {
             digits.push(d);
+        } else if tail && digits.is_empty() && r - l < 3 {
+            continue;
         } else if (12..=21).contains(&(r - l)) {
             // Compression can bridge the gap between a wide digit and a 1.
             let (a, b) = (l + 3..=r - 3)

@@ -4,7 +4,7 @@ use crate::{
     layout,
     summary_ocr::OcrBackend,
 };
-use image::{RgbImage, imageops};
+use image::{GrayImage, RgbImage, imageops};
 #[derive(Debug, Clone)]
 pub struct HudDeltaEvent {
     pub timestamp_ms: i64,
@@ -142,6 +142,95 @@ fn ranked_counters(gray: &image::GrayImage) -> Option<(i64, i64)> {
         .then_some((kills, assists))
 }
 
+pub const TAIL_WIDTH: u32 = 519;
+pub const TAIL_HEIGHT: u32 = 40;
+const TAIL_TOP: u32 = 60;
+
+pub fn tail_roi(geometry: FrameGeometry) -> Option<(u32, u32, u32, u32)> {
+    let (x, y, w, h) = layout::bounds_with_geometry(geometry, [0.72, 0.02, 0.27, 0.12])?;
+    let top = y + h * TAIL_TOP / 129;
+    let bottom = y + h * (TAIL_TOP + TAIL_HEIGHT) / 129;
+    Some((x, top, w, bottom.saturating_sub(top)))
+}
+
+fn tail_ink(img: &RgbImage) -> GrayImage {
+    GrayImage::from_fn(img.width(), img.height(), |x, y| {
+        let [r, g, b] = img.get_pixel(x, y).0;
+        let luma = ((u32::from(r) * 77 + u32::from(g) * 150 + u32::from(b) * 29) >> 8) as u8;
+        image::Luma([if r.saturating_sub(g.max(b)) > 35 {
+            r
+        } else {
+            luma
+        }])
+    })
+}
+
+pub fn tail_plate(img: &RgbImage, geometry: FrameGeometry) -> Option<GrayImage> {
+    let (x, y, w, h) = tail_roi(geometry)?;
+    if geometry.horizontal_stretch_factor == 1.0 {
+        let strip = imageops::crop_imm(img, x, y, w, h).to_image();
+        return Some(tail_ink(&imageops::resize(
+            &strip,
+            TAIL_WIDTH,
+            TAIL_HEIGHT,
+            imageops::Triangle,
+        )));
+    }
+    let (pixels, width, height) = unstretch_roi_rgb(
+        img.as_raw(),
+        img.width(),
+        (x, y, w, h),
+        geometry.horizontal_stretch_factor,
+    );
+    let strip = RgbImage::from_raw(width, height, pixels)?;
+    Some(tail_ink(&imageops::resize(
+        &strip,
+        TAIL_WIDTH,
+        TAIL_HEIGHT,
+        imageops::Triangle,
+    )))
+}
+
+pub fn tail_plate_from_roi(img: &RgbImage) -> GrayImage {
+    tail_ink(&imageops::resize(
+        img,
+        TAIL_WIDTH,
+        TAIL_HEIGHT,
+        imageops::Triangle,
+    ))
+}
+
+pub fn read_tail(plate: &GrayImage) -> Option<[i64; 3]> {
+    if plate.dimensions() != (TAIL_WIDTH, TAIL_HEIGHT) {
+        return None;
+    }
+    let mut gray = GrayImage::new(TAIL_WIDTH, 129);
+    imageops::replace(&mut gray, plate, 0, TAIL_TOP as i64);
+    let border = |y| {
+        (320..370)
+            .filter(|&x| gray.get_pixel(x, y)[0] > 110)
+            .count()
+            > 40
+    };
+    let lower_border = |y| {
+        (320..370)
+            .filter(|&x| gray.get_pixel(x, y)[0] > 100)
+            .count()
+            > 3
+    };
+    if !(67..=70).any(border) || !(94..=97).any(lower_border) || border(73) {
+        return None;
+    }
+    let bevel = (272..306).find(|&x| {
+        let left = gray.get_pixel(x, 92)[0];
+        left > 90 && left.saturating_sub(gray.get_pixel(x + 4, 92)[0]) > 25
+    })?;
+    let damage =
+        crate::digit_template::damage_tail(&gray, bevel + 51).filter(|v| (1..=9999).contains(v))?;
+    let (kills, assists) = ranked_counters(&gray)?;
+    Some([kills, assists, damage])
+}
+
 fn read_strip(
     strip: RgbImage,
     source_width: u32,
@@ -233,6 +322,44 @@ impl HudCounterTracker {
     pub fn damage(&self) -> Option<i64> {
         self.confirmed[2]
     }
+    pub fn recover_tail(
+        &mut self,
+        samples: impl IntoIterator<Item = (i64, Option<[i64; 3]>)>,
+    ) -> Vec<HudDeltaEvent> {
+        let mut events = vec![];
+        for (t, sample) in samples {
+            let Some(values) = sample else { continue };
+            let old = self.confirmed;
+            if (0..3).any(|i| {
+                values[i] < 0
+                    || old[i].is_some_and(|v| values[i] < v || values[i] - v > [2, 2, 450][i])
+            }) {
+                continue;
+            }
+            for i in 0..3 {
+                let Some(previous) = old[i] else {
+                    self.confirmed[i] = Some(values[i]);
+                    continue;
+                };
+                self.confirmed[i] = Some(values[i]);
+                if i < 2 {
+                    for new_total in previous + 1..=values[i] {
+                        events.push(HudDeltaEvent {
+                            timestamp_ms: t,
+                            kind: ["elim", "assist"][i],
+                            new_total,
+                            damage: self.confirmed[2],
+                        });
+                    }
+                }
+            }
+            self.pending = [None; 3];
+            self.damage_jump = None;
+            self.damage_seen_ms = Some(t);
+        }
+        events
+    }
+
     pub fn update(
         &mut self,
         t: i64,
@@ -327,6 +454,26 @@ impl HudCounterTracker {
         events
     }
 }
+#[test]
+fn tail_recovery_is_single_tick_monotone_and_bounded() {
+    let mut h = HudCounterTracker::default();
+    for t in [0, 250] {
+        h.update(t, Some([9, 6, 3354]), false);
+    }
+    let events = h.recover_tail([
+        (1000, None),
+        (1010, Some([10, 7, 3804])),
+        (1020, Some([9, 6, 3354])),
+        (1030, Some([12, 6, 3396])),
+        (1040, Some([10, 6, 3396])),
+    ]);
+    assert_eq!(h.elims(), Some(10));
+    assert_eq!(h.assists(), Some(7));
+    assert_eq!(h.damage(), Some(3804));
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].timestamp_ms, 1010);
+}
+
 #[test]
 fn confirmation() {
     let mut h = HudCounterTracker::default();
