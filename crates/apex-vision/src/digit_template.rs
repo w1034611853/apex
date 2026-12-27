@@ -44,7 +44,15 @@ fn glyph(w: u32, h: u32, ink: impl Fn(u32, u32) -> bool, font: &[[u8; 80]]) -> O
 }
 
 pub(crate) fn damage(gray: &GrayImage, start: u32) -> Option<i64> {
-    let ink = |x, y| gray.get_pixel(start + x, 77 + y)[0] > 190;
+    // Bright sky shows through the plate and fills the upper bowl of 6.
+    // Estimate the background just above the digits and keep 60 levels
+    // of contrast. Broken runs still fall through to the OCR backend.
+    let background = (start..373)
+        .map(|x| u32::from(gray.get_pixel(x, 74)[0]))
+        .sum::<u32>()
+        / (373 - start);
+    let threshold = (background + 60).clamp(190, 215) as u8;
+    let ink = |x, y| gray.get_pixel(start + x, 77 + y)[0] > threshold;
     let mut digits = String::new();
     for (l, r) in runs(373 - start, 12, ink) {
         let read = |l: u32, r: u32| {
