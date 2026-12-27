@@ -126,6 +126,16 @@ impl Snapshot {
         // A single summary OCR string is not a verified legend.
         full.legend = None;
         self.summary.merge_from(&full);
+        self.summary.rank_points = summary_ocr::absolute_rank_points(
+            self.summary.rank_tier.as_deref(),
+            self.summary.rank_points,
+        );
+        self.summary.rp_delta = plausible_rp_delta(
+            self.summary.rp_delta,
+            self.summary.placement,
+            self.summary.kills,
+            self.summary.assists,
+        );
     }
 }
 
@@ -306,6 +316,20 @@ fn recover_tail(counters: &mut HudCounterTracker, tail: &Mutex<HudTail>, state: 
     snapshot.live_damage = counters.damage();
 }
 
+fn plausible_rp_delta(
+    value: Option<i64>,
+    placement: Option<i64>,
+    kills: Option<i64>,
+    assists: Option<i64>,
+) -> Option<i64> {
+    value.filter(|delta| {
+        *delta >= 0
+            || placement != Some(1)
+                && !(placement.is_some_and(|p| p <= 3)
+                    && kills.unwrap_or_default() + assists.unwrap_or_default() > 0)
+    })
+}
+
 #[derive(Default)]
 struct RpPlateau {
     candidate: Option<(i64, i64, i64)>,
@@ -353,19 +377,23 @@ fn rp_delta(img: &RgbImage, ocr: &dyn summary_ocr::OcrBackend) -> Option<i64> {
         34 * img.height() / 1080,
     )
     .to_image();
-    let mut digits =
-        imageops::grayscale(&imageops::resize(&amount, 324, 102, imageops::CatmullRom));
-    for pixel in digits.pixels_mut() {
-        pixel[0] = if pixel[0] > 160 { 0 } else { 255 };
-    }
-    let raw = ocr.read(&digits).ok()?;
-    let delta = raw
-        .trim()
-        .replace('−', "-")
-        .parse::<i64>()
-        .ok()
-        .filter(|_| raw.trim().starts_with(['+', '-', '−']))?;
-    (-150..=1000).contains(&delta).then_some(delta)
+    let digits = imageops::grayscale(&imageops::resize(&amount, 324, 102, imageops::CatmullRom));
+    let read = |threshold| {
+        let mut mask = digits.clone();
+        for pixel in mask.pixels_mut() {
+            pixel[0] = if pixel[0] > threshold { 0 } else { 255 };
+        }
+        let raw = ocr.read(&mask).ok()?;
+        let delta = raw
+            .trim()
+            .replace('−', "-")
+            .parse::<i64>()
+            .ok()
+            .filter(|_| raw.trim().starts_with(['+', '-', '−']))?;
+        (-150..=1000).contains(&delta).then_some(delta)
+    };
+    let delta = read(140)?;
+    (read(180) == Some(delta)).then_some(delta)
 }
 
 // The current balance is the small white number directly below the
@@ -396,7 +424,10 @@ fn current_points(img: &RgbImage, ocr: &dyn summary_ocr::OcrBackend) -> Option<i
 
 fn enrich_ranked(stats: &mut SummaryStats, img: &RgbImage, ocr: &dyn summary_ocr::OcrBackend) {
     stats.rank_tier = summary_ocr::current_rank_badge(img).or(stats.rank_tier.take());
-    stats.rank_points = current_points(img, ocr).or(stats.rank_points);
+    stats.rank_points = summary_ocr::absolute_rank_points(
+        stats.rank_tier.as_deref(),
+        current_points(img, ocr).or(stats.rank_points),
+    );
 }
 
 #[derive(Default)]
@@ -406,12 +437,43 @@ pub(crate) struct RankedObserver {
 
 impl RankedObserver {
     // Confirm fields independently. An animated delta must not delay the tier.
+    #[cfg(test)]
     pub(crate) fn observe(
         &mut self,
         t: i64,
         img: &RgbImage,
         ocr: &dyn summary_ocr::OcrBackend,
     ) -> Option<SummaryStats> {
+        self.observe_inner(t, img, ocr, true, None, None, None)
+    }
+
+    pub(crate) fn observe_for_match(
+        &mut self,
+        t: i64,
+        img: &RgbImage,
+        ocr: &dyn summary_ocr::OcrBackend,
+        post_match: bool,
+        placement: Option<i64>,
+        kills: Option<i64>,
+        assists: Option<i64>,
+    ) -> Option<SummaryStats> {
+        self.observe_inner(t, img, ocr, post_match, placement, kills, assists)
+    }
+
+    fn observe_inner(
+        &mut self,
+        t: i64,
+        img: &RgbImage,
+        ocr: &dyn summary_ocr::OcrBackend,
+        post_match: bool,
+        placement: Option<i64>,
+        kills: Option<i64>,
+        assists: Option<i64>,
+    ) -> Option<SummaryStats> {
+        if !post_match {
+            self.previous = None;
+            return None;
+        }
         let boxes = ocr.recognize_boxes(img).ok()?;
         if summary_ocr::classify_ocr_screen(&boxes) != summary_ocr::OcrScreenKind::Ranked {
             self.previous = None;
@@ -426,6 +488,12 @@ impl RankedObserver {
             self.previous = None;
             return None;
         }
+        stats.rp_delta = plausible_rp_delta(
+            stats.rp_delta,
+            placement.or(stats.placement),
+            kills.or(stats.kills),
+            assists.or(stats.assists),
+        );
         let (last, prior) = self.previous.replace((t, stats.clone()))?;
         if !(250..=1500).contains(&(t - last)) {
             return None;
@@ -1299,7 +1367,17 @@ impl LiveMatchAnalyzer {
                 if post || spec || recap {
                     recover_tail(&mut counters, &ocr_tail, &data);
                 }
-                rp.update(t, post.then(|| rp_delta(img, &ocr)).flatten());
+                let reading = post.then(|| rp_delta(img, &ocr)).flatten();
+                let (placement, kills, assists) = {
+                    let snap = data.lock().unwrap();
+                    (
+                        snap.summary.placement,
+                        snap.summary.kills,
+                        snap.summary.assists,
+                    )
+                };
+                rp.update(t, plausible_rp_delta(reading, placement, kills, assists));
+                rp.confirmed = plausible_rp_delta(rp.confirmed, placement, kills, assists);
                 if let Some(value) = rp.confirmed {
                     data.lock().unwrap().summary.rp_delta = Some(value);
                 }
@@ -1345,6 +1423,17 @@ impl LiveMatchAnalyzer {
                 }
                 let boxes = ocr.recognize_boxes(img).unwrap_or_default();
                 let kind = summary_ocr::classify_ocr_screen(&boxes);
+                if matches!(kind, summary_ocr::OcrScreenKind::Summary)
+                    && let Some(previous) = hint.as_deref()
+                    && let Some(name) = summary_ocr::summary_player_name(&boxes, previous)
+                {
+                    if name != previous {
+                        hint = Some(name.clone());
+                    }
+                    let mut snap = data.lock().unwrap();
+                    snap.named_player = true;
+                    snap.player_name = Some(name);
+                }
                 let recognized = matches!(
                     &kind,
                     summary_ocr::OcrScreenKind::Summary | summary_ocr::OcrScreenKind::Ranked
@@ -1405,7 +1494,7 @@ impl LiveMatchAnalyzer {
                     }
                     if post && summary_ocr::ranked_progress(&boxes) {
                         enrich_ranked(&mut stats, img, &ocr);
-                        stats.rp_delta = rp.confirmed;
+                        stats.rp_delta = rp.confirmed.or(stats.rp_delta);
                     }
                     let mut snap = data.lock().unwrap();
                     if snap.summary.placement.is_some()
@@ -1607,6 +1696,35 @@ fn rp_requires_a_quarter_second_plateau_not_a_rolling_value() {
         rolling.update(i as i64 * 250, Some(value));
         assert_eq!(rolling.confirmed, None);
     }
+
+    let mut settled = RpPlateau::default();
+    settled.update(0, Some(-48));
+    settled.update(250, Some(-48));
+    assert_eq!(settled.confirmed, Some(-48));
+    settled.update(500, Some(203));
+    settled.update(750, Some(203));
+    assert_eq!(settled.confirmed, Some(203));
+}
+
+#[test]
+fn champion_and_top_three_negative_rp_are_rejected() {
+    assert_eq!(
+        plausible_rp_delta(Some(-8), Some(1), Some(3), Some(10)),
+        None
+    );
+    assert_eq!(plausible_rp_delta(Some(-48), Some(1), None, None), None);
+    assert_eq!(
+        plausible_rp_delta(Some(-8), Some(2), Some(1), Some(0)),
+        None
+    );
+    assert_eq!(
+        plausible_rp_delta(Some(203), Some(1), Some(3), Some(10)),
+        Some(203)
+    );
+    assert_eq!(
+        plausible_rp_delta(Some(-48), Some(8), Some(1), Some(1)),
+        Some(-48)
+    );
 }
 
 #[test]
@@ -2320,6 +2438,11 @@ fn ranked_panel_prefers_enlarged_digits_over_repeated_full_frame_errors() {
     }
     let mut observer = RankedObserver::default();
     let frame = RgbImage::new(1920, 1080);
+    assert!(
+        observer
+            .observe_for_match(0, &frame, &Panel, false, None, None, None)
+            .is_none()
+    );
     assert!(observer.observe(0, &frame, &Panel).is_none());
     let stats = observer.observe(500, &frame, &Panel).unwrap();
     assert_eq!(
@@ -2328,7 +2451,7 @@ fn ranked_panel_prefers_enlarged_digits_over_repeated_full_frame_errors() {
             stats.rank_points,
             stats.rp_delta
         ),
-        (Some("白金 III"), Some(683), Some(207))
+        (Some("白金 III"), None, Some(207))
     );
 }
 
@@ -2369,4 +2492,54 @@ fn confirmed_legend_and_rank_reach_desktop_query() -> Result<()> {
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|r| r.legend == "动力小子"));
     Ok(())
+}
+
+#[test]
+#[ignore = "requires APEX_RP_INSPECT and Tesseract"]
+fn real_nas_ranked_and_summary_frames() {
+    use summary_ocr::OcrBackend as _;
+    let dir = std::path::PathBuf::from(std::env::var("APEX_RP_INSPECT").unwrap());
+    let ocr = summary_ocr::Tesseract;
+    for (file, delta, tier, points) in [
+        ("23225914-1021.png", 207, "白金 III", None),
+        ("24224926-1229.5.png", 419, "黄金 III", None),
+        ("20143423-1122.png", 196, "白金 I", None),
+    ] {
+        let img = image::open(dir.join(file)).unwrap().to_rgb8();
+        let boxes = ocr.recognize_boxes(&img).unwrap();
+        assert!(summary_ocr::ranked_progress(&boxes), "{file}: {boxes:?}");
+        let mut stats = summary_ocr::parse_spatial_summary(&boxes, None);
+        enrich_ranked(&mut stats, &img, &ocr);
+        stats.rp_delta = rp_delta(&img, &ocr).or(stats.rp_delta);
+        assert_eq!(stats.rp_delta, Some(delta), "{file}");
+        assert_eq!(stats.rank_tier.as_deref(), Some(tier), "{file}");
+        assert_eq!(stats.rank_points, points, "{file}");
+    }
+
+    for (file, wrong) in [("20125519-1056.png", 152), ("20125519-1057.png", 506)] {
+        let img = image::open(dir.join(file)).unwrap().to_rgb8();
+        assert_ne!(rp_delta(&img, &ocr), Some(wrong), "{file}");
+    }
+    let img = image::open(dir.join("20125519-1057.2.png"))
+        .unwrap()
+        .to_rgb8();
+    let mut plateau = RpPlateau::default();
+    plateau.update(0, rp_delta(&img, &ocr));
+    assert_eq!(plateau.confirmed, None);
+
+    for file in ["20114734-478.png", "20125519-1057.3.png"] {
+        let img = image::open(dir.join(file)).unwrap().to_rgb8();
+        let boxes = ocr.recognize_boxes(&img).unwrap();
+        assert_eq!(
+            summary_ocr::summary_player_name(&boxes, "MisakaMikoto008").as_deref(),
+            Some("MisakaMikoto008"),
+            "{file}: {boxes:?}"
+        );
+        assert_eq!(
+            summary_ocr::summary_player_name(&boxes, "MisakaMikoto6606"),
+            None
+        );
+        let stats = summary_ocr::parse_spatial_summary(&boxes, Some("MisakaMikoto008"));
+        assert_eq!((stats.rp_delta, stats.rank_points), (None, None), "{file}");
+    }
 }

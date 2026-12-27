@@ -130,6 +130,18 @@ export const deleteAccount = async (accountName: string) => {
   deletedAccounts.add(accountName);
   return count;
 };
+export const renameAccount = async (oldName: string, newName: string) => {
+  newName = newName.trim();
+  if (desktop) return invoke<number>("rename_account", { oldName, newName });
+  let count = 0;
+  for (const row of available()) {
+    if (row.game.account_name === oldName) {
+      row.game.account_name = newName;
+      count += 1;
+    }
+  }
+  return count;
+};
 export const review = async (matchId: string) =>
   desktop
     ? invoke<Review>("get_match_review", { matchId })
