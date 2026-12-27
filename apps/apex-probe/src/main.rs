@@ -127,6 +127,7 @@ fn main() -> Result<()> {
                 db_path: db,
                 sample_fps: fps,
                 local_player_hint: player,
+                ..Default::default()
             })?;
             println!(
                 "{} frames · {} ms video · {} ms elapsed · {:.1}x · {} matches",
