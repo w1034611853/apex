@@ -3,11 +3,15 @@ use crate::live_analyzer::LiveMatchAnalyzer;
 use anyhow::{Result, ensure};
 use apex_events::{cv::Image, layout::Layout, matches::MatchTracker};
 use apex_store::Store;
-use apex_vision::summary_ocr::SummaryStats;
+use apex_vision::{geometry::AspectMode, summary_ocr::SummaryStats};
 use image::{RgbImage, imageops};
 use serde::Serialize;
 use std::{
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -18,6 +22,9 @@ pub struct SimulateRequest {
     pub sample_fps: f32,
     pub persist_to_db: bool,
     pub local_player_hint: Option<String>,
+    pub account_override: Option<String>,
+    pub aspect_mode: AspectMode,
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 impl Default for SimulateRequest {
     fn default() -> Self {
@@ -27,6 +34,9 @@ impl Default for SimulateRequest {
             sample_fps: 4.,
             persist_to_db: true,
             local_player_hint: None,
+            account_override: None,
+            aspect_mode: AspectMode::Auto,
+            cancel: None,
         }
     }
 }
@@ -148,6 +158,14 @@ impl Segment {
             .engine
             .drain(epoch + self.start, epoch + end, &req.input_path)?;
         let mut review = snapshot.review;
+        if let Some(name) = req
+            .account_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            review.game.account_name = name.to_owned();
+        }
         // The workbench seeks in the original, untrimmed video.
         review.game.id = id.to_string();
         if let Some(store) = db {
@@ -225,6 +243,12 @@ fn simulate(req: SimulateRequest, packs: Vec<PathBuf>) -> Result<SimulationRepor
     };
     let stamp = |n: u64| (n as f64 * 1000. / fps).round() as i64;
     decode(&req.input_path, fps, |img| {
+        ensure!(
+            !req.cancel
+                .as_ref()
+                .is_some_and(|cancel| cancel.load(Ordering::Relaxed)),
+            "simulation cancelled"
+        );
         let t = stamp(report.frames_processed);
         report.frames_processed += 1;
         if t >= next {
@@ -238,7 +262,7 @@ fn simulate(req: SimulateRequest, packs: Vec<PathBuf>) -> Result<SimulationRepor
                 Layout::from_ratio(img.width() as f64 / img.height() as f64),
                 false,
             )?;
-            crate::session::check_select(&mut frame, &img, apex_vision::geometry::AspectMode::Auto);
+            crate::session::check_select(&mut frame, &img, req.aspect_mode);
             scene = frame.kind;
             if scene == "lobby" {
                 lobby_at.get_or_insert(t);
@@ -290,7 +314,11 @@ fn simulate(req: SimulateRequest, packs: Vec<PathBuf>) -> Result<SimulationRepor
             {
                 active = Some(Segment {
                     start: t,
-                    engine: LiveMatchAnalyzer::replay(req.local_player_hint.clone(), packs.clone()),
+                    engine: LiveMatchAnalyzer::replay(
+                        req.local_player_hint.clone(),
+                        packs.clone(),
+                        req.aspect_mode,
+                    ),
                 });
             }
             if active.is_some() {
@@ -344,6 +372,29 @@ fn simulate(req: SimulateRequest, packs: Vec<PathBuf>) -> Result<SimulationRepor
     report.elapsed_ms = clock.elapsed().as_millis() as u64;
     report.speedup_factor = end as f64 / clock.elapsed().as_secs_f64() / 1000.;
     Ok(report)
+}
+
+#[test]
+fn cancellation_stops_decoding_without_saving() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let frames = tmp.path().join("frames");
+    std::fs::create_dir(&frames)?;
+    RgbImage::new(640, 360).save(frames.join("000.png"))?;
+    let db = tmp.path().join("review.sqlite");
+    let result = simulate_live_video(SimulateRequest {
+        input_path: frames,
+        db_path: Some(db.clone()),
+        sample_fps: 1.,
+        cancel: Some(Arc::new(AtomicBool::new(true))),
+        ..Default::default()
+    });
+    assert!(result.is_err());
+    assert!(
+        Store::open(db)?
+            .list(apex_store::Filter::default())?
+            .is_empty()
+    );
+    Ok(())
 }
 
 #[test]
@@ -406,6 +457,7 @@ fn replay_png_sequence() -> Result<()> {
         SimulateRequest {
             input_path: dir,
             db_path: Some(db.clone()),
+            account_override: Some(" MisakaMikoto6606 ".into()),
             ..Default::default()
         },
         vec![pack],
@@ -432,6 +484,7 @@ fn replay_png_sequence() -> Result<()> {
         review.game.video_path.as_deref(),
         report.input_path.to_str()
     );
+    assert_eq!(review.game.account_name, "MisakaMikoto6606");
     assert_eq!(
         review.combat_events.iter().filter(|e| e.counted).count(),
         m.events_total

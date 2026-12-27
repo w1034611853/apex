@@ -366,6 +366,14 @@ impl Store {
         Ok(self.0.execute("DELETE FROM matches WHERE id=?", [id])? > 0)
     }
 
+    pub fn has_video_path(&self, path: &str) -> Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM matches WHERE video_path=?1)",
+            [path],
+            |row| row.get(0),
+        )
+    }
+
     pub fn list(&self, filter: Filter) -> Result<Vec<Match>> {
         self.list_for_account(filter, None)
     }
@@ -547,6 +555,28 @@ impl Store {
                 })
             })?
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod video_path_tests {
+    use super::*;
+
+    #[test]
+    fn has_video_path_matches_saved_paths() -> Result<()> {
+        let mut store = Store::open(":memory:")?;
+        assert!(!store.has_video_path("/videos/match.mp4")?);
+        store.save(&Review {
+            game: Match {
+                id: "match".into(),
+                video_path: Some("/videos/match.mp4".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })?;
+        assert!(store.has_video_path("/videos/match.mp4")?);
+        assert!(!store.has_video_path("/videos/other.mp4")?);
+        Ok(())
     }
 }
 
