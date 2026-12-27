@@ -212,3 +212,190 @@ fn upgrade_v2_rank_columns() -> rusqlite::Result<()> {
     assert_eq!(Store::open(&path)?.review("ranked")?, Some(game));
     Ok(())
 }
+
+#[test]
+fn account_migration_is_safe_for_fresh_and_v3_databases() -> rusqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let fresh = dir.path().join("fresh.sqlite");
+    drop(Store::open(&fresh)?);
+    let raw = rusqlite::Connection::open(&fresh)?;
+    assert_eq!(
+        raw.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+        4
+    );
+    assert_eq!(
+        raw.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('matches') WHERE name='account_name'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?,
+        1
+    );
+    drop(raw);
+
+    let upgraded = dir.path().join("upgraded.sqlite");
+    let raw = rusqlite::Connection::open(&upgraded)?;
+    raw.execute_batch(include_str!("../src/001.sql"))?;
+    raw.execute_batch(include_str!("../src/002.sql"))?;
+    raw.execute_batch(include_str!("../src/003.sql"))?;
+    raw.execute_batch(
+        "INSERT INTO matches(id,started_at,status,map_name,mode,legend)
+         VALUES('legacy',123,'complete','Olympus','ranked','Ash');
+         INSERT INTO match_stats(match_id,kills) VALUES('legacy',2);
+         INSERT INTO combat_events(match_id,id,timestamp_ms,kind,confidence,counted)
+         VALUES('legacy','elim',1,'elim',1,1);
+         INSERT INTO track_points(match_id,timestamp_ms,map_x,map_y,confidence)
+         VALUES('legacy',1,2,3,1);
+         INSERT INTO ring_zones(match_id,round,timestamp_ms,center_x,center_y,radius,kind,confidence)
+         VALUES('legacy',1,1,2,3,4,'next',1);",
+    )?;
+    drop(raw);
+    let mut db = Store::open(&upgraded)?;
+    let legacy = db.review("legacy")?.unwrap();
+    assert_eq!(legacy.game.account_name, "");
+    assert_eq!(legacy.combat_events.len(), 1);
+    assert_eq!(legacy.track_points.len(), 1);
+    assert_eq!(legacy.ring_zones.len(), 1);
+    assert_eq!(db.list_accounts()?[0].account_name, "");
+    drop(db);
+    assert_eq!(Store::open(&upgraded)?.review("legacy")?, Some(legacy));
+    Ok(())
+}
+
+#[test]
+fn account_queries_are_isolated_and_include_legacy_matches() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    for (id, account, started_at) in [
+        ("misaka-old", " MisakaMikoto008 ", 10),
+        ("misaka-new", "MisakaMikoto008", 40),
+        ("xgboost", "xgboost", 30),
+        ("legacy", "", 20),
+    ] {
+        let mut review = sample(id, "Olympus");
+        review.game.account_name = account.into();
+        review.game.started_at = started_at;
+        if id == "xgboost" {
+            for event in &mut review.combat_events {
+                event.map_x = Some(8.);
+                event.map_y = Some(9.);
+            }
+        }
+        if id == "misaka-new" {
+            let stats = review.stats.as_mut().unwrap();
+            stats.rank_tier = Some("钻石 I".into());
+            stats.rank_points = Some(20000);
+        }
+        db.save(&review)?;
+    }
+    let ids = |account| {
+        db.list_for_account(Filter::default(), account)
+            .map(|rows| rows.into_iter().map(|m| m.id).collect::<Vec<_>>())
+    };
+    assert_eq!(ids(None)?.len(), 4);
+    assert_eq!(ids(Some("MisakaMikoto008"))?, ["misaka-new", "misaka-old"]);
+    assert_eq!(ids(Some("xgboost"))?, ["xgboost"]);
+    assert_eq!(ids(Some(""))?, ["legacy"]);
+    assert!(ids(Some("unknown"))?.is_empty());
+    assert_eq!(
+        db.review("misaka-old")?.unwrap().game.account_name,
+        "MisakaMikoto008"
+    );
+
+    let accounts = db.list_accounts()?;
+    assert_eq!(
+        accounts
+            .iter()
+            .map(|a| (a.account_name.as_str(), a.match_count, a.latest_started_at))
+            .collect::<Vec<_>>(),
+        [("MisakaMikoto008", 2, 40), ("xgboost", 1, 30), ("", 1, 20),]
+    );
+    assert_eq!(accounts[0].latest_rank_tier.as_deref(), Some("钻石 I"));
+    assert_eq!(accounts[0].latest_rank_points, Some(20000));
+    let heat = db.heatmap_for_account("Olympus", Some("xgboost"))?;
+    assert_eq!(heat.len(), 3);
+    assert!(
+        heat.iter()
+            .all(|p| p.map_x == 8. && p.map_y == 9. && p.count == 1)
+    );
+    assert!(
+        db.heatmap_for_account("Olympus", Some(""))?
+            .iter()
+            .all(|p| p.map_x == 1. && p.map_y == 2.)
+    );
+    assert_eq!(db.heatmap("Olympus")?.len(), 6);
+    Ok(())
+}
+
+#[test]
+fn delete_account_removes_only_its_database_rows_and_keeps_videos() -> rusqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("review.sqlite");
+    let video = dir.path().join("xgboost.mp4");
+    std::fs::write(&video, b"keep me").unwrap();
+    let mut db = Store::open(&path)?;
+    let mut keep = sample("misaka", "Olympus");
+    keep.game.account_name = "MisakaMikoto008".into();
+    db.save(&keep)?;
+    let mut remove = sample("xgboost", "Olympus");
+    remove.game.account_name = "xgboost".into();
+    remove.game.video_path = Some(video.display().to_string());
+    db.save(&remove)?;
+
+    assert_eq!(db.delete_account(" xgboost ")?, 1);
+    assert_eq!(db.delete_account("xgboost")?, 0);
+    assert!(db.review("xgboost")?.is_none());
+    assert_eq!(db.review("misaka")?, Some(keep));
+    assert!(video.exists());
+    drop(db);
+    let raw = rusqlite::Connection::open(path)?;
+    for table in ["combat_events", "track_points", "ring_zones", "match_stats"] {
+        assert_eq!(
+            raw.query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE match_id='xgboost'"),
+                [],
+                |row| row.get::<_, i64>(0),
+            )?,
+            0
+        );
+        assert_eq!(
+            raw.query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE match_id='misaka'"),
+                [],
+                |row| row.get::<_, i64>(0),
+            )?,
+            if table == "combat_events" { 3 } else { 1 }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ranked_updates_backfill_account_without_overwriting_it() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let mut review = sample("ranked", "Olympus");
+    db.save(&review)?;
+    assert!(db.update_match_ranked_stats_for_account(
+        "ranked",
+        None,
+        None,
+        None,
+        Some(" xgboost "),
+    )?);
+    assert_eq!(db.review("ranked")?.unwrap().game.account_name, "xgboost");
+    assert!(!db.update_match_ranked_stats_for_account(
+        "ranked",
+        None,
+        None,
+        None,
+        Some("MisakaMikoto008"),
+    )?);
+    review.game.account_name.clear();
+    db.save(&review)?;
+    assert_eq!(db.review("ranked")?.unwrap().game.account_name, "xgboost");
+    let deserialized: Match = serde_json::from_str(
+        r#"{"id":"json","started_at":0,"ended_at":null,"map_name":"","mode":"","legend":"","video_path":null,"pack_id":null,"status":"","account_name":" MisakaMikoto008 "}"#,
+    )
+    .unwrap();
+    assert_eq!(deserialized.account_name, "MisakaMikoto008");
+    Ok(())
+}

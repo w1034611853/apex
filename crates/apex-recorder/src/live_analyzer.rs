@@ -608,6 +608,12 @@ impl Snapshot {
                 started_at: start,
                 ended_at: Some(end),
                 map_name: name,
+                account_name: self
+                    .player_name
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim()
+                    .into(),
                 legend: s.legend.unwrap_or_else(|| "未知传奇".into()),
                 mode: if s.rank_tier.is_some() || s.rp_delta.is_some() || s.rank_points.is_some() {
                     "Ranked"
@@ -1784,6 +1790,22 @@ fn live_without_media() -> Result<()> {
     assert_eq!(
         (stats.kills, stats.damage, stats.rp_delta, stats.rank_points),
         (Some(1), Some(1620), Some(128), Some(12450))
+    );
+    Ok(())
+}
+
+#[test]
+fn detected_player_name_is_saved_as_account() -> Result<()> {
+    let engine = LiveMatchAnalyzer::spawn_empty(10000);
+    engine.state.lock().unwrap().player_name = Some(" MisakaMikoto008 ".into());
+    let tmp = tempfile::tempdir()?;
+    let db = tmp.path().join("review.sqlite");
+    let review = engine.finish(Path::new("match.mp4"), &db, 15000)?;
+    assert_eq!(review.game.account_name, "MisakaMikoto008");
+    assert_eq!(
+        Store::open(&db)?.review("apex-10000")?,
+        Some(review),
+        "the persisted snapshot must include the detected account"
     );
     Ok(())
 }

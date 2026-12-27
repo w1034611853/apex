@@ -7,6 +7,7 @@ pub struct AutoOverrides {
     pub map_image: Option<PathBuf>,
     pub map_name: Option<String>,
     pub legend: Option<String>,
+    pub player_hint: Option<String>,
     pub summary: Option<PathBuf>,
     pub started_at: Option<i64>,
     pub recording: Option<(PathBuf, i64)>,
@@ -239,6 +240,7 @@ fn analyze_candidates(
         started_at: start,
         map_name: name.unwrap_or_else(|| "未知地图".into()),
         legend: o.legend.unwrap_or_else(|| "未知传奇".into()),
+        account_name: o.player_hint.as_deref().unwrap_or_default().trim().into(),
         ..Default::default()
     };
     let summary = o

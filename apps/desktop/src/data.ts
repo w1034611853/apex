@@ -7,6 +7,7 @@ export type Row = {
   game: Omit<Demo["game"], "video_path" | "ended_at"> & {
     video_path: string | null;
     ended_at: number | null;
+    account_name: string;
   };
   stats:
     | ({ [K in keyof Demo["stats"]]: number | null } & {
@@ -27,6 +28,13 @@ export type Hit = {
 export type Review = Pick<Row, "game" | "stats"> &
   Pick<Demo, "track_points" | "ring_zones"> & { combat_events: Hit[] };
 export type Heat = Point & { kind: string; count: number };
+export type AccountSummary = {
+  account_name: string;
+  match_count: number;
+  latest_started_at: number;
+  latest_rank_tier: string | null;
+  latest_rank_points: number | null;
+};
 export function position(
   points: (Point & { timestamp_ms: number })[],
   t: number,
@@ -74,18 +82,66 @@ export function aggregate(rows: Row[]) {
 }
 export const sample = demos.map((r) => ({
   ...r,
+  game: { ...r.game, account_name: "演示账号" },
   deaths: r.combat_events.filter((e) => e.kind === "death").length,
 }));
-export const list = async () =>
-  desktop ? invoke<Row[]>("list_matches", { filter: {} }) : sample;
+const deletedAccounts = new Set<string>();
+const available = () =>
+  sample.filter((r) => !deletedAccounts.has(r.game.account_name));
+export const forAccount = <T extends { game: { account_name: string } }>(
+  rows: T[],
+  accountName?: string | null,
+) =>
+  accountName == null
+    ? rows
+    : rows.filter((r) => r.game.account_name === accountName.trim());
+export const list = async (accountName?: string | null) =>
+  desktop
+    ? invoke<Row[]>("list_matches", { filter: {}, accountName })
+    : forAccount(available(), accountName);
+export const listAccounts = async (): Promise<AccountSummary[]> => {
+  if (desktop) return invoke<AccountSummary[]>("list_accounts");
+  const accounts = new Map<string, Row[]>();
+  for (const row of available()) {
+    const rows = accounts.get(row.game.account_name) ?? [];
+    rows.push(row);
+    accounts.set(row.game.account_name, rows);
+  }
+  return [...accounts]
+    .map(([account_name, rows]) => {
+      const latest = rows.reduce((a, b) =>
+        a.game.started_at > b.game.started_at ? a : b,
+      );
+      return {
+        account_name,
+        match_count: rows.length,
+        latest_started_at: latest.game.started_at,
+        latest_rank_tier: latest.stats?.rank_tier ?? null,
+        latest_rank_points: latest.stats?.rank_points ?? null,
+      };
+    })
+    .sort((a, b) => b.latest_started_at - a.latest_started_at);
+};
+export const deleteAccount = async (accountName: string) => {
+  if (desktop) return invoke<number>("delete_account", { accountName });
+  const count = available().filter(
+    (r) => r.game.account_name === accountName,
+  ).length;
+  deletedAccounts.add(accountName);
+  return count;
+};
 export const review = async (matchId: string) =>
   desktop
     ? invoke<Review>("get_match_review", { matchId })
     : sample.find((r) => r.game.id === matchId)!;
-export const heat = async (mapName: string, kindFilter: string) =>
+export const heat = async (
+  mapName: string,
+  kindFilter: string,
+  accountName?: string | null,
+) =>
   desktop
-    ? invoke<Heat[]>("get_heatmap", { mapName, kindFilter })
-    : sample
+    ? invoke<Heat[]>("get_heatmap", { mapName, kindFilter, accountName })
+    : forAccount(available(), accountName)
         .filter((r) => r.game.map_name === mapName)
         .flatMap((r) => [
           ...r.combat_events,

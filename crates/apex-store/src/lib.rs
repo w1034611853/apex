@@ -14,8 +14,16 @@ pub struct Match {
     pub video_path: Option<String>,
     pub pack_id: Option<String>,
     pub status: String,
+    #[serde(default, deserialize_with = "trim_account_name")]
+    pub account_name: String,
 }
-const MATCH_SELECT: &str = "SELECT id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status FROM matches";
+fn trim_account_name<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(String::deserialize(deserializer)?.trim().to_owned())
+}
+const MATCH_SELECT: &str = "SELECT id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, account_name FROM matches";
 fn decode_match(row: &rusqlite::Row) -> Result<Match> {
     Ok(Match {
         id: row.get(0)?,
@@ -27,6 +35,7 @@ fn decode_match(row: &rusqlite::Row) -> Result<Match> {
         video_path: row.get(6)?,
         pack_id: row.get(7)?,
         status: row.get(8)?,
+        account_name: row.get::<_, String>(9)?.trim().to_owned(),
     })
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -100,6 +109,14 @@ pub struct HeatPoint {
     pub map_y: f64,
     pub count: i64,
 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountSummary {
+    pub account_name: String,
+    pub match_count: u64,
+    pub latest_started_at: i64,
+    pub latest_rank_tier: Option<String>,
+    pub latest_rank_points: Option<i64>,
+}
 pub struct Store(Connection);
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -113,7 +130,7 @@ impl Store {
                 tx.execute_batch(include_str!("002.sql"))?
             }
             1 => tx.execute_batch(include_str!("002.sql"))?,
-            2 | 3 => (),
+            2 | 3 | 4 => (),
             v => {
                 return Err(rusqlite::Error::InvalidParameterName(format!(
                     "unsupported schema version {v}"
@@ -123,6 +140,9 @@ impl Store {
         if version < 3 {
             tx.execute_batch(include_str!("003.sql"))?;
         }
+        if version < 4 {
+            tx.execute_batch(include_str!("004.sql"))?;
+        }
         tx.commit()?;
         Ok(Self(db))
     }
@@ -130,11 +150,22 @@ impl Store {
     pub fn save(&mut self, bundle: &Review) -> Result<()> {
         let tx = self.0.transaction()?;
         let m = &bundle.game;
+        let mut account_name = m.account_name.trim().to_owned();
+        if account_name.is_empty() {
+            account_name = tx
+                .query_row(
+                    "SELECT account_name FROM matches WHERE id=?",
+                    [&m.id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or_default();
+        }
         tx.execute("DELETE FROM matches WHERE id=?", [&m.id])?;
         tx.execute(
             "INSERT INTO matches
-                (id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status)
-                VALUES (?,?,?,?,?,?,?,?,?)",
+                (id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, account_name)
+                VALUES (?,?,?,?,?,?,?,?,?,?)",
             params![
                 m.id,
                 m.started_at,
@@ -144,7 +175,8 @@ impl Store {
                 m.legend,
                 m.video_path,
                 m.pack_id,
-                m.status
+                m.status,
+                account_name
             ],
         )?;
         {
@@ -231,8 +263,19 @@ impl Store {
         rank_points: Option<i64>,
         rp_delta: Option<i64>,
     ) -> Result<bool> {
+        self.update_match_ranked_stats_for_account(id, rank_tier, rank_points, rp_delta, None)
+    }
+
+    pub fn update_match_ranked_stats_for_account(
+        &mut self,
+        id: &str,
+        rank_tier: Option<&str>,
+        rank_points: Option<i64>,
+        rp_delta: Option<i64>,
+        account_name: Option<&str>,
+    ) -> Result<bool> {
         let tx = self.0.transaction()?;
-        let changed = tx.execute(
+        let stats_changed = tx.execute(
             "UPDATE match_stats SET
                 rank_tier=COALESCE(?2,rank_tier),
                 rank_points=COALESCE(?3,rank_points),
@@ -242,6 +285,19 @@ impl Store {
                 OR (?4 IS NOT NULL AND rp_delta IS NOT ?4))",
             params![id, rank_tier, rank_points, rp_delta],
         )? > 0;
+        let account_changed = account_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| {
+                tx.execute(
+                    "UPDATE matches SET account_name=?2 WHERE id=?1 AND account_name=''",
+                    params![id, name],
+                )
+            })
+            .transpose()?
+            .unwrap_or_default()
+            > 0;
+        let changed = stats_changed || account_changed;
         if changed {
             tx.execute("UPDATE matches SET mode='Ranked' WHERE id=?1", [id])?;
         }
@@ -254,16 +310,73 @@ impl Store {
     }
 
     pub fn list(&self, filter: Filter) -> Result<Vec<Match>> {
+        self.list_for_account(filter, None)
+    }
+
+    pub fn list_for_account(
+        &self,
+        filter: Filter,
+        account_name: Option<&str>,
+    ) -> Result<Vec<Match>> {
         self.0
             .prepare(&format!(
                 "{MATCH_SELECT} WHERE (?1 IS NULL OR map_name=?1)
-                 AND (?2 IS NULL OR legend=?2) AND (?3 IS NULL OR mode=?3) ORDER BY started_at DESC,id"
+                 AND (?2 IS NULL OR legend=?2) AND (?3 IS NULL OR mode=?3)
+                 AND (?4 IS NULL OR account_name=?4) ORDER BY started_at DESC,id"
             ))?
             .query_map(
-                params![filter.map_name, filter.legend, filter.mode],
+                params![
+                    filter.map_name,
+                    filter.legend,
+                    filter.mode,
+                    account_name.map(str::trim)
+                ],
                 decode_match,
             )?
             .collect()
+    }
+
+    pub fn list_accounts(&self) -> Result<Vec<AccountSummary>> {
+        self.0
+            .prepare(
+                "SELECT m.account_name, COUNT(*), MAX(m.started_at),
+                    (SELECT s.rank_tier FROM matches lm
+                     LEFT JOIN match_stats s ON s.match_id=lm.id
+                     WHERE lm.account_name=m.account_name
+                     ORDER BY lm.started_at DESC,lm.id DESC LIMIT 1),
+                    (SELECT s.rank_points FROM matches lm
+                     LEFT JOIN match_stats s ON s.match_id=lm.id
+                     WHERE lm.account_name=m.account_name
+                     ORDER BY lm.started_at DESC,lm.id DESC LIMIT 1)
+                 FROM matches m GROUP BY m.account_name
+                 ORDER BY MAX(m.started_at) DESC,m.account_name",
+            )?
+            .query_map([], |row| {
+                Ok(AccountSummary {
+                    account_name: row.get(0)?,
+                    match_count: row.get(1)?,
+                    latest_started_at: row.get(2)?,
+                    latest_rank_tier: row.get(3)?,
+                    latest_rank_points: row.get(4)?,
+                })
+            })?
+            .collect()
+    }
+
+    pub fn delete_account(&self, account_name: &str) -> Result<u64> {
+        let tx = self.0.unchecked_transaction()?;
+        let account_name = account_name.trim();
+        for table in ["combat_events", "track_points", "ring_zones", "match_stats"] {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE match_id IN (SELECT id FROM matches WHERE account_name=?1)"
+                ),
+                [account_name],
+            )?;
+        }
+        let deleted = tx.execute("DELETE FROM matches WHERE account_name=?1", [account_name])?;
+        tx.commit()?;
+        Ok(deleted as u64)
     }
 
     pub fn stats(&self, id: &str) -> Result<Option<Stats>> {
@@ -342,13 +455,23 @@ impl Store {
     /// Exact coordinate counts per event kind, excluding unlocated and uncounted detections.
     /// Use combat, death and drop as canonical event kinds.
     pub fn heatmap(&self, map_name: &str) -> Result<Vec<HeatPoint>> {
+        self.heatmap_for_account(map_name, None)
+    }
+
+    pub fn heatmap_for_account(
+        &self,
+        map_name: &str,
+        account_name: Option<&str>,
+    ) -> Result<Vec<HeatPoint>> {
         self.0
             .prepare(
                 "SELECT kind,map_x,map_y,count(*) FROM combat_events e
-                 JOIN matches m ON m.id=e.match_id WHERE m.map_name=? AND counted=1 AND map_x IS NOT NULL
+                 JOIN matches m ON m.id=e.match_id
+                 WHERE m.map_name=?1 AND (?2 IS NULL OR m.account_name=?2)
+                 AND counted=1 AND map_x IS NOT NULL
                  GROUP BY kind,map_x,map_y ORDER BY kind,map_x,map_y",
             )?
-            .query_map([map_name], |r| {
+            .query_map(params![map_name, account_name.map(str::trim)], |r| {
                 Ok(HeatPoint {
                     kind: r.get(0)?,
                     map_x: r.get(1)?,

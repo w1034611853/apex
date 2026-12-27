@@ -770,12 +770,14 @@ fn ranked_worker(
             if next == saved {
                 continue;
             }
+            let account_name = shared.lock().unwrap().status.live_player_name.clone();
             let result = apex_store::Store::open(&db).and_then(|mut store| {
-                store.update_match_ranked_stats(
+                store.update_match_ranked_stats_for_account(
                     &id,
                     stats.rank_tier.as_deref(),
                     stats.rank_points,
                     stats.rp_delta,
+                    account_name.as_deref(),
                 )
             });
             let mut guard = shared.lock().unwrap();

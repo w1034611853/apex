@@ -27,6 +27,8 @@ import {
   message,
   Tooltip,
   Typography,
+  Modal,
+  Popconfirm,
 } from "antd";
 import {
   Activity,
@@ -44,6 +46,8 @@ import {
   aggregate,
   desktop,
   list,
+  listAccounts,
+  deleteAccount,
   review,
   heat,
   position,
@@ -52,6 +56,7 @@ import {
   Review,
   Hit,
   Heat,
+  AccountSummary,
 } from "./data";
 import "./style.css";
 const options = (values: string[]) =>
@@ -62,6 +67,9 @@ const clock = (ms: number) =>
     .map((n) => String(n).padStart(2, "0"))
     .join(":");
 const pages = ["战绩总览", "战术复盘工作台", "多局热力图", "导入与状态"];
+const ALL_ACCOUNTS = "__all_accounts__";
+const ACCOUNT_PREFERENCE = "apex-replay.selected-account";
+const accountLabel = (name: string) => name || "未归类账号";
 const fail = (e: unknown) => message.error(String(e));
 function Trend({ rows }: { rows: Row[] }) {
   let sum = 0;
@@ -118,10 +126,12 @@ function Overview({
   rows,
   open,
   totals,
+  showAccount,
 }: {
   rows: Row[];
   open: (id: string) => void;
   totals?: Totals;
+  showAccount: boolean;
 }) {
   const a = totals ?? aggregate(rows);
   const valid = rows.some((r) => r.stats?.damage != null),
@@ -196,6 +206,16 @@ function Overview({
               render: (_, r) =>
                 new Date(r.game.started_at).toLocaleString("zh-CN"),
             },
+            ...(showAccount
+              ? [
+                  {
+                    title: "账号",
+                    render: (_: unknown, r: Row) => (
+                      <Tag>{accountLabel(r.game.account_name)}</Tag>
+                    ),
+                  },
+                ]
+              : []),
             ...(["map_name", "legend"] as const).map((key, i) => ({
               title: i ? "传奇" : "地图",
               dataIndex: ["game", key],
@@ -480,21 +500,32 @@ function Replay({ r }: { r: Review }) {
     </div>
   );
 }
-function Density({ maps }: { maps: string[] }) {
+function Density({
+  maps,
+  accountName,
+  revision,
+}: {
+  maps: string[];
+  accountName: string | null;
+  revision: number;
+}) {
   const [map, choose] = useState(maps[0]),
     [kind, filter] = useState("all"),
     [points, set] = useState<Heat[]>([]);
   const canvas = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
+    if (!maps.includes(map)) choose(maps[0]);
+  }, [maps, map]);
+  useEffect(() => {
     let live = true;
     set([]);
-    heat(map, kind)
+    heat(map, kind, accountName)
       .then((p) => live && set(p))
       .catch(fail);
     return () => {
       live = false;
     };
-  }, [map, kind]);
+  }, [map, kind, accountName, revision]);
   useEffect(() => {
     const c = canvas.current!.getContext("2d")!;
     c.clearRect(0, 0, 1000, 1000);
@@ -1224,6 +1255,7 @@ function ImportView({
         ? values
           ? await invoke<string>("analyze_match_auto", {
               videoPath: video,
+              playerHint: hint.trim() || null,
               ...(Object.keys(overrides).length ? { overrides } : {}),
             })
           : await invoke<string>("seed_demo_data")
@@ -1346,42 +1378,155 @@ function ImportView({
     </div>
   );
 }
+function AccountManager({
+  open,
+  close,
+  accounts,
+  onDeleted,
+}: {
+  open: boolean;
+  close: () => void;
+  accounts: AccountSummary[];
+  onDeleted: () => Promise<void>;
+}) {
+  const [deleting, setDeleting] = useState("");
+  async function remove(account: AccountSummary) {
+    setDeleting(account.account_name);
+    try {
+      await deleteAccount(account.account_name);
+      message.success(
+        `已删除账号「${accountLabel(account.account_name)}」的战绩记录`,
+      );
+      await onDeleted();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setDeleting("");
+    }
+  }
+  return (
+    <Modal
+      title="账号管理"
+      open={open}
+      onCancel={close}
+      footer={null}
+      destroyOnClose
+    >
+      <Table<AccountSummary>
+        rowKey="account_name"
+        dataSource={accounts}
+        pagination={false}
+        locale={{ emptyText: "暂无账号战绩" }}
+        columns={[
+          {
+            title: "账号",
+            render: (_, a) => accountLabel(a.account_name),
+          },
+          { title: "场次", dataIndex: "match_count" },
+          {
+            title: "最新段位 / RP",
+            render: (_, a) =>
+              `${a.latest_rank_tier ?? "—"} / ${a.latest_rank_points ?? "—"}`,
+          },
+          {
+            title: "操作",
+            render: (_, a) => (
+              <Popconfirm
+                title={`确认删除账号「${accountLabel(a.account_name)}」的全部 ${a.match_count} 条战绩记录？仅删除本地数据库记录，不会删除磁盘上的 MP4 录像文件。`}
+                okText="确认删除"
+                cancelText="取消"
+                okButtonProps={{
+                  danger: true,
+                  loading: deleting === a.account_name,
+                }}
+                onConfirm={() => remove(a)}
+              >
+                <Button danger size="small" disabled={!!deleting}>
+                  删除账号
+                </Button>
+              </Popconfirm>
+            ),
+          },
+        ]}
+      />
+    </Modal>
+  );
+}
 function App() {
   const [page, go] = useState("0"),
     [rows, set] = useState<Row[]>([]),
     [totals, setTotals] = useState<Totals>(),
+    [accounts, setAccounts] = useState<AccountSummary[]>([]),
+    [account, setAccount] = useState(
+      () => localStorage.getItem(ACCOUNT_PREFERENCE) ?? ALL_ACCOUNTS,
+    ),
+    [managing, setManaging] = useState(false),
+    [revision, setRevision] = useState(0),
     [id, choose] = useState(""),
     [r, show] = useState<Review>();
+  const accountName = account === ALL_ACCOUNTS ? null : account;
   function open(id: string) {
     choose(id);
     go("1");
   }
-  async function loadRows() {
+  function selectAccount(next: string) {
+    localStorage.setItem(ACCOUNT_PREFERENCE, next);
+    setAccount(next);
+  }
+  async function loadRows(name: string | null) {
     const [data, summary] = await Promise.all([
-      list(),
+      list(name),
       desktop
-        ? invoke<Totals>("get_stats_overview").catch((e) => {
-            fail(e);
-            return undefined;
-          })
+        ? invoke<Totals>("get_stats_overview", { accountName: name })
         : undefined,
     ]);
     setTotals(summary || undefined);
     return data;
   }
-  function reload(id?: string) {
-    loadRows()
-      .then((data) => {
-        set(data);
-        if (id) open(id);
+  async function refresh(ready?: string, navigate = false) {
+    try {
+      const accountList = await listAccounts();
+      setAccounts(accountList);
+      const fallback =
+        accountList.find((a) => a.account_name)?.account_name ?? ALL_ACCOUNTS;
+      const valid =
+        account === ALL_ACCOUNTS ||
+        accountList.some((a) => a.account_name === account);
+      const useDefault =
+        account === ALL_ACCOUNTS &&
+        localStorage.getItem(ACCOUNT_PREFERENCE) === null &&
+        accountList.some((a) => a.account_name);
+      if (!valid || useDefault) {
+        selectAccount(fallback);
+        return;
+      }
+      const data = await loadRows(accountName);
+      set(data);
+      setRevision((value) => value + 1);
+      if (navigate) {
+        if (ready && data.some((row) => row.game.id === ready)) open(ready);
         else {
           choose(data[0]?.game.id ?? "");
           go("0");
         }
-      })
-      .catch(fail);
+      } else {
+        choose((current) => {
+          if (ready && data.some((row) => row.game.id === ready)) return ready;
+          return data.some((row) => row.game.id === current)
+            ? current
+            : (data[0]?.game.id ?? "");
+        });
+      }
+    } catch (e) {
+      fail(e);
+    }
   }
-  useEffect(() => reload(), []);
+  function reload(id?: string) {
+    void refresh(id, true);
+  }
+  useEffect(() => {
+    void refresh();
+  }, [account]);
   useEffect(() => {
     let live = true;
     show(undefined);
@@ -1417,36 +1562,57 @@ function App() {
             <small>APEX REPLAY　 /　 0{+page + 1}</small>
             <h1>{pages[+page]}</h1>
           </div>
-          <Tag color={desktop ? "cyan" : "orange"}>
-            {desktop ? "本地数据库" : "浏览器演示"}
-          </Tag>
+          <Space wrap>
+            <Select
+              aria-label="账号筛选"
+              style={{ width: 250 }}
+              value={account}
+              onChange={selectAccount}
+              options={[
+                { value: ALL_ACCOUNTS, label: "全部账号" },
+                ...accounts.map((a) => ({
+                  value: a.account_name,
+                  label: `${accountLabel(a.account_name)} (${a.match_count} 场)`,
+                })),
+              ]}
+            />
+            <Button onClick={() => setManaging(true)}>账号管理</Button>
+            <Tag color={desktop ? "cyan" : "orange"}>
+              {desktop ? "本地数据库" : "浏览器演示"}
+            </Tag>
+          </Space>
         </header>
+        <AccountManager
+          open={managing}
+          close={() => setManaging(false)}
+          accounts={accounts}
+          onDeleted={async () => refresh()}
+        />
         <RecorderPanel
           visible={page === "3"}
-          refresh={(ready) => {
-            loadRows()
-              .then((data) => {
-                set(data);
-                choose((current) => ready || current || data[0]?.game.id || "");
-              })
-              .catch(fail);
-          }}
+          refresh={(ready) => void refresh(ready)}
         />
         {page === "3" ? (
-          <ImportView
-            reload={reload}
-            refresh={async () => set(await loadRows())}
-          />
+          <ImportView reload={reload} refresh={async () => refresh()} />
         ) : !rows.length ? (
-          <Empty description="暂无对局">
+          <Empty description="当前账号暂无对局">
             <Button type="primary" onClick={() => go("3")}>
               导入或载入演示数据
             </Button>
           </Empty>
         ) : page === "0" ? (
-          <Overview rows={rows} open={open} totals={totals} />
+          <Overview
+            rows={rows}
+            open={open}
+            totals={totals}
+            showAccount={account === ALL_ACCOUNTS}
+          />
         ) : page === "2" ? (
-          <Density maps={[...new Set(rows.map((r) => r.game.map_name))]} />
+          <Density
+            maps={[...new Set(rows.map((r) => r.game.map_name))]}
+            accountName={accountName}
+            revision={revision}
+          />
         ) : (
           <>
             <Select
@@ -1456,6 +1622,9 @@ function App() {
               options={rows.map(({ game: g }) => ({
                 value: g.id,
                 label: [
+                  ...(account === ALL_ACCOUNTS
+                    ? [accountLabel(g.account_name)]
+                    : []),
                   g.map_name,
                   g.legend,
                   new Date(g.started_at).toLocaleString(),

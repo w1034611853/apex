@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod desktop;
 mod media;
-use apex_store::{Filter, HeatPoint, Match, Review, Stats, Store};
+use apex_store::{AccountSummary, Filter, HeatPoint, Match, Review, Stats, Store};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 use tauri::{AppHandle, Manager};
@@ -27,14 +27,21 @@ struct Row {
     deaths: usize,
 }
 #[tauri::command]
-fn list_matches(app: AppHandle, filter: Option<Query>) -> Result<Vec<Row>> {
+fn list_matches(
+    app: AppHandle,
+    filter: Option<Query>,
+    account_name: Option<String>,
+) -> Result<Vec<Row>> {
     let q = filter.unwrap_or_default();
     run(&app, |db, _| {
-        db.list(Filter {
-            map_name: q.map_name.as_deref(),
-            legend: q.legend.as_deref(),
-            mode: q.mode.as_deref(),
-        })?
+        db.list_for_account(
+            Filter {
+                map_name: q.map_name.as_deref(),
+                legend: q.legend.as_deref(),
+                mode: q.mode.as_deref(),
+            },
+            account_name.as_deref(),
+        )?
         .into_iter()
         .map(|game| {
             let deaths = db
@@ -54,8 +61,8 @@ fn list_matches(app: AppHandle, filter: Option<Query>) -> Result<Vec<Row>> {
     })
 }
 #[tauri::command]
-fn get_stats_overview(app: AppHandle) -> Result<serde_json::Value> {
-    let rows = list_matches(app, None)?;
+fn get_stats_overview(app: AppHandle, account_name: Option<String>) -> Result<serde_json::Value> {
+    let rows = list_matches(app, None, account_name)?;
     let (mut legends, mut maps) = (BTreeMap::new(), BTreeMap::new());
     let (mut kills, mut deaths, mut wins, mut damage, mut rp, mut n, mut ranked) =
         (0, 0, 0, 0, 0, 0, 0);
@@ -101,13 +108,17 @@ fn get_heatmap(
     app: AppHandle,
     map_name: String,
     kind_filter: Option<String>,
+    account_name: Option<String>,
 ) -> Result<Vec<HeatPoint>> {
     run(&app, |db, _| {
-        let mut pts = db.heatmap(&map_name)?;
-        for game in db.list(Filter {
-            map_name: Some(&map_name),
-            ..Default::default()
-        })? {
+        let mut pts = db.heatmap_for_account(&map_name, account_name.as_deref())?;
+        for game in db.list_for_account(
+            Filter {
+                map_name: Some(&map_name),
+                ..Default::default()
+            },
+            account_name.as_deref(),
+        )? {
             if let Some(p) = db
                 .review(&game.id)?
                 .and_then(|r| r.track_points.into_iter().next())
@@ -129,9 +140,18 @@ fn get_heatmap(
     })
 }
 #[tauri::command]
+fn list_accounts(app: AppHandle) -> Result<Vec<AccountSummary>> {
+    run(&app, |db, _| Ok(db.list_accounts()?))
+}
+#[tauri::command]
+fn delete_account(app: AppHandle, account_name: String) -> Result<u64> {
+    run(&app, |db, _| Ok(db.delete_account(&account_name)?))
+}
+#[tauri::command]
 fn seed_demo_data(app: AppHandle) -> Result<()> {
     run(&app, |db, _| {
-        for r in serde_json::from_str::<Vec<Review>>(include_str!("../../src/demo.json"))? {
+        for mut r in serde_json::from_str::<Vec<Review>>(include_str!("../../src/demo.json"))? {
+            r.game.account_name = "演示账号".into();
             db.save(&r)?;
         }
         Ok(())
@@ -301,6 +321,8 @@ fn main() {
             get_stats_overview,
             get_match_review,
             get_heatmap,
+            list_accounts,
+            delete_account,
             seed_demo_data,
             analyze_match
         ])
