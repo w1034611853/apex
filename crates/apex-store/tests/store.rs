@@ -68,6 +68,43 @@ fn reopen_replace_rollback_delete() -> rusqlite::Result<()> {
     Ok(())
 }
 #[test]
+fn ranked_stats_arrive_after_summary_save() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let mut review = sample("summary-first", "Storm Point");
+    review.stats = Some(Stats {
+        kills: Some(2),
+        assists: Some(1),
+        damage: Some(664),
+        ..Default::default()
+    });
+    db.save(&review)?;
+    assert!(db.update_match_ranked_stats(
+        "summary-first",
+        Some("白金 II"),
+        Some(12450),
+        Some(128),
+    )?);
+    assert_eq!(
+        db.stats("summary-first")?,
+        Some(Stats {
+            kills: Some(2),
+            assists: Some(1),
+            damage: Some(664),
+            rank_tier: Some("白金 II".into()),
+            rank_points: Some(12450),
+            rp_delta: Some(128),
+            ..Default::default()
+        })
+    );
+    assert!(db.update_match_ranked_stats("summary-first", None, None, Some(-16))?);
+    assert_eq!(db.stats("summary-first")?.unwrap().rank_points, Some(12450));
+    assert!(!db.update_match_ranked_stats("summary-first", None, None, Some(-16))?);
+    assert_eq!(db.review("summary-first")?.unwrap().game.mode, "Ranked");
+    assert!(!db.update_match_ranked_stats("missing", Some("黄金"), Some(654), Some(-33))?);
+    Ok(())
+}
+
+#[test]
 fn implausible_combat_stats_are_discarded_on_write_and_read() -> rusqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");

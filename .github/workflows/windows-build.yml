@@ -18,6 +18,7 @@ jobs:
         with:
           node-version: 22
       - run: bash scripts/check-forbidden-apis.sh
+      - run: python scripts/fetch-map-assets.py
       - run: cargo test -p apex-vision -p apex-events -p apex-store -p apex-pipeline -p apex-recorder -p apex-probe
       - run: npm ci && npm test && npm run build
         working-directory: apps/desktop
@@ -38,10 +39,12 @@ jobs:
           workspaces: |
             .
             apps/desktop/src-tauri
-      - run: cargo test -p apex-recorder -p apex-store -p apex-pipeline
       - run: python scripts/fetch-map-assets.py
+      - run: cargo test -p apex-recorder -p apex-store -p apex-pipeline
       - run: npm ci && npx tauri build --bundles nsis
         working-directory: apps/desktop
+      - name: Check embedded maps in the shipped executable
+        run: python scripts/fetch-map-assets.py --check-embedded "$env:RELEASE_DIR/apex-desktop.exe"
       - name: Audit PE imports
         continue-on-error: false
         run: |

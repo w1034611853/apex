@@ -224,6 +224,31 @@ impl Store {
         tx.commit()
     }
 
+    pub fn update_match_ranked_stats(
+        &mut self,
+        id: &str,
+        rank_tier: Option<&str>,
+        rank_points: Option<i64>,
+        rp_delta: Option<i64>,
+    ) -> Result<bool> {
+        let tx = self.0.transaction()?;
+        let changed = tx.execute(
+            "UPDATE match_stats SET
+                rank_tier=COALESCE(?2,rank_tier),
+                rank_points=COALESCE(?3,rank_points),
+                rp_delta=COALESCE(?4,rp_delta)
+             WHERE match_id=?1 AND ((?2 IS NOT NULL AND rank_tier IS NOT ?2)
+                OR (?3 IS NOT NULL AND rank_points IS NOT ?3)
+                OR (?4 IS NOT NULL AND rp_delta IS NOT ?4))",
+            params![id, rank_tier, rank_points, rp_delta],
+        )? > 0;
+        if changed {
+            tx.execute("UPDATE matches SET mode='Ranked' WHERE id=?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     pub fn delete(&self, id: &str) -> Result<bool> {
         Ok(self.0.execute("DELETE FROM matches WHERE id=?", [id])? > 0)
     }

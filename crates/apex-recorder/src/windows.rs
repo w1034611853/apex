@@ -1,5 +1,5 @@
 //! WGC, WASAPI and MFT run on the owning capture thread.
-use crate::live_analyzer::{Counts, LiveMatchAnalyzer, tail_sample_due};
+use crate::live_analyzer::{Counts, LiveMatchAnalyzer, ReadFrame, tail_sample_due};
 use crate::mf_writer::Recording;
 use crate::*;
 use anyhow::{Context, Result};
@@ -14,10 +14,18 @@ use replayed_capture::{
 };
 use replayed_encoder::{Vendor, VideoCodec, mft};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
+
+struct RankedTail {
+    frames: SyncSender<(i64, ReadFrame)>,
+    until: u64,
+    next: u64,
+}
+
 #[derive(Default)]
 struct AnalysisSlot {
     active: Option<LiveMatchAnalyzer>,
     completed: Option<LiveMatchAnalyzer>,
+    ranked: Option<RankedTail>,
     origin: Option<Duration>,
     next: i64,
     next_tail: i64,
@@ -37,6 +45,16 @@ impl NativeSink {
     }
     pub(crate) fn completed(&self) -> Option<LiveMatchAnalyzer> {
         self.analysis.borrow_mut().completed.take()
+    }
+    pub(crate) fn watch_ranked(&self, t: u64, frames: SyncSender<(i64, ReadFrame)>) {
+        self.analysis.borrow_mut().ranked = Some(RankedTail {
+            frames,
+            until: t + 30_000,
+            next: t,
+        });
+    }
+    pub(crate) fn stop_ranked(&self) {
+        self.analysis.borrow_mut().ranked = None;
     }
     pub fn new(dir: PathBuf, epoch: i64, aspect_mode: AspectMode) -> Self {
         Self {
@@ -63,6 +81,7 @@ impl RecordingSink for NativeSink {
                 self.epoch + t as i64,
                 self.aspect_mode,
             ));
+            a.ranked = None;
             a.origin = None;
             a.next = 0;
             a.next_tail = 0;
@@ -243,6 +262,25 @@ impl LiveCapture {
                                 a.next = t + 250;
                             }
                         }
+                    }
+                }
+                let t = elapsed.as_millis() as u64;
+                let mut a = self.sink.analysis.borrow_mut();
+                if let Some(tail) = &mut a.ranked {
+                    if t >= tail.until {
+                        a.ranked = None;
+                    } else if t >= tail.next
+                        && let Some(gpu) = frame.texture.clone()
+                    {
+                        tail.next = t + 500;
+                        let (w, h) = (frame.width, frame.height);
+                        let _ = tail.frames.try_send((
+                            t as i64,
+                            Box::new(move || {
+                                let bgra = crate::mf_writer::readback(&gpu, (w, h))?;
+                                crate::live_analyzer::from_bgra(w, h, &bgra)
+                            }),
+                        ));
                     }
                 }
             }

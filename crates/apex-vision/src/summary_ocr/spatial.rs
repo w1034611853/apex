@@ -96,11 +96,36 @@ const D: &[&str] = &["伤害", "傷害", "DAMAGE"];
 const PLACE: &[&str] = &["小队排名", "小隊排名", "SQUADPLACED"];
 const WIN: &[&str] = &["捍卫者", "捍衛者", "冠军", "冠軍", "CHAMPION"];
 const RP: &[&str] = &["排位", "積分", "积分", "RP", "RANKED"];
+fn unsigned_balance(text: &str) -> Option<i64> {
+    let digits = text.trim_end_matches("RP").replace(',', "");
+    if digits.len() > 6 || !digits.bytes().all(|v| v.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+fn balance_slot(b: &OcrBox) -> bool {
+    (0.425..0.47).contains(&b.x) && (0.267..0.30).contains(&b.y)
+}
+fn change_slot(b: &OcrBox) -> bool {
+    (0.425..0.49).contains(&b.x) && (0.18..0.225).contains(&b.y)
+}
+pub fn ranked_progress(boxes: &[OcrBox]) -> bool {
+    boxes
+        .iter()
+        .any(|b| has(&b.key(), &["排位点数", "排位點數"]))
+        || boxes
+            .iter()
+            .any(|b| balance_slot(b) && b.key().ends_with("RP"))
+            && boxes
+                .iter()
+                .any(|b| change_slot(b) && b.key().starts_with(['+', '-', '−', '＋', '－']))
+}
 pub fn classify_ocr_screen(boxes: &[OcrBox]) -> OcrScreenKind {
     let s = boxes.iter().map(OcrBox::key).collect::<Vec<_>>().join(" ");
     // A breakdown can list kills too. A ranked navigation tab by itself
     // is weaker evidence than the actual squad card labels.
-    if has(&s, &["ENTRYCOST", "失去的排位点数", "获得的排位点数"])
+    if ranked_progress(boxes)
+        || s.contains("ENTRYCOST")
         || (has(&s, RP) && semantic(&s).rp_delta.is_some())
     {
         OcrScreenKind::Ranked
@@ -158,19 +183,36 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
         });
     }
     if classify_ocr_screen(boxes) == OcrScreenKind::Ranked {
+        // Current RP is under the left edge of the bar. The right label is
+        // the tier ceiling and the lower arrow shows the amount still needed.
+        let total_labels = [
+            "TOTALRP",
+            "总RP",
+            "總RP",
+            "总排位分",
+            "当前积分",
+            "总积分",
+            "總積分",
+        ];
+        stats.rank_points = boxes.iter().find_map(|b| {
+            let key = b.key();
+            let label = total_labels.iter().find(|label| key.contains(**label))?;
+            let (_, number) = key.split_once(label)?;
+            unsigned_balance(number.trim_start_matches([':', '：']))
+                .or_else(|| nearby(b, boxes.iter(), unsigned_balance))
+        });
         // The SC progress panel also shows the next tier and its cost.
         // Only the signed amount above the change label is the match result.
-        if let Some(label) = boxes.iter().find(|b| {
-            has(
-                &b.key(),
-                &["失去的排位点数", "获得的排位点数", "赢得的排位点数"],
-            )
-        }) {
+        if ranked_progress(boxes) {
+            stats.rank_points = stats.rank_points.or_else(|| {
+                boxes
+                    .iter()
+                    .filter(|b| balance_slot(b))
+                    .find_map(|b| unsigned_balance(&b.key()))
+            });
             stats.rp_delta = boxes
                 .iter()
-                .filter(|b| {
-                    (b.x - label.x).abs() < 0.045 && (0.0..0.055).contains(&(label.y - b.y))
-                })
+                .filter(|b| change_slot(b))
                 .find_map(|b| semantic(&format!("{}RP", b.key())).rp_delta);
             stats.rank_tier = boxes
                 .iter()
@@ -203,18 +245,12 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
                         semantic(&format!("{}RP", &v[start..])).rp_delta
                     })
                 });
-                if tier_anchor || has(&key, &["TOTALRP", "总排位分", "当前积分"]) {
-                    stats.rank_points = stats.rank_points.max(parsed.rank_points).max(nearby(
-                        b,
-                        boxes.iter().filter(eligible),
-                        |v| {
-                            v.replace(',', "")
-                                .parse::<u32>()
-                                .ok()
-                                .filter(|n| *n >= 100)
-                                .map(i64::from)
-                        },
-                    ));
+                if stats.rank_points.is_none() && tier_anchor {
+                    stats.rank_points = parsed.rank_points.or_else(|| {
+                        nearby(b, boxes.iter().filter(eligible), |v| {
+                            unsigned_balance(v).filter(|n| *n >= 100)
+                        })
+                    });
                 }
             }
         }
@@ -268,7 +304,9 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
     for b in card() {
         let key = b.key();
         let s = semantic(&b.text);
-        stats.legend = stats.legend.or(s.legend);
+        if b.y + b.h / 2. <= 0.75 {
+            stats.legend = stats.legend.or(s.legend);
+        }
         if has(&key, K) {
             let triple = nearby(b, card(), super::card_counts);
             stats.kills = s.kills.or(triple.map(|v| v[0])).or(stats.kills);
@@ -333,6 +371,22 @@ fn spatial() {
             parse_spatial_summary(&[bx(0.4, 0.3, text)], None).rank_points,
             None
         );
+    }
+    for (points, expected) in [("59RP", 59), ("429 RP", 429), ("12,450RP", 12450)] {
+        let actual = parse_spatial_summary(
+            &[
+                bx(0.44, 0.20, "-38"),
+                bx(0.44, 0.23, "失去的排位点数"),
+                bx(0.44, 0.277, points),
+                bx(0.55, 0.277, "750RP"),
+                bx(0.56, 0.37, "321RP"),
+                bx(0.60, 0.37, "黄金 II"),
+            ],
+            None,
+        );
+        assert_eq!(actual.rank_points, Some(expected));
+        assert_eq!(actual.rp_delta, Some(-38));
+        assert_eq!(actual.rank_tier, None);
     }
     let change = parse_spatial_summary(
         &[
@@ -404,6 +458,38 @@ fn spatial() {
         (Some("Diamond II"), Some(12345), Some(-45))
     );
 }
+
+#[test]
+fn subtitles_are_not_legend_names() {
+    let bx = |y, t: &str| OcrBox {
+        x: 0.42,
+        y,
+        text: t.into(),
+        w: 0.16,
+        h: 0.02,
+    };
+    for subtitle in [
+        bx(0.82, "疯玛吉：去那里。"),
+        bx(0.50, "疯玛吉:去那里。"),
+        bx(0.82, "疯玛吉"),
+        bx(0.5, "队友：疯玛吉来了"),
+    ] {
+        let stats = parse_spatial_summary(
+            &[
+                bx(0.40, "造成伤害"),
+                bx(0.46, "664"),
+                bx(0.30, "传奇：动力小子"),
+                subtitle.clone(),
+            ],
+            None,
+        );
+        assert_eq!(stats.legend.as_deref(), Some("动力小子"));
+        let stats = parse_spatial_summary(&[bx(0.40, "造成伤害"), bx(0.46, "664"), subtitle], None);
+        assert_eq!(stats.legend, None);
+    }
+    assert_eq!(semantic("疯玛吉：去那里。").legend, None);
+}
+
 #[test]
 #[ignore = "requires APEX_CHAMPION_JPEG and Tesseract"]
 fn champion_jpeg() {

@@ -5,6 +5,8 @@ type Status = {
   live_kills: number;
   live_knocks: number;
   live_assists: number;
+  live_participations: number;
+  live_damage: number;
   actual_fps: number;
   last_event?: { seq: number; kind: string; title: string; detail?: string };
 };
@@ -25,18 +27,18 @@ listen<[Status & { auto: boolean }, boolean]>(
           display: "grid",
           justifyItems: "end",
           gap: 8,
-          font: "600 14px system-ui",
+          font: "600 14px/20px system-ui",
           color: "#fff",
         }}
       >
-        <style>{`span{padding:8px 16px;background:#10151ee8;border:1px solid #ffffff24;border-radius:22px}b{color:#ff4856}@keyframes toast{0%,100%{opacity:0}6%,85%{opacity:1}}`}</style>
+        <style>{`span{display:inline-block;max-width:100%;box-sizing:border-box;overflow:hidden;text-overflow:ellipsis;padding:8px 16px;background:#10151ee8;border:1px solid #ffffff24;border-radius:22px;white-space:nowrap;font-variant-numeric:tabular-nums}b{color:#ff4856}@keyframes toast{0%,100%{opacity:0}6%,85%{opacity:1}}`}</style>
         {s.state === "recording" && (
           <span>
-            <b>●</b> {s.auto ? "自动" : "手动"} REC ·{" "}
-            {Math.round(s.actual_fps) || "–"}fps
+            <b>•</b> {s.auto ? "自动" : "手动"} REC ·{" "}
+            {Math.round(s.actual_fps) || "–"}fps · 击倒 {s.live_knocks}
             <br />
-            本局实时：击杀 {s.live_kills} · 击倒 {s.live_knocks} · 助攻{" "}
-            {s.live_assists}
+            击杀 {s.live_kills} · 助攻 {s.live_assists} · 老板分{" "}
+            {s.live_participations} · 伤害 {s.live_damage}
           </span>
         )}
         {toast && e && (

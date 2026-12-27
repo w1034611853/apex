@@ -53,6 +53,35 @@ fn glyph_with_limit(
     (best.0 < limit && second - best.0 > 180).then_some(best.1)
 }
 
+// Ranked uses black digits on the white participation plate. The icon
+// ends about 48 pixels after the assist, even as the entire row moves.
+pub(crate) fn participations(gray: &GrayImage, assist_end: u32) -> Option<i64> {
+    let start = assist_end + 50;
+    let ink = |x, y| gray.get_pixel(start + x, 77 + y)[0] < 145;
+    let mut value = None;
+    for (l, r) in runs(27, 12, ink) {
+        if l > 14 {
+            break;
+        }
+        let w = r - l;
+        if w == 1 {
+            continue;
+        }
+        if !(2..=10).contains(&w) || value.is_none() && l > 6 {
+            return None;
+        }
+        let digit = if w <= 4 {
+            (l..r)
+                .any(|x| (0..12).filter(|&y| ink(x, y)).count() >= 9)
+                .then_some(1)?
+        } else {
+            glyph_with_limit(w, 12, |x, y| ink(l + x, y), &HUD, 3600)?
+        };
+        value = Some(value.unwrap_or(0) * 10 + digit as i64);
+    }
+    value.filter(|v| *v <= 60)
+}
+
 pub(crate) fn damage(gray: &GrayImage, start: u32) -> Option<i64> {
     damage_with_limit(gray, start, false)
 }

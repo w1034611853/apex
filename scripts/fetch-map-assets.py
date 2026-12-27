@@ -16,12 +16,28 @@ MAPS = {
 }
 
 
+def check_embedded(exe: Path):
+    """Compare the final PE with the JPEGs generated for this cargo profile."""
+    binary = exe.read_bytes()
+    for name in MAPS:
+        for path in (exe.parent / "build").glob(f"apex-pipeline-*/out/{name}.jpg"):
+            data = path.read_bytes()
+            if data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9") and data in binary:
+                print(f"{name}: {len(data)} JPEG bytes in {exe.name}")
+                break
+        else:
+            raise SystemExit(f"{exe}: missing embedded map {name}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parents[1]
                         / "packs/s2026-ranked/maps")
+    parser.add_argument("--check-embedded", type=Path, metavar="EXE")
     args = parser.parse_args()
+    if args.check_embedded:
+        return check_embedded(args.check_embedded)
     for name, (url, side, digest) in MAPS.items():
         data = subprocess.check_output([
             "curl", "--fail", "--silent", "--show-error", "--max-time", "60",

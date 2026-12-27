@@ -12,43 +12,75 @@ pub struct AutoOverrides {
     pub recording: Option<(PathBuf, i64)>,
 }
 
+macro_rules! pack {
+    ($name:literal) => {{
+        const JPEG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".jpg"));
+        const _: () = assert!(!JPEG.is_empty(), "empty embedded map");
+        (
+            $name,
+            include_str!(concat!("../../../packs/s2026-ranked/", $name, ".json")),
+            JPEG,
+        )
+    }};
+}
+const EMBEDDED: &[(&str, &str, &[u8])] = &[
+    pack!("storm_point"),
+    pack!("e_district"),
+    pack!("worlds_edge"),
+];
+
+pub const EMBEDDED_PACK_COUNT: usize = EMBEDDED.len();
+
+/// Live capture and startup diagnostics use the same bytes, independently
+/// of the launch directory, loose JSON files, and temporary directories.
+pub fn embedded_maps() -> impl Iterator<Item = (Pack, image::GrayImage)> {
+    EMBEDDED.iter().filter_map(|(_, json, jpeg)| {
+        let pack = serde_json::from_str(json).ok()?;
+        let img = image::load_from_memory(jpeg).ok()?;
+        Some((pack, img.thumbnail(512, 512).to_luma8()))
+    })
+}
+
 fn embedded_packs() -> &'static Path {
     static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
         let d = tempfile::tempdir().expect("pack directory");
         let maps = d.path().join("maps");
         fs::create_dir(&maps).unwrap();
-        macro_rules! pack {
-            ($name:literal) => {{
-                fs::write(
-                    d.path().join(concat!($name, ".json")),
-                    include_str!(concat!("../../../packs/s2026-ranked/", $name, ".json")),
-                )
-                .unwrap();
-                let jpeg = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".jpg"));
-                if !jpeg.is_empty() {
-                    fs::write(maps.join(concat!($name, ".jpg")), jpeg).unwrap();
-                }
-            }};
+        for (name, json, jpeg) in EMBEDDED {
+            fs::write(d.path().join(format!("{name}.json")), json).unwrap();
+            fs::write(maps.join(format!("{name}.jpg")), jpeg).unwrap();
         }
-        pack!("storm_point");
-        pack!("worlds_edge");
-        pack!("e_district");
         d
     })
     .path()
 }
 pub fn bundled_packs() -> Vec<PathBuf> {
     let dirs = apex_events::resource_dirs("packs/s2026-ranked");
-    ["storm_point", "e_district", "worlds_edge"]
-        .into_iter()
-        .filter_map(|name| {
+    EMBEDDED
+        .iter()
+        .map(|(name, _, _)| {
+            let json = format!("{name}.json");
             dirs.iter()
-                .map(|d| d.join(format!("{name}.json")))
-                .find(|p| p.is_file())
-                .or_else(|| Some(embedded_packs().join(format!("{name}.json"))))
+                .find(|d| {
+                    d.join(&json).is_file()
+                        && ["png", "jpg"]
+                            .iter()
+                            .any(|ext| d.join("maps").join(format!("{name}.{ext}")).is_file())
+                })
+                .map_or_else(|| embedded_packs().join(&json), |d| d.join(&json))
         })
         .collect()
+}
+
+#[test]
+fn embedded_maps_are_present_and_decodable() {
+    let maps: Vec<_> = embedded_maps().collect();
+    assert_eq!(maps.len(), 3);
+    for ((pack, img), (name, _, _)) in maps.iter().zip(EMBEDDED) {
+        assert_eq!(pack.season, format!("s2026-ranked/{name}"));
+        assert_eq!(img.dimensions(), (512, 512));
+    }
 }
 
 pub fn analyze_match_auto(

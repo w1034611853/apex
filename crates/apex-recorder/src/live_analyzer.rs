@@ -91,6 +91,7 @@ struct Snapshot {
     elims: Option<i64>,
     live_damage: Option<i64>,
     live_assists: Option<i64>,
+    live_participations: Option<i64>,
     deltas: Vec<HudDeltaEvent>,
     events: Vec<CombatEvent>,
     extra: Vec<CombatEvent>,
@@ -98,6 +99,7 @@ struct Snapshot {
     map: Option<(String, String, u32)>,
     map_candidate: Option<(String, u32)>,
     map_hits: u8,
+    map_scans: u32,
     rings: Vec<apex_store::RingZone>,
 }
 impl Snapshot {
@@ -149,7 +151,7 @@ impl HudTail {
         }
     }
 
-    fn take(&mut self) -> Vec<(i64, Option<[i64; 3]>)> {
+    fn take(&mut self) -> Vec<(i64, Option<[i64; 4]>)> {
         self.frames
             .drain(..)
             .map(|(t, packed)| {
@@ -175,6 +177,7 @@ fn recover_tail(counters: &mut HudCounterTracker, tail: &Mutex<HudTail>, state: 
     snapshot.deltas.extend(jumps);
     snapshot.elims = counters.elims();
     snapshot.live_assists = counters.assists();
+    snapshot.live_participations = counters.participations();
     snapshot.live_damage = counters.damage();
 }
 
@@ -225,7 +228,11 @@ fn rp_delta(img: &RgbImage, ocr: &dyn summary_ocr::OcrBackend) -> Option<i64> {
         34 * img.height() / 1080,
     )
     .to_image();
-    let digits = imageops::grayscale(&imageops::resize(&amount, 324, 102, imageops::CatmullRom));
+    let mut digits =
+        imageops::grayscale(&imageops::resize(&amount, 324, 102, imageops::CatmullRom));
+    for pixel in digits.pixels_mut() {
+        pixel[0] = if pixel[0] > 160 { 0 } else { 255 };
+    }
     let raw = ocr.read(&digits).ok()?;
     let delta = raw
         .trim()
@@ -234,6 +241,80 @@ fn rp_delta(img: &RgbImage, ocr: &dyn summary_ocr::OcrBackend) -> Option<i64> {
         .ok()
         .filter(|_| raw.trim().starts_with(['+', '-', '−']))?;
     (-150..=1000).contains(&delta).then_some(delta)
+}
+
+// The current balance is the small white number directly below the
+// progress bar on the left. Its grey RP suffix may be joined by WinRT.
+fn current_points(img: &RgbImage, ocr: &dyn summary_ocr::OcrBackend) -> Option<i64> {
+    if img.height() < 720 || img.width() * 9 != img.height() * 16 {
+        return None;
+    }
+    let crop = imageops::crop_imm(
+        img,
+        845 * img.width() / 1920,
+        294 * img.height() / 1080,
+        100 * img.width() / 1920,
+        23 * img.height() / 1080,
+    )
+    .to_image();
+    let digits = imageops::grayscale(&imageops::resize(&crop, 400, 92, imageops::CatmullRom));
+    let text = ocr
+        .read(&digits)
+        .ok()?
+        .replace([' ', ',', '，'], "")
+        .to_ascii_uppercase();
+    let number = text.trim_end_matches("RP");
+    (!number.is_empty() && number.len() <= 6 && number.bytes().all(|v| v.is_ascii_digit()))
+        .then(|| number.parse().ok())
+        .flatten()
+}
+
+fn enrich_ranked(stats: &mut SummaryStats, img: &RgbImage, ocr: &dyn summary_ocr::OcrBackend) {
+    stats.rank_tier = summary_ocr::current_rank_badge(img).or(stats.rank_tier.take());
+    stats.rank_points = current_points(img, ocr).or(stats.rank_points);
+}
+
+#[derive(Default)]
+pub(crate) struct RankedObserver {
+    previous: Option<(i64, SummaryStats)>,
+}
+
+impl RankedObserver {
+    // Confirm fields independently. An animated delta must not delay the tier.
+    pub(crate) fn observe(
+        &mut self,
+        t: i64,
+        img: &RgbImage,
+        ocr: &dyn summary_ocr::OcrBackend,
+    ) -> Option<SummaryStats> {
+        let boxes = ocr.recognize_boxes(img).ok()?;
+        if summary_ocr::classify_ocr_screen(&boxes) != summary_ocr::OcrScreenKind::Ranked {
+            self.previous = None;
+            return None;
+        }
+        let mut stats = summary_ocr::parse_spatial_summary(&boxes, None);
+        if summary_ocr::ranked_progress(&boxes) {
+            enrich_ranked(&mut stats, img, ocr);
+            stats.rp_delta = rp_delta(img, ocr).or(stats.rp_delta);
+        } else if stats.rp_delta.is_none() && stats.rank_points.is_none() {
+            // A requeue banner plus a name such as "Master" is not a tier.
+            self.previous = None;
+            return None;
+        }
+        let (last, prior) = self.previous.replace((t, stats.clone()))?;
+        if !(250..=1500).contains(&(t - last)) {
+            return None;
+        }
+        let confirmed = SummaryStats {
+            rank_tier: stats
+                .rank_tier
+                .filter(|v| Some(v) == prior.rank_tier.as_ref()),
+            rank_points: stats.rank_points.filter(|v| Some(*v) == prior.rank_points),
+            rp_delta: stats.rp_delta.filter(|v| Some(*v) == prior.rp_delta),
+            ..Default::default()
+        };
+        (confirmed != SummaryStats::default()).then_some(confirmed)
+    }
 }
 
 const TAIL_SAMPLE_INTERVAL_MS: i64 = 100;
@@ -247,9 +328,13 @@ pub(crate) fn tail_sample_due(ms: i64, next: &mut i64) -> bool {
 
 #[derive(Default, Clone)]
 pub(crate) struct Counts {
+    pub map_scans: u32,
+    pub map: Option<String>,
     pub kills: i64,
     pub knocks: i64,
     pub assists: i64,
+    pub participations: u32,
+    pub damage: u32,
     pub deaths: i64,
     pub summary: bool,
     pub rank_tier: Option<String>,
@@ -324,8 +409,22 @@ impl Snapshot {
     }
     fn counts(&self) -> Counts {
         let mut c = Counts {
+            map_scans: self.map_scans,
+            map: self.map.as_ref().map(|m| m.0.clone()),
             rank_tier: self.summary.rank_tier.clone(),
             rank_points: self.summary.rank_points,
+            participations: self
+                .summary
+                .participations
+                .or(self.live_participations)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or_default(),
+            damage: self
+                .summary
+                .damage
+                .or(self.live_damage)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or_default(),
             summary: self.summary != SummaryStats::default(),
             ..Default::default()
         };
@@ -409,7 +508,7 @@ impl Snapshot {
                 ended_at: Some(end),
                 map_name: name,
                 legend: s.legend.unwrap_or_else(|| "未知传奇".into()),
-                mode: if s.rank_tier.is_some() || s.rp_delta.is_some() {
+                mode: if s.rank_tier.is_some() || s.rp_delta.is_some() || s.rank_points.is_some() {
                     "Ranked"
                 } else {
                     "未知"
@@ -424,7 +523,7 @@ impl Snapshot {
                 kills: s.kills.or(Some(counts.kills)),
                 assists: s.assists.or(Some(counts.assists)),
                 damage: s.damage.or(self.live_damage),
-                participations: s.participations,
+                participations: s.participations.or(self.live_participations),
                 survival_secs: s.survival_secs,
                 rp_delta: s.rp_delta,
                 rank_tier: s.rank_tier,
@@ -492,13 +591,16 @@ impl MapTracker {
             .ok()?
             .thumbnail(512, 512)
             .to_luma8();
-        Some(Self {
+        Some(Self::new(pack, img))
+    }
+    fn new(pack: Pack, img: GrayImage) -> Self {
+        Self {
             side: (img.width() as f64 * pack.map_width_fraction).round() as u32,
             tracker: minimap::Tracker::new(&img),
             pack,
             last: None,
             misses: 0,
-        })
+        }
     }
     fn locate(
         &mut self,
@@ -600,24 +702,41 @@ fn scan_map(
             }
         }
         let mut s = state.lock().unwrap();
+        s.map_scans += 1;
         if let Some((i, fix, side)) =
             best.filter(|v| v.1.confidence >= 0.38 && v.1.confidence - runner >= 0.04)
         {
             let m = &maps[i];
             s.record_fix(t, fix, &m.pack, side, side == 26);
         } else {
-            if s.map.is_none() {
-                s.map_candidate = None;
-                s.map_hits = 0;
-                s.path.clear();
-            } else {
-                s.path.push((t, None));
-            }
+            s.missed_fix(t);
         }
     }
 }
 
 impl Snapshot {
+    fn missed_fix(&mut self, t: i64) {
+        // A transient obstruction between good primary fixes used to erase
+        // the whole candidate. Keep one gap, never a 26px fallback or a stale
+        // candidate. Do not publish a coordinate for the occluded frame.
+        if self.map.is_some()
+            || self
+                .map_candidate
+                .as_ref()
+                .is_some_and(|(_, side)| *side != 26)
+                && self
+                    .path
+                    .last()
+                    .is_some_and(|(at, fix)| fix.is_some() && t - at <= 3000)
+        {
+            self.path.push((t, None));
+        } else {
+            self.map_candidate = None;
+            self.map_hits = 0;
+            self.path.clear();
+        }
+    }
+
     fn record_fix(&mut self, t: i64, fix: minimap::Fix, pack: &Pack, side: u32, fallback: bool) {
         if let Some((_, season, scale)) = &mut self.map {
             let same = *season == pack.season;
@@ -634,9 +753,12 @@ impl Snapshot {
             .map_candidate
             .as_ref()
             .is_some_and(|(id, scale)| *id == pack.season && *scale == side);
-        let jumped = self.path.last().is_some_and(|(_, prev)| {
-            prev.is_some_and(|p| (p.x - fix.x).hypot(p.y - fix.y) > side as f32)
-        });
+        let jumped = self
+            .path
+            .iter()
+            .rev()
+            .find_map(|(at, prev)| prev.map(|p| (*at, p)))
+            .is_some_and(|(at, p)| t - at > 5000 || (p.x - fix.x).hypot(p.y - fix.y) > side as f32);
         if !same || jumped {
             self.map_candidate = Some((pack.season.clone(), side));
             self.map_hits = 0;
@@ -772,7 +894,7 @@ fn track(
     let detected = align::align(&derive(&raw, &spec, profile), &[], 0);
     state.lock().unwrap().events = detected;
 }
-type ReadFrame = Box<dyn FnOnce() -> Result<RgbImage> + Send>;
+pub(crate) type ReadFrame = Box<dyn FnOnce() -> Result<RgbImage> + Send>;
 type ReadTail = Box<dyn FnOnce() -> Result<GrayImage> + Send>;
 pub(crate) struct ReplaySnapshot {
     pub review: Review,
@@ -795,9 +917,8 @@ impl LiveMatchAnalyzer {
             start,
             summary_ocr::default_ocr_backend(),
             || {
-                apex_pipeline::bundled_packs()
-                    .iter()
-                    .filter_map(|p| MapTracker::load(p))
+                apex_pipeline::embedded_maps()
+                    .map(|(pack, img)| MapTracker::new(pack, img))
                     .collect()
             },
             false,
@@ -962,6 +1083,7 @@ impl LiveMatchAnalyzer {
                     snapshot.deltas.extend(jumps);
                     snapshot.elims = counters.elims();
                     snapshot.live_assists = counters.assists();
+                    snapshot.live_participations = counters.participations();
                     snapshot.live_damage = counters.damage();
                 } else {
                     counters.update(t, None, true);
@@ -1041,9 +1163,6 @@ impl LiveMatchAnalyzer {
                     stats.placement = gold_placement(img, &ocr).or(stats.placement);
                 }
                 if let Some(mut stats) = parsed {
-                    if post && kind == summary_ocr::OcrScreenKind::Ranked {
-                        stats.rank_tier = summary_ocr::current_rank_badge(img).or(stats.rank_tier);
-                    }
                     // A gameplay badge or a spectator's RP is not a final balance.
                     if !post {
                         stats.placement = None;
@@ -1051,11 +1170,8 @@ impl LiveMatchAnalyzer {
                         stats.rank_tier = None;
                         stats.rp_delta = None;
                     }
-                    if post
-                        && boxes
-                            .iter()
-                            .any(|b| b.text.replace(' ', "").contains("排位点数"))
-                    {
+                    if post && summary_ocr::ranked_progress(&boxes) {
+                        enrich_ranked(&mut stats, img, &ocr);
                         stats.rp_delta = rp.confirmed;
                     }
                     let mut snap = data.lock().unwrap();
@@ -1415,7 +1531,7 @@ fn stretched_frame_feeds_minimap_and_hud_extraction() -> Result<()> {
     assert!((detected.horizontal_stretch_factor - 4.0 / 3.0).abs() < 1e-6);
     assert_eq!(
         hud_counter::read_with_geometry(&frame, &StretchedHud, detected),
-        Some([3, 2, 500])
+        Some([3, 2, 0, 500])
     );
     let minimap = gray_roi(&imageops::grayscale(&frame), pack.minimap, detected).unwrap();
     assert_eq!(minimap.dimensions(), (87, 87));
@@ -1779,7 +1895,7 @@ fn first_hud_totals_are_lower_bounds_without_timestamps() {
     let mut hud = HudCounterTracker::default();
     let mut s = Snapshot::default();
     for t in [0, 1000] {
-        s.deltas.extend(hud.update(t, Some([2, 1, 325]), false));
+        s.deltas.extend(hud.update(t, Some([2, 1, 0, 325]), false));
     }
     s.elims = hud.elims();
     s.live_assists = hud.assists();
@@ -1854,4 +1970,57 @@ fn lock_requires_continuity_but_survives_zoom_changes() {
     let review = s.review(0, 9000, Path::new("test"));
     assert_eq!(review.track_points.len(), 4);
     assert_eq!(review.track_points[0].map_x, review.track_points[3].map_x);
+}
+
+#[test]
+fn embedded_e_district_locks_across_one_obscured_sample() {
+    let (pack, map) = apex_pipeline::embedded_maps()
+        .find(|(p, _)| p.season.ends_with("/e_district"))
+        .unwrap();
+    let mut tracker = MapTracker::new(pack, map.clone());
+    let tile = imageops::crop_imm(&map, 200, 200, tracker.side, tracker.side).to_image();
+    let image = imageops::resize(&tile, 224, 198, Triangle);
+    let mut frame = GrayImage::new(1920, 1080);
+    imageops::replace(&mut frame, &image, 58, 60);
+    let geo = FrameGeometry::new(1920, 1080, AspectMode::Auto);
+    let (fix, side) = tracker.locate(&frame, geo, false).unwrap();
+    assert!(fix.confidence >= 0.38);
+    let mut snap = Snapshot::default();
+    snap.record_fix(0, fix, &tracker.pack, side, false);
+    snap.missed_fix(2000);
+    snap.record_fix(4000, fix, &tracker.pack, side, false);
+    assert!(snap.map.is_none());
+    snap.record_fix(6000, fix, &tracker.pack, side, false);
+    assert_eq!(snap.counts().map.as_deref(), Some("电涌区"));
+    assert_eq!(
+        snap.review(0, 8000, Path::new("test")).track_points.len(),
+        3
+    );
+}
+
+#[test]
+fn ranked_panel_prefers_enlarged_digits_over_repeated_full_frame_errors() {
+    struct Panel;
+    impl summary_ocr::OcrBackend for Panel {
+        fn read(&self, img: &GrayImage) -> std::io::Result<String> {
+            Ok(match img.dimensions() {
+                (324, 102) => "+207",
+                (400, 92) => "683 RP",
+                _ => "白金 III 赢得的排位点数 +209 RP 总RP685",
+            }
+            .into())
+        }
+    }
+    let mut observer = RankedObserver::default();
+    let frame = RgbImage::new(1920, 1080);
+    assert!(observer.observe(0, &frame, &Panel).is_none());
+    let stats = observer.observe(500, &frame, &Panel).unwrap();
+    assert_eq!(
+        (
+            stats.rank_tier.as_deref(),
+            stats.rank_points,
+            stats.rp_delta
+        ),
+        (Some("白金 III"), Some(683), Some(207))
+    );
 }

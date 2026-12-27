@@ -496,6 +496,20 @@ pub fn parse_summary_from_full_frame(
     let rgb = image::DynamicImage::ImageLuma8(img.clone()).into_rgb8();
     Ok(parse_spatial_summary(&backend.recognize_boxes(&rgb)?, None))
 }
+// A speaker can be any character, including someone other than the one
+// mentioned in the dialogue. Preserve explicit labels and numeric times.
+fn legend_dialogue(text: &str) -> bool {
+    text.match_indices(':').any(|(i, _)| {
+        let speech = &text[i + 1..];
+        !speech.is_empty()
+            && !(text[..i].ends_with(|c: char| c.is_ascii_digit())
+                && speech.starts_with(|c: char| c.is_ascii_digit()))
+            && !["传奇", "傳奇", "legend"]
+                .iter()
+                .any(|label| text[..i].to_ascii_lowercase().ends_with(label))
+    })
+}
+
 fn semantic(raw: &str) -> SummaryStats {
     let text: String = raw
         .chars()
@@ -554,11 +568,16 @@ fn semantic(raw: &str) -> SummaryStats {
         .max();
     let survival_secs = capture!(r"(?:存活时间|存活時間|生存时间|生存時間|survived):?([0-9:]+)")
         .and_then(card_time);
-    let legend = capture!(
-        r"(?:传奇|傳奇|legend):?([a-zA-Z\p{Han}]+?)(?:击杀|擊殺|kills|伤害|傷害|damage|助攻|assists|第|#|$)"
-    ).or_else(||capture!(
-        "(Wraith|Horizon|Bangalore|Pathfinder|Bloodhound|Lifeline|Gibraltar|Valkyrie|Octane|Mirage|Caustic|Wattson|Crypto|Revenant|Loba|Rampart|Fuse|Seer|Ash|MadMaggie|Newcastle|Vantage|Catalyst|Ballistic|Conduit|Alter|Sparrow|恶灵|惡靈|地平线|地平線|班加罗尔|邦加羅爾|探路者|寻血猎犬|尋血獵犬|命脉|命脈|直布罗陀|直布羅陀|瓦尔基里|瓦爾基里|动力小子|動力小子|幻象|侵蚀|腐蝕|沃特森|密客|亡灵|亡靈|罗芭|蘿芭|兰伯特|兰帕特|轰哥|席尔|艾许|艾許|疯玛吉|瘋狂瑪吉|纽卡斯尔|万蒂奇|卡特莉丝|弹道|导管|变幻|雀鹰)"
-    )).map(str::to_owned);
+    let legend = if legend_dialogue(&text) {
+        None
+    } else {
+        capture!(
+            r"(?:传奇|傳奇|legend):?([a-zA-Z\p{Han}]+?)(?:击杀|擊殺|kills|伤害|傷害|damage|助攻|assists|第|#|$)"
+        ).or_else(||capture!(
+            "(Wraith|Horizon|Bangalore|Pathfinder|Bloodhound|Lifeline|Gibraltar|Valkyrie|Octane|Mirage|Caustic|Wattson|Crypto|Revenant|Loba|Rampart|Fuse|Seer|Ash|MadMaggie|Newcastle|Vantage|Catalyst|Ballistic|Conduit|Alter|Sparrow|恶灵|惡靈|地平线|地平線|班加罗尔|邦加羅爾|探路者|寻血猎犬|尋血獵犬|命脉|命脈|直布罗陀|直布羅陀|瓦尔基里|瓦爾基里|动力小子|動力小子|幻象|侵蚀|腐蝕|沃特森|密客|亡灵|亡靈|罗芭|蘿芭|兰伯特|兰帕特|轰哥|席尔|艾许|艾許|疯玛吉|瘋狂瑪吉|纽卡斯尔|万蒂奇|卡特莉丝|弹道|导管|变幻|雀鹰)"
+        ))
+    }
+    .map(str::to_owned);
     let triple = capture!(
         r"(?:击杀|擊殺|kills)/(?:助攻|assists)/(?:击倒|擊倒|knocks|participations):?([0-9/,]+)(?:$|造成|伤害|傷害|damage|生存|存活|time)"
     )

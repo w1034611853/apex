@@ -14,12 +14,12 @@ pub struct HudDeltaEvent {
 }
 #[derive(Default)]
 pub struct HudCounterTracker {
-    confirmed: [Option<i64>; 3],
+    confirmed: [Option<i64>; 4],
     damage_seen_ms: Option<i64>,
     damage_jump: Option<(i64, i64, u8)>,
-    pending: [Option<(i64, i64)>; 3],
+    pending: [Option<(i64, i64)>; 4],
 }
-pub fn read(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<[i64; 3]> {
+pub fn read(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<[i64; 4]> {
     let (x, y, w, h) = layout::bounds(img.width(), img.height(), [0.72, 0.02, 0.27, 0.12])?;
     let strip = imageops::crop_imm(img, x, y, w, h).to_image();
     read_strip(strip, img.width(), img.height(), ocr)
@@ -29,7 +29,7 @@ pub fn read_with_geometry(
     img: &RgbImage,
     ocr: &dyn OcrBackend,
     geometry: FrameGeometry,
-) -> Option<[i64; 3]> {
+) -> Option<[i64; 4]> {
     if geometry.horizontal_stretch_factor == 1.0 {
         return read(img, ocr);
     }
@@ -102,7 +102,7 @@ fn ranked_digit(gray: &image::GrayImage, start: u32, width: u32) -> Option<i64> 
 
 // The ranked plate moves with the widths of all four counters. Find ink
 // runs first so a moving icon or a clipped digit cannot become a new total.
-fn ranked_counters(gray: &image::GrayImage) -> Option<(i64, i64)> {
+fn ranked_counters(gray: &image::GrayImage) -> Option<(i64, i64, i64)> {
     let ink = |x, y| gray.get_pixel(x, y)[0] > 190;
     let active = |x| (75..90).filter(|&y| ink(x, y)).count() >= 2;
     let mut values = [None, None];
@@ -138,8 +138,13 @@ fn ranked_counters(gray: &image::GrayImage) -> Option<(i64, i64)> {
     }
     let (kills, k_end) = values[0]?;
     let (assists, a_end) = values[1]?;
-    ((48..=78).contains(&(a_end - k_end)) && kills <= 60 && assists <= 60)
-        .then_some((kills, assists))
+    ((48..=78).contains(&(a_end - k_end)) && kills <= 60 && assists <= 60).then(|| {
+        (
+            kills,
+            assists,
+            crate::digit_template::participations(gray, a_end).unwrap_or(-1),
+        )
+    })
 }
 
 pub const TAIL_WIDTH: u32 = 519;
@@ -200,7 +205,7 @@ pub fn tail_plate_from_roi(img: &RgbImage) -> GrayImage {
     ))
 }
 
-pub fn read_tail(plate: &GrayImage) -> Option<[i64; 3]> {
+pub fn read_tail(plate: &GrayImage) -> Option<[i64; 4]> {
     if plate.dimensions() != (TAIL_WIDTH, TAIL_HEIGHT) {
         return None;
     }
@@ -227,8 +232,8 @@ pub fn read_tail(plate: &GrayImage) -> Option<[i64; 3]> {
     })?;
     let damage =
         crate::digit_template::damage_tail(&gray, bevel + 51).filter(|v| (1..=9999).contains(v))?;
-    let (kills, assists) = ranked_counters(&gray)?;
-    Some([kills, assists, damage])
+    let (kills, assists, participations) = ranked_counters(&gray)?;
+    Some([kills, assists, participations, damage])
 }
 
 fn read_strip(
@@ -236,7 +241,7 @@ fn read_strip(
     source_width: u32,
     source_height: u32,
     ocr: &dyn OcrBackend,
-) -> Option<[i64; 3]> {
+) -> Option<[i64; 4]> {
     // Ranked HUD at 1080p. Damage has a separate outlined plate even
     // when the skull/handshake/participation strip is entirely hidden.
     if source_width * 9 == source_height * 16 && source_height >= 720 {
@@ -276,15 +281,15 @@ fn read_strip(
                         .or_else(|| digits(edge + 51, 373, 74, 17))
                 })
                 .filter(|v| (1..=9999).contains(v));
-            if let Some((k, a)) = ranked_counters(&gray) {
-                return Some([k, a, damage.unwrap_or(-1)]);
+            if let Some((k, a, p)) = ranked_counters(&gray) {
+                return Some([k, a, p, damage.unwrap_or(-1)]);
             }
             let full = (217..252)
                 .filter(|&x| bright(x, 73) && bright(x, 91))
                 .count()
                 > 21;
             let unknown = if full { -1 } else { 0 };
-            return Some([unknown, unknown, damage?]);
+            return Some([unknown, unknown, unknown, damage?]);
         }
     }
     let mut boxes = ocr.recognize_boxes(&strip).ok()?;
@@ -298,16 +303,16 @@ fn read_strip(
             .filter_map(crate::summary_ocr::card_damage)
             .collect();
         // Participation is displayed between assists and damage.
-        if let [k @ 0..=60, a @ 0..=60, 0..=60, d @ 0..=30000] = values[..]
+        if let [k @ 0..=60, a @ 0..=60, p @ 0..=60, d @ 0..=30000] = values[..]
             && (0.45..0.75).contains(&(row.y + row.h / 2.))
         {
-            return Some([k, a, d]);
+            return Some([k, a, p, d]);
         }
         if let [k @ 0..=60, a @ 0..=60, d @ 0..=9999] = values[..]
             && (0.45..0.75).contains(&(row.y + row.h / 2.))
             && (source_height < 720 || row.x < 0.55 && row.x + row.w <= 0.78)
         {
-            return Some([k, a, d]);
+            return Some([k, a, 0, d]);
         }
     }
     None
@@ -319,24 +324,27 @@ impl HudCounterTracker {
     pub fn assists(&self) -> Option<i64> {
         self.confirmed[1]
     }
-    pub fn damage(&self) -> Option<i64> {
+    pub fn participations(&self) -> Option<i64> {
         self.confirmed[2]
+    }
+    pub fn damage(&self) -> Option<i64> {
+        self.confirmed[3]
     }
     pub fn recover_tail(
         &mut self,
-        samples: impl IntoIterator<Item = (i64, Option<[i64; 3]>)>,
+        samples: impl IntoIterator<Item = (i64, Option<[i64; 4]>)>,
     ) -> Vec<HudDeltaEvent> {
         let mut events = vec![];
         for (t, sample) in samples {
             let Some(values) = sample else { continue };
             let old = self.confirmed;
-            if (0..3).any(|i| {
+            if [0, 1, 3].into_iter().any(|i| {
                 values[i] < 0
-                    || old[i].is_some_and(|v| values[i] < v || values[i] - v > [2, 2, 450][i])
+                    || old[i].is_some_and(|v| values[i] < v || values[i] - v > [2, 2, 2, 450][i])
             }) {
                 continue;
             }
-            for i in 0..3 {
+            for i in [0, 1, 3] {
                 let Some(previous) = old[i] else {
                     self.confirmed[i] = Some(values[i]);
                     continue;
@@ -348,33 +356,55 @@ impl HudCounterTracker {
                             timestamp_ms: t,
                             kind: ["elim", "assist"][i],
                             new_total,
-                            damage: self.confirmed[2],
+                            damage: self.confirmed[3],
                         });
                     }
                 }
             }
-            self.pending = [None; 3];
+            // A torn participation glyph must never veto a valid final K/A/D tick.
+            self.pending[0] = None;
+            self.pending[1] = None;
+            self.pending[3] = None;
+            self.confirm_participations(t, values[2]);
             self.damage_jump = None;
             self.damage_seen_ms = Some(t);
         }
         events
     }
 
+    fn confirm_participations(&mut self, t: i64, value: i64) {
+        if value < 0
+            || self
+                .participations()
+                .is_some_and(|old| value <= old || value - old > 3)
+        {
+            self.pending[2] = None;
+        } else if self.pending[2]
+            .is_some_and(|(v, at)| v == value && (1..=2500).contains(&(t - at)))
+        {
+            self.confirmed[2] = Some(value);
+            self.pending[2] = None;
+        } else {
+            self.pending[2] = Some((value, t));
+        }
+    }
+
     pub fn update(
         &mut self,
         t: i64,
-        sample: Option<[i64; 3]>,
+        sample: Option<[i64; 4]>,
         spectating: bool,
     ) -> Vec<HudDeltaEvent> {
         let mut events = vec![];
         let Some(values) = sample.filter(|_| !spectating) else {
-            self.pending = [None; 3];
+            self.pending = [None; 4];
             self.damage_jump = None;
             return events;
         };
-        for i in [2, 0, 1] {
+        self.confirm_participations(t, values[2]);
+        for i in [3, 0, 1] {
             let v = values[i];
-            if i == 2
+            if i == 3
                 && let Some(old) = self.damage()
             {
                 // The plate is cumulative. Repeated frames with the same
@@ -428,11 +458,11 @@ impl HudCounterTracker {
             // The final point of damage may appear for one tick. Accept +1
             // only immediately after a confirmed reading, never across a gap.
             if let Some((prev, at)) = self.pending[i]
-                && (prev == v || (i == 2 && self.damage() == Some(prev) && v - prev == 1))
+                && (prev == v || (i == 3 && self.damage() == Some(prev) && v - prev == 1))
                 && (1..=2500).contains(&(t - at))
             {
-                self.pending[i] = (i == 2).then_some((v, t));
-                if i == 2 {
+                self.pending[i] = (i == 3).then_some((v, t));
+                if i == 3 {
                     self.damage_seen_ms = Some(t);
                 }
                 if let Some(old) = self.confirmed[i].replace(v)
@@ -458,17 +488,18 @@ impl HudCounterTracker {
 fn tail_recovery_is_single_tick_monotone_and_bounded() {
     let mut h = HudCounterTracker::default();
     for t in [0, 250] {
-        h.update(t, Some([9, 6, 3354]), false);
+        h.update(t, Some([9, 6, 4, 3354]), false);
     }
     let events = h.recover_tail([
         (1000, None),
-        (1010, Some([10, 7, 3804])),
-        (1020, Some([9, 6, 3354])),
-        (1030, Some([12, 6, 3396])),
-        (1040, Some([10, 6, 3396])),
+        (1010, Some([10, 7, 5, 3804])),
+        (1020, Some([9, 6, 4, 3354])),
+        (1030, Some([12, 6, 4, 3396])),
+        (1040, Some([10, 6, 4, 3396])),
     ]);
     assert_eq!(h.elims(), Some(10));
     assert_eq!(h.assists(), Some(7));
+    assert_eq!(h.participations(), Some(4));
     assert_eq!(h.damage(), Some(3804));
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].timestamp_ms, 1010);
@@ -479,34 +510,44 @@ fn confirmation() {
     let mut h = HudCounterTracker::default();
     for (i, k) in [0, 0, 9, 0, 1, 1, 1].into_iter().enumerate() {
         assert!(
-            h.update(i as i64 * 1000, Some([k, 0, 400]), i == 5)
+            h.update(i as i64 * 1000, Some([k, 0, 0, 400]), i == 5)
                 .is_empty()
         );
     }
-    let e = h.update(7000, Some([1, 1, 500]), false);
+    let e = h.update(7000, Some([1, 1, 0, 500]), false);
     assert_eq!((e.len(), e[0].timestamp_ms, e[0].kind), (1, 6000, "elim"));
-    assert_eq!(h.update(8000, Some([0, 1, 500]), false)[0].kind, "assist");
+    assert_eq!(
+        h.update(8000, Some([0, 1, 0, 500]), false)[0].kind,
+        "assist"
+    );
     for t in [9000, 10000] {
-        assert!(h.update(t, Some([0, 0, 100]), false).is_empty())
+        assert!(h.update(t, Some([0, 0, 0, 100]), false).is_empty())
     }
     assert_eq!(h.damage(), Some(500));
 }
 
 #[test]
-fn participation_is_not_damage() {
+fn ranked_and_pubs_rows_expose_participations_and_damage() {
     struct Row;
     impl OcrBackend for Row {
         fn read(&self, _: &image::GrayImage) -> std::io::Result<String> {
             Ok("1 2 3 271".into())
         }
     }
-    assert_eq!(read(&RgbImage::new(640, 360), &Row), Some([1, 2, 271]));
+    assert_eq!(read(&RgbImage::new(640, 360), &Row), Some([1, 2, 3, 271]));
+    struct Pubs;
+    impl OcrBackend for Pubs {
+        fn read(&self, _: &image::GrayImage) -> std::io::Result<String> {
+            Ok("1 2 271".into())
+        }
+    }
+    assert_eq!(read(&RgbImage::new(640, 360), &Pubs), Some([1, 2, 0, 271]));
 }
 
 #[test]
 fn repeated_ocr_spike_cannot_create_eight_assists() {
     let mut tracker = HudCounterTracker::default();
-    for (t, row) in [[0, 0, 90], [0, 0, 90], [7, 8, 100], [7, 8, 100]]
+    for (t, row) in [[0, 0, 0, 90], [0, 0, 0, 90], [7, 8, 0, 100], [7, 8, 0, 100]]
         .into_iter()
         .enumerate()
     {
@@ -520,7 +561,7 @@ fn repeated_ocr_spike_cannot_create_eight_assists() {
 fn repeated_damage_digit_error_does_not_poison_later_reads() {
     let mut h = HudCounterTracker::default();
     for (i, d) in [568, 568, 7568, 7568, 601, 601].into_iter().enumerate() {
-        h.update(i as i64 * 1000, Some([0, 0, d]), false);
+        h.update(i as i64 * 1000, Some([0, 0, 0, d]), false);
     }
     assert_eq!(h.damage(), Some(601));
 }
@@ -529,21 +570,21 @@ fn repeated_damage_digit_error_does_not_poison_later_reads() {
 fn damage_spike_needs_three_consecutive_ticks() {
     let mut h = HudCounterTracker::default();
     for (i, d) in [3398, 3398, 6495, 6495, 3398, 3398].into_iter().enumerate() {
-        h.update(i as i64 * 1000, Some([0, 0, d]), false);
+        h.update(i as i64 * 1000, Some([0, 0, 0, d]), false);
     }
     assert_eq!(h.damage(), Some(3398));
     for t in 6..=7 {
-        h.update(t * 1000, Some([0, 0, 5403]), false);
+        h.update(t * 1000, Some([0, 0, 0, 5403]), false);
     }
-    h.update(8000, Some([0, 0, 3398]), false);
+    h.update(8000, Some([0, 0, 0, 3398]), false);
     assert_eq!(h.damage(), Some(3398));
     for t in 9..=10 {
-        h.update(t * 1000, Some([0, 0, 5403]), false);
+        h.update(t * 1000, Some([0, 0, 0, 5403]), false);
     }
-    h.update(11000, Some([0, 0, 5403]), false);
+    h.update(11000, Some([0, 0, 0, 5403]), false);
     assert_eq!(h.damage(), Some(5403));
     for t in 12..=14 {
-        h.update(t * 1000, Some([0, 0, 4001]), false);
+        h.update(t * 1000, Some([0, 0, 0, 4001]), false);
     }
     assert_eq!(h.damage(), Some(5403));
 }
@@ -565,7 +606,7 @@ fn moving_ranked_plate_reads_two_digits_without_damage_ocr() {
                 }
             }
         }
-        assert_eq!(ranked_counters(&gray), Some((10, 0)));
+        assert_eq!(ranked_counters(&gray), Some((10, 0, -1)));
         // A torn assist digit cannot be used as a complete counter pair.
         for x in left + 68..left + 79 {
             for y in 75..90 {
@@ -580,7 +621,7 @@ fn moving_ranked_plate_reads_two_digits_without_damage_ocr() {
 fn repeated_low_read_is_not_a_correction() {
     let mut h = HudCounterTracker::default();
     for (i, d) in [839, 839, 356, 356, 356].into_iter().enumerate() {
-        h.update(i as i64 * 1000, Some([2, 1, d]), false);
+        h.update(i as i64 * 1000, Some([2, 1, 0, d]), false);
     }
     assert_eq!(h.damage(), Some(839));
 }
@@ -589,11 +630,11 @@ fn repeated_low_read_is_not_a_correction() {
 fn last_damage_point_requires_adjacent_confirmed_plate() {
     let mut h = HudCounterTracker::default();
     for (i, d) in [956, 956, 1071, 1071, 1072].into_iter().enumerate() {
-        h.update(i as i64 * 1000, Some([2, 1, d]), false);
+        h.update(i as i64 * 1000, Some([2, 1, 0, d]), false);
     }
     assert_eq!(h.damage(), Some(1072));
     h.update(5000, None, true);
-    h.update(6000, Some([2, 1, 1073]), false);
+    h.update(6000, Some([2, 1, 0, 1073]), false);
     assert_eq!(h.damage(), Some(1072));
 }
 
@@ -604,11 +645,35 @@ fn changing_only_high_digits_needs_more_than_three_ticks() {
         .into_iter()
         .enumerate()
     {
-        h.update(i as i64 * 1000, Some([2, 4, d]), false);
+        h.update(i as i64 * 1000, Some([2, 4, 0, d]), false);
     }
     assert_eq!(h.damage(), Some(687));
     for t in 8..12 {
-        h.update(t * 1000, Some([2, 4, 887]), false);
+        h.update(t * 1000, Some([2, 4, 0, 887]), false);
     }
     assert_eq!(h.damage(), Some(887));
+}
+
+#[test]
+fn participation_uses_inverted_plate_and_independent_confirmation() {
+    let mut gray = GrayImage::from_pixel(519, 129, image::Luma([255]));
+    for y in 77..89 {
+        for x in 243..245 {
+            gray.put_pixel(x, y, image::Luma([0]));
+        }
+    }
+    assert_eq!(crate::digit_template::participations(&gray, 190), Some(1));
+    let mut tracker = HudCounterTracker::default();
+    for (t, p) in [(0, 1), (500, -1), (1000, 1)] {
+        tracker.update(t, Some([2, 1, p, 664]), false);
+        assert_eq!(tracker.participations(), None);
+    }
+    assert_eq!(tracker.damage(), Some(664));
+    assert!(tracker.update(1500, Some([2, 1, 1, 664]), false).is_empty());
+    assert_eq!(tracker.participations(), Some(1));
+    assert_eq!(
+        tracker.recover_tail([(2000, Some([3, 1, -1, 680]))]).len(),
+        1
+    );
+    assert_eq!(tracker.damage(), Some(680));
 }

@@ -46,10 +46,10 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
     });
     if let Some(m) = app.primary_monitor()? {
         let scale = m.scale_factor();
-        let x = (m.position().x as f64 + m.size().width as f64) / scale - 380.;
+        let x = (m.position().x as f64 + m.size().width as f64) / scale - 440.;
         let y = m.position().y as f64 / scale + 24.;
         let hud = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay.html".into()))
-            .inner_size(360., 140.)
+            .inner_size(420., 140.)
             .position(x, y)
             .visible(false)
             .focused(false)

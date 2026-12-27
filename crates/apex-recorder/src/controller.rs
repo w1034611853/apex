@@ -72,9 +72,14 @@ pub struct RecorderStatus {
     pub live_kills: i64,
     pub live_knocks: i64,
     pub live_assists: i64,
+    #[serde(default)]
+    pub live_participations: u32,
+    #[serde(default)]
+    pub live_damage: u32,
     pub live_deaths: i64,
     pub live_summary_detected: bool,
     pub saved_matches_count: u64,
+    pub ranked_revision: u64,
     pub last_saved_match_id: Option<String>,
     pub last_live_error: Option<String>,
     pub queue_status: QueueStatus,
@@ -84,6 +89,10 @@ pub struct RecorderStatus {
     pub dropped_frames: u64,
     pub templates_loaded: bool,
     pub bundled_packs_count: usize,
+    #[serde(default)]
+    pub bundled_maps_count: usize,
+    pub map_scans: u32,
+    pub live_map: Option<String>,
     pub last_event: Option<RecorderToast>,
     #[serde(flatten)]
     pub capabilities: Diagnostics,
@@ -130,12 +139,13 @@ impl Default for RecorderController {
         let weak = Arc::downgrade(&shared);
         thread::spawn(move || {
             let result = probe_capabilities();
-            let count = apex_pipeline::bundled_packs().len();
+            let maps = apex_pipeline::embedded_maps().count();
             let loaded = crate::session::bundled_matcher().is_ok();
             if let Some(s) = weak.upgrade() {
                 let mut i = s.lock().unwrap();
                 i.status.templates_loaded = loaded;
-                i.status.bundled_packs_count = count;
+                i.status.bundled_packs_count = apex_pipeline::EMBEDDED_PACK_COUNT;
+                i.status.bundled_maps_count = maps;
                 match result {
                     Ok(d) => i.status.capabilities = d,
                     Err(e) => i.status.last_error = Some(e.to_string()),
@@ -290,11 +300,15 @@ fn begin(s: &Shared, path: PathBuf, start: Instant) {
     let mut i = s.lock().unwrap();
     i.status
         .toast("match_started", "开始录制", path.display().to_string());
+    i.status.map_scans = 0;
+    i.status.live_map = None;
     i.status.rank_tier = None;
     i.status.rank_points = None;
     i.status.live_kills = 0;
     i.status.live_knocks = 0;
     i.status.live_assists = 0;
+    i.status.live_participations = 0;
+    i.status.live_damage = 0;
     i.status.live_deaths = 0;
     i.status.live_summary_detected = false;
     i.status.analysis = "实时识别中".into();
@@ -533,8 +547,24 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         Ok(())
     });
     let mut feed = |t, scene: apex_events::SceneFrame| -> Result<()> {
-        if let Some(job) = session.feed(t, &scene, None)? {
-            persist(sink.completed(), c, s, &job.path, job.ended_at);
+        let boundary = matches!(scene.kind, "lobby" | "pre_match" | "in_match_hud");
+        if boundary {
+            sink.stop_ranked();
+        }
+        if let Some(job) = session.feed(t, &scene, None)?
+            && let Some(id) = persist(sink.completed(), c, s, &job.path, job.ended_at)
+            && !boundary
+            && session.state() == State::Idle
+        {
+            sink.watch_ranked(
+                t,
+                ranked_worker(
+                    id,
+                    c.db_path.clone(),
+                    s.clone(),
+                    apex_vision::summary_ocr::default_ocr_backend(),
+                ),
+            );
         }
         sink.post_match(scene.match_context || session.state() == State::TentativeEnd);
         if matches!(session.state(), State::InMatch | State::TentativeEnd)
@@ -601,6 +631,64 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
     stopped
 }
 
+// A closed sender drains only frames captured for this saved id. Neither
+// inference nor SQLite access runs on the WGC thread.
+#[cfg(any(windows, test))]
+fn ranked_worker(
+    id: String,
+    db: PathBuf,
+    shared: Shared,
+    ocr: impl apex_vision::summary_ocr::OcrBackend + Send + 'static,
+) -> std::sync::mpsc::SyncSender<(i64, crate::live_analyzer::ReadFrame)> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(i64, crate::live_analyzer::ReadFrame)>(1);
+    thread::spawn(move || {
+        #[cfg(windows)]
+        let _runtime = apex_pipeline::decode::Runtime::start().ok();
+        let mut observer = crate::live_analyzer::RankedObserver::default();
+        let mut saved = apex_vision::summary_ocr::SummaryStats::default();
+        for (t, read) in rx {
+            let Ok(img) = read() else { continue };
+            let Some(stats) = observer.observe(t, &img, &ocr) else {
+                continue;
+            };
+            let mut next = saved.clone();
+            next.merge_from(&stats);
+            if next == saved {
+                continue;
+            }
+            let result = apex_store::Store::open(&db).and_then(|mut store| {
+                store.update_match_ranked_stats(
+                    &id,
+                    stats.rank_tier.as_deref(),
+                    stats.rank_points,
+                    stats.rp_delta,
+                )
+            });
+            let mut guard = shared.lock().unwrap();
+            let status = &mut guard.status;
+            let changed = match result {
+                Ok(changed) => changed,
+                Err(e) => {
+                    status.last_live_error = Some(format!("排位数据保存失败: {e}"));
+                    continue;
+                }
+            };
+            saved = next;
+            if !changed {
+                continue;
+            }
+            status.ranked_revision += 1;
+            if status.last_saved_match_id.as_ref() == Some(&id) && status.state != "recording" {
+                if saved.rank_tier.is_some() {
+                    status.rank_tier = saved.rank_tier.clone();
+                }
+                status.rank_points = saved.rank_points.or(status.rank_points);
+            }
+        }
+    });
+    tx
+}
+
 #[cfg(any(windows, test))]
 fn persist(
     engine: Option<crate::live_analyzer::LiveMatchAnalyzer>,
@@ -608,7 +696,7 @@ fn persist(
     s: &Shared,
     path: &std::path::Path,
     end: i64,
-) {
+) -> Option<String> {
     let result = engine
         .context("实时分析器不可用")
         .and_then(|engine| engine.finish(path, &c.db_path, end));
@@ -636,11 +724,13 @@ fn persist(
             status.last_live_error = None;
             status.analysis = "复盘已就绪".into();
             status.toast("analysis_ready", "复盘已就绪", parts.join(" · "));
+            status.last_saved_match_id.clone()
         }
         Err(e) => {
             status.last_live_error = Some(format!("{e:#}"));
             status.analysis = "保存失败".into();
             status.toast("error", "复盘保存失败", e.to_string());
+            None
         }
     }
 }
@@ -653,11 +743,15 @@ fn update_live_counts(s: &Shared, c: crate::live_analyzer::Counts) {
     } else if c.knocks > status.live_knocks {
         status.toast("knock", "击倒", format!("本局 {} 次", c.knocks))
     }
+    status.map_scans = c.map_scans;
+    status.live_map = c.map;
     status.rank_tier = c.rank_tier;
     status.rank_points = c.rank_points;
     status.live_kills = c.kills;
     status.live_knocks = c.knocks;
     status.live_assists = c.assists;
+    status.live_participations = c.participations;
+    status.live_damage = c.damage;
     status.live_deaths = c.deaths;
     status.live_summary_detected = c.summary;
 }
@@ -843,6 +937,48 @@ fn continuous_live_matches_update_counts_finalize_and_persist() -> Result<()> {
         store.review("apex-10000")?.unwrap().stats.unwrap().kills,
         Some(1)
     );
+    // Summary saved immediately. The requeue remains on post-match pages
+    // without a lobby transition, then the ranked tab finishes animating.
+    struct Ranked;
+    impl apex_vision::summary_ocr::OcrBackend for Ranked {
+        fn read(&self, image: &image::GrayImage) -> std::io::Result<String> {
+            Ok(match image.get_pixel(0, 0)[0] {
+                0 => "小队排名 第12 造成伤害 664 排位",
+                1 => "Gold III -20 RP Total RP 429",
+                _ => "Gold III -38 RP Total RP 429",
+            }
+            .into())
+        }
+    }
+    let tx = ranked_worker(
+        "apex-15000".into(),
+        config.db_path.clone(),
+        shared.clone(),
+        Ranked,
+    );
+    for (t, v) in [(0, 0), (500, 1), (1000, 2), (1500, 2)] {
+        tx.send((
+            t,
+            Box::new(move || Ok(image::RgbImage::from_pixel(640, 360, image::Rgb([v; 3])))),
+        ))
+        .unwrap();
+    }
+    drop(tx);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while shared.lock().unwrap().status.ranked_revision < 2 {
+        assert!(Instant::now() < deadline, "ranked observer timed out");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let stats = store.stats("apex-15000")?.unwrap();
+    assert_eq!(
+        (
+            stats.rank_tier.as_deref(),
+            stats.rank_points,
+            stats.rp_delta
+        ),
+        (Some("Gold III"), Some(429), Some(-38))
+    );
+    assert_eq!(store.stats("apex-10000")?.unwrap().rp_delta, None);
     let status = &shared.lock().unwrap().status;
     assert_eq!(status.saved_matches_count, 2);
     assert_eq!(status.last_saved_match_id.as_deref(), Some("apex-15000"));

@@ -584,14 +584,20 @@ type LiveStatus = {
   live_kills?: number;
   live_knocks?: number;
   live_assists?: number;
+  live_participations?: number;
+  live_damage?: number;
   live_deaths?: number;
   live_summary_detected?: boolean;
   saved_matches_count?: number;
+  ranked_revision?: number;
   last_saved_match_id?: string;
   last_live_error?: string;
   dropped_frames?: number;
   templates_loaded?: boolean;
   bundled_packs_count?: number;
+  bundled_maps_count?: number;
+  map_scans?: number;
+  live_map?: string | null;
   scene_kind?: string;
   match_state?: string;
   state: keyof typeof phases;
@@ -691,6 +697,7 @@ function RecorderPanel({
       refresh(id);
   }, [
     s.last_saved_match_id,
+    s.ranked_revision,
     s.last_live_error,
     s.queue_status?.last_analyzed_match_id,
     s.queue_status?.last_analysis_error,
@@ -792,7 +799,19 @@ function RecorderPanel({
           <Tag color={s.templates_loaded ? "green" : "default"}>
             {s.templates_loaded ? "模板就绪" : "模板未加载"}
           </Tag>
-          <Tag>内置地图包: {s.bundled_packs_count ?? 0}</Tag>
+          <Tag
+            color={
+              s.bundled_maps_count &&
+              s.bundled_maps_count === s.bundled_packs_count
+                ? "green"
+                : "default"
+            }
+          >
+            内置地图包: {s.bundled_packs_count ?? 0} · 已解码地图:{" "}
+            {s.bundled_maps_count ?? 0}
+            {recording &&
+              ` · 扫描 ${s.map_scans ?? 0} 次 · ${s.live_map ?? "识别中"}`}
+          </Tag>
           <Tag>
             实时 {(s.actual_fps ?? 0).toFixed(1)} FPS / 丢帧{" "}
             {s.dropped_frames ?? 0}
@@ -811,7 +830,8 @@ function RecorderPanel({
           </span>
           <span>
             本局实时：击杀 {s.live_kills ?? 0} · 击倒 {s.live_knocks ?? 0} ·
-            助攻 {s.live_assists ?? 0} · 死亡 {s.live_deaths ?? 0}
+            助攻 {s.live_assists ?? 0} · 老板分 {s.live_participations ?? 0} ·
+            伤害 {s.live_damage ?? 0} · 死亡 {s.live_deaths ?? 0}
             {s.live_summary_detected ? " · 已识别结算" : ""}
             {s.rank_tier && " · " + s.rank_tier}
             {s.rank_points != null && " · " + s.rank_points + " RP"}

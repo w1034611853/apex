@@ -6,15 +6,17 @@ fn main() {
     for name in ["storm_point", "e_district", "worlds_edge"] {
         let src = maps.join(format!("{name}.png"));
         let dst = out.join(format!("{name}.jpg"));
-        if src.exists() {
-            image::open(src)
-                .unwrap()
-                .thumbnail(1536, 1536)
-                .to_rgb8()
-                .save(dst)
-                .unwrap();
-        } else {
-            std::fs::write(dst, []).unwrap();
-        }
+        println!("cargo:rerun-if-changed={}", src.display());
+        let img = image::open(&src).unwrap_or_else(|e| {
+            panic!(
+                "missing or invalid map asset {}: {e}; run python scripts/fetch-map-assets.py",
+                src.display()
+            )
+        });
+        assert!(
+            img.width() > 0 && img.height() > 0,
+            "empty map asset {name}"
+        );
+        img.thumbnail(1536, 1536).to_rgb8().save(dst).unwrap();
     }
 }
