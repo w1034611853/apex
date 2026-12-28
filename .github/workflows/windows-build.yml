@@ -33,7 +33,7 @@ jobs:
   build-windows:
     needs: guard-and-test
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       RELEASE_DIR: apps/desktop/src-tauri/target/release
     steps:
