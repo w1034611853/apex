@@ -194,7 +194,7 @@ pub fn classify_ocr_screen(boxes: &[OcrBox]) -> OcrScreenKind {
     let s = boxes.iter().map(OcrBox::key).collect::<Vec<_>>().join(" ");
     // A breakdown can list kills too. A ranked navigation tab by itself
     // is weaker evidence than the actual squad card labels.
-    if ranked_progress(boxes) {
+    if ranked_progress(boxes) || ranked_breakdown_total(&rejoin_split_words(boxes)).is_some() {
         OcrScreenKind::Ranked
     } else if has(&s, &["大厅段位", "大廳段位", "小队段位", "小隊段位"])
         || has(&s, &["排位赛", "排位賽"]) && has(&s, ENTRY_COST)
@@ -239,6 +239,75 @@ fn signed_rp(text: &str) -> Option<i64> {
     let start = text.find(['+', '-', '−', '＋', '－'])?;
     semantic(&format!("{}RP", &text[start..])).rp_delta
 }
+fn rp_amount(text: &str) -> Option<i64> {
+    static AMOUNT: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)([+-][0-9]+|[0-9]+)RP").unwrap());
+    AMOUNT
+        .captures_iter(&text.replace([',', '，'], ""))
+        .filter_map(|m| m.get(1)?.as_str().parse().ok())
+        .next()
+}
+
+fn ranked_breakdown_total(boxes: &[OcrBox]) -> Option<i64> {
+    let labels: &[&[&str]] = &[
+        &["战斗RP总计", "戰鬥RP總計", "COMBATRPTOTAL"],
+        &["奖励RP总计", "獎勵RP總計", "BONUSRPTOTAL"],
+        &[
+            "定级RP总计",
+            "定級RP總計",
+            "PLACEMENTRPTOTAL",
+            "ENTRYRPTOTAL",
+        ],
+    ];
+    let mut total = 0;
+    for (column, names) in labels.iter().enumerate() {
+        let column_right = [0.34, 0.68, 1.01][column];
+        let label = boxes.iter().find(|b| b.y > 0.45 && has(&b.key(), names))?;
+        let key = label.key();
+        let inline = names
+            .iter()
+            .find_map(|name| key.split_once(name).map(|(_, after)| after))
+            .and_then(rp_amount);
+        let value = inline.or_else(|| {
+            boxes
+                .iter()
+                .filter(|b| {
+                    b.x >= label.x
+                        && b.x < column_right
+                        && (b.y - label.y).abs() < 0.025
+                        && !has(&b.key(), names)
+                })
+                .filter_map(|b| Some((b.x, rp_amount(&b.key())?)))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, value)| value)
+        })?;
+        total += value;
+    }
+    (-150..=1000).contains(&total).then_some(total)
+}
+
+fn next_tier_progress(boxes: &[OcrBox]) -> Option<(String, i64)> {
+    boxes
+        .iter()
+        .filter(|b| b.x > 0.48 && (0.32..0.44).contains(&b.y))
+        .find_map(|target| {
+            let tier = semantic(&target.text).rank_tier?;
+            let remaining = rp_amount(&target.key()).or_else(|| {
+                boxes
+                    .iter()
+                    .filter(|amount| {
+                        amount.x >= 0.42
+                            && amount.x < target.x
+                            && (amount.y - target.y).abs() < 0.025
+                    })
+                    .filter_map(|amount| Some((target.x - amount.x, rp_amount(&amount.key())?)))
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, value)| value)
+            })?;
+            (1..=1000).contains(&remaining).then_some((tier, remaining))
+        })
+}
+
 fn nearby_signed_rp<'a>(label: &OcrBox, items: impl Iterator<Item = &'a OcrBox>) -> Option<i64> {
     let mut candidates: Vec<_> = items
         .filter(|v| {
@@ -464,6 +533,7 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
         });
     }
     if classify_ocr_screen(boxes) == OcrScreenKind::Ranked {
+        stats.breakdown_total_rp = ranked_breakdown_total(boxes);
         // Current RP is under the left edge of the bar. The right label is
         // the tier ceiling and the lower arrow shows the amount still needed.
         let total_labels = [
@@ -491,14 +561,25 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
                     .filter(|b| balance_slot(b))
                     .find_map(|b| unsigned_balance(&b.key()))
             });
-            stats.rp_delta = boxes
-                .iter()
-                .filter(|b| change_slot(b))
-                .find_map(|b| nearby_signed_rp(b, boxes.iter()));
+            stats.rp_delta = stats.breakdown_total_rp.or_else(|| {
+                boxes
+                    .iter()
+                    .filter(|b| change_slot(b))
+                    .find_map(|b| nearby_signed_rp(b, boxes.iter()))
+            });
             stats.rank_tier = boxes
                 .iter()
                 .filter(|b| b.x < 0.50)
                 .find_map(|b| semantic(&b.text).rank_tier);
+            if let Some((next, remaining)) = next_tier_progress(boxes) {
+                stats.rank_tier = super::previous_rank_tier(&next).or(stats.rank_tier);
+                if let Some(points) = super::next_tier_threshold(&next)
+                    .and_then(|threshold| threshold.checked_sub(remaining))
+                {
+                    stats.rank_points = Some(points);
+                }
+                stats.next_tier = Some(next);
+            }
             stats.rank_points =
                 super::absolute_rank_points(stats.rank_tier.as_deref(), stats.rank_points);
             return stats;
@@ -544,6 +625,7 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
                 });
             }
         }
+        stats.rp_delta = stats.breakdown_total_rp.or(stats.rp_delta);
         stats.rank_points =
             super::absolute_rank_points(stats.rank_tier.as_deref(), stats.rank_points);
         return stats;
@@ -659,7 +741,7 @@ fn spatial() {
             None
         );
     }
-    for (points, expected) in [("59RP", None), ("429 RP", None), ("12,450RP", Some(12450))] {
+    for points in ["59RP", "429 RP", "12,450RP"] {
         let actual = parse_spatial_summary(
             &[
                 bx(0.44, 0.20, "-38"),
@@ -671,9 +753,10 @@ fn spatial() {
             ],
             None,
         );
-        assert_eq!(actual.rank_points, expected);
+        assert_eq!(actual.rank_points, Some(6679));
         assert_eq!(actual.rp_delta, Some(-38));
-        assert_eq!(actual.rank_tier, None);
+        assert_eq!(actual.rank_tier.as_deref(), Some("黄金 III"));
+        assert_eq!(actual.next_tier.as_deref(), Some("黄金 II"));
     }
     let change = parse_spatial_summary(
         &[
@@ -688,7 +771,7 @@ fn spatial() {
     );
     assert_eq!(
         (change.rp_delta, change.rank_tier, change.rank_points),
-        (Some(-16), Some("白金 I".into()), None)
+        (Some(-16), Some("白金 I".into()), Some(10234))
     );
     assert_eq!(
         parse_spatial_summary(&[bx(0.95, 0.10, "-48 RP")], None).rp_delta,
@@ -753,6 +836,172 @@ fn spatial() {
         (r.rank_tier.as_deref(), r.rank_points, r.rp_delta),
         (Some("Diamond II"), Some(12345), Some(-45))
     );
+}
+
+#[test]
+fn next_tier_arrow_infers_current_rank_and_absolute_points() {
+    let bx = |x, y, text: &str| OcrBox {
+        text: text.into(),
+        x,
+        y,
+        w: 0.08,
+        h: 0.02,
+    };
+    for arrow in ["▶", ">", "▸", ""] {
+        let stats = parse_spatial_summary(
+            &[
+                bx(0.44, 0.20, "-55"),
+                bx(0.44, 0.23, "失去的排位点数"),
+                bx(0.44, 0.277, "310RP"),
+                bx(0.55, 0.277, "1000RP"),
+                bx(0.55, 0.37, &format!("690 RP {arrow} 钻石 III")),
+                bx(0.03, 0.59, "战斗 RP 总计"),
+                bx(0.28, 0.59, "0 RP"),
+                bx(0.36, 0.59, "奖励 RP 总计"),
+                bx(0.61, 0.59, "0 RP"),
+                bx(0.70, 0.59, "定级 RP 总计"),
+                bx(0.93, 0.59, "-55 RP"),
+            ],
+            None,
+        );
+        assert_eq!(
+            (
+                stats.rank_tier.as_deref(),
+                stats.next_tier.as_deref(),
+                stats.rank_points,
+                stats.breakdown_total_rp,
+                stats.rp_delta,
+            ),
+            (
+                Some("钻石 IV"),
+                Some("钻石 III"),
+                Some(11310),
+                Some(-55),
+                Some(-55)
+            ),
+            "{arrow}"
+        );
+    }
+}
+
+#[test]
+fn next_tier_inversion_crosses_major_rank_boundaries() {
+    let bx = |x, y, text: &str| OcrBox {
+        text: text.into(),
+        x,
+        y,
+        w: 0.12,
+        h: 0.02,
+    };
+    for (next, current, remaining, points) in [
+        ("钻石 IV", "白金 I", 690, 10310),
+        ("白金 IV", "黄金 I", 250, 7750),
+        ("大师", "钻石 I", 100, 14900),
+        ("Diamond IV", "Platinum I", 690, 10310),
+        ("Master", "Diamond I", 100, 14900),
+    ] {
+        let stats = parse_spatial_summary(
+            &[
+                bx(0.44, 0.20, "-16"),
+                bx(0.44, 0.23, "失去的排位点数"),
+                bx(0.44, 0.277, "310RP"),
+                bx(0.55, 0.277, "1000RP"),
+                bx(0.52, 0.37, &format!("{remaining} RP > {next}")),
+            ],
+            None,
+        );
+        assert_eq!(
+            (
+                stats.rank_tier.as_deref(),
+                stats.next_tier.as_deref(),
+                stats.rank_points,
+            ),
+            (Some(current), Some(next), Some(points)),
+            "{next}"
+        );
+    }
+}
+
+#[test]
+fn static_breakdown_total_reconciles_animated_delta_and_requires_all_columns() {
+    let bx = |x, y, text: &str| OcrBox {
+        text: text.into(),
+        x,
+        y,
+        w: 0.08,
+        h: 0.02,
+    };
+    let base = [
+        bx(0.44, 0.20, "-5"),
+        bx(0.44, 0.23, "失去的排位点数"),
+        bx(0.44, 0.277, "310RP"),
+        bx(0.55, 0.277, "1000RP"),
+    ];
+    let totals = |combat, bonus, placement| {
+        vec![
+            bx(0.03, 0.59, "战斗 RP 总计"),
+            bx(0.28, 0.59, combat),
+            bx(0.36, 0.59, "奖励 RP 总计"),
+            bx(0.61, 0.59, bonus),
+            bx(0.70, 0.59, "定级 RP 总计"),
+            bx(0.93, 0.59, placement),
+        ]
+    };
+    for (values, expected) in [
+        (["20 RP", "30 RP", "-10 RP"], 40),
+        (["0 RP", "0 RP", "-55 RP"], -55),
+    ] {
+        let boxes = base
+            .iter()
+            .cloned()
+            .chain(totals(values[0], values[1], values[2]))
+            .collect::<Vec<_>>();
+        let stats = parse_spatial_summary(&boxes, None);
+        assert_eq!(stats.breakdown_total_rp, Some(expected));
+        assert_eq!(stats.rp_delta, Some(expected));
+    }
+    let boxes = base
+        .iter()
+        .cloned()
+        .chain(
+            totals("20 RP", "30 RP", "-10 RP")
+                .into_iter()
+                .filter(|b| !b.text.contains("奖励") && b.text != "30 RP"),
+        )
+        .collect::<Vec<_>>();
+    let stats = parse_spatial_summary(&boxes, None);
+    assert_eq!(stats.breakdown_total_rp, None);
+    assert_eq!(stats.rp_delta, Some(-5));
+    let boxes = base
+        .iter()
+        .cloned()
+        .chain(
+            totals("20 RP", "30 RP", "-10 RP")
+                .into_iter()
+                .filter(|b| b.text != "30 RP"),
+        )
+        .collect::<Vec<_>>();
+    let stats = parse_spatial_summary(&boxes, None);
+    assert_eq!(stats.breakdown_total_rp, None);
+    assert_eq!(stats.rp_delta, Some(-5));
+}
+
+#[test]
+#[ignore = "requires APEX_RANKED_JPEG and the embedded PP-OCR model"]
+fn real_ranked_progress_reads_current_tier_and_static_delta() {
+    use super::OcrBackend;
+
+    let img = image::open(std::env::var("APEX_RANKED_JPEG").unwrap())
+        .unwrap()
+        .to_rgb8();
+    let boxes = crate::ppocr::PpOcrBackend.recognize_boxes(&img).unwrap();
+    let stats = parse_spatial_summary(&boxes, None);
+    println!("{stats:#?}");
+    assert_eq!(stats.rank_tier.as_deref(), Some("钻石 IV"));
+    assert_eq!(stats.next_tier.as_deref(), Some("钻石 III"));
+    assert_eq!(stats.rank_points, Some(11310));
+    assert_eq!(stats.breakdown_total_rp, Some(-55));
+    assert_eq!(stats.rp_delta, Some(-55));
 }
 
 #[test]

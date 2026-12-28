@@ -697,7 +697,9 @@ fn enrich_ranked(
     stats.rank_tier = summary_ocr::current_rank_badge(img, geometry).or(stats.rank_tier.take());
     stats.rank_points = summary_ocr::absolute_rank_points(
         stats.rank_tier.as_deref(),
-        current_points(img, geometry, ocr).or(stats.rank_points),
+        stats
+            .rank_points
+            .or_else(|| current_points(img, geometry, ocr)),
     );
 }
 
@@ -764,7 +766,10 @@ impl RankedObserver {
         let mut stats = summary_ocr::parse_spatial_summary(&boxes, None);
         if summary_ocr::ranked_progress(&boxes) {
             enrich_ranked(&mut stats, img, geometry, ocr);
-            stats.rp_delta = rp_delta(img, geometry, ocr).or(stats.rp_delta);
+            stats.rp_delta = stats
+                .breakdown_total_rp
+                .or_else(|| rp_delta(img, geometry, ocr))
+                .or(stats.rp_delta);
         } else if stats.rp_delta.is_none() && stats.rank_points.is_none() {
             // A requeue banner plus a name such as "Master" is not a tier.
             self.previous = None;
@@ -2033,7 +2038,8 @@ impl LiveMatchAnalyzer {
                     }
                     if post && summary_ocr::ranked_progress(&boxes) {
                         enrich_ranked(&mut stats, &source, geometry, &ocr);
-                        stats.rp_delta = rp.confirmed.or(stats.rp_delta);
+                        stats.rp_delta =
+                            stats.breakdown_total_rp.or(rp.confirmed).or(stats.rp_delta);
                     }
                     let mut snap = data.lock().unwrap();
                     if snap.summary.placement.is_some()

@@ -163,6 +163,13 @@ mod tests {
         assert_eq!(parse_lobby_rank_text("Platinum II Total RP 450"), None);
         assert_eq!(parse_lobby_rank_text("Platinum II Total RP 12,450"), None);
         assert_eq!(parse_lobby_rank_text("Platinum Total RP 10,450"), None);
+        assert_eq!(
+            parse_lobby_rank_text("钻石 III 总积分 12310"),
+            Some(LobbyRank {
+                rank_tier: "钻石 III".into(),
+                rank_points: 12310,
+            })
+        );
     }
 
     struct Panel;
