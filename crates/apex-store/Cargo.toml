@@ -7,7 +7,10 @@ license.workspace = true
 [dependencies]
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+time = { version = "0.3", features = ["formatting"] }
+uuid = { version = "1", features = ["v5"] }
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true

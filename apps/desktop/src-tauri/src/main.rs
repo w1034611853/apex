@@ -2,6 +2,7 @@
 mod batch;
 mod clip_share;
 mod desktop;
+mod hwapex_sync;
 mod media;
 mod window_focus;
 use apex_store::{AccountSummary, Filter, HeatPoint, Match, MatchDetails, Review, Stats, Store};
@@ -408,6 +409,7 @@ fn main() {
         .manage(RecorderController::default())
         .manage(apex_recorder::batch_import::BatchImportController::default())
         .setup(|app| {
+            app.manage(hwapex_sync::setup(app.handle())?);
             desktop::setup(app)?;
             setup_tray(app)
         })
@@ -458,7 +460,15 @@ fn main() {
             analyze_match,
             batch::start_batch_folder_import,
             batch::get_batch_import_status,
-            batch::cancel_batch_folder_import
+            batch::cancel_batch_folder_import,
+            hwapex_sync::hwapex_sync_status,
+            hwapex_sync::hwapex_login_start,
+            hwapex_sync::hwapex_login_cancel,
+            hwapex_sync::hwapex_logout,
+            hwapex_sync::hwapex_bind_account,
+            hwapex_sync::hwapex_update_binding,
+            hwapex_sync::hwapex_sync_now,
+            hwapex_sync::hwapex_open_settings
         ])
         .run(tauri::generate_context!())
         .expect("launch desktop")

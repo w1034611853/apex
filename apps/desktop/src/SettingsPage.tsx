@@ -23,6 +23,8 @@ import {
   setAutostartEnabled,
 } from "./settings";
 import { RELEASES_URL } from "./updater";
+import HwapexSyncCard from "./HwapexSyncCard";
+import type { AccountSummary } from "./data";
 
 const aspectOptions: { value: AspectMode; label: string }[] = [
   { value: "auto", label: "自动检测（推荐）" },
@@ -40,6 +42,7 @@ export default function SettingsPage({
   version,
   checkUpdates,
   checkingUpdates,
+  accounts = [],
 }: {
   settings: Preferences;
   loaded: boolean;
@@ -48,6 +51,7 @@ export default function SettingsPage({
   version: string;
   checkUpdates: () => void;
   checkingUpdates: boolean;
+  accounts?: AccountSummary[];
 }) {
   const [autostart, setAutostart] = useState(false);
   const [autostartLoaded, setAutostartLoaded] = useState(false);
@@ -133,12 +137,16 @@ export default function SettingsPage({
 
   return (
     <div className="settings-page">
+      <HwapexSyncCard accounts={accounts} />
       <Card title="启动与后台行为">
         <div className="settings-list">
           <div className="settings-row">
             <div>
               <Typography.Text strong>开机自启动</Typography.Text>
-              <Typography.Text type="secondary" className="settings-description">
+              <Typography.Text
+                type="secondary"
+                className="settings-description"
+              >
                 登录 Windows 后自动启动 Apex Replay。
               </Typography.Text>
             </div>
@@ -152,8 +160,12 @@ export default function SettingsPage({
           <div className="settings-row">
             <div>
               <Typography.Text strong>启动后自动开启游戏监控</Typography.Text>
-              <Typography.Text type="secondary" className="settings-description">
-                下次启动桌面应用时自动监控 Apex；已有监控或录制任务时不会重复启动。
+              <Typography.Text
+                type="secondary"
+                className="settings-description"
+              >
+                下次启动桌面应用时自动监控
+                Apex；已有监控或录制任务时不会重复启动。
               </Typography.Text>
             </div>
             <Switch
@@ -164,8 +176,13 @@ export default function SettingsPage({
           </div>
           <div className="settings-row">
             <div>
-              <Typography.Text strong>关闭窗口时最小化到系统托盘</Typography.Text>
-              <Typography.Text type="secondary" className="settings-description">
+              <Typography.Text strong>
+                关闭窗口时最小化到系统托盘
+              </Typography.Text>
+              <Typography.Text
+                type="secondary"
+                className="settings-description"
+              >
                 保持 Apex 监控在后台运行；可从托盘菜单恢复窗口或彻底退出。
               </Typography.Text>
             </div>
@@ -227,7 +244,10 @@ export default function SettingsPage({
           <div className="settings-row">
             <div>
               <Typography.Text strong>画面比例 / 拉伸屏模式</Typography.Text>
-              <Typography.Text type="secondary" className="settings-description">
+              <Typography.Text
+                type="secondary"
+                className="settings-description"
+              >
                 与导入和实时监控共用同一画面识别配置。
               </Typography.Text>
             </div>
@@ -243,7 +263,10 @@ export default function SettingsPage({
           <div className="settings-row">
             <div>
               <Typography.Text strong>混入麦克风</Typography.Text>
-              <Typography.Text type="secondary" className="settings-description">
+              <Typography.Text
+                type="secondary"
+                className="settings-description"
+              >
                 录制时将麦克风与游戏声音混入同一条音轨。
               </Typography.Text>
             </div>
@@ -258,8 +281,13 @@ export default function SettingsPage({
           </div>
           <div className="settings-row">
             <div>
-              <Typography.Text strong>桌面悬浮提示（零注入穿透）</Typography.Text>
-              <Typography.Text type="secondary" className="settings-description">
+              <Typography.Text strong>
+                桌面悬浮提示（零注入穿透）
+              </Typography.Text>
+              <Typography.Text
+                type="secondary"
+                className="settings-description"
+              >
                 在桌面显示录制和战绩提示，不读取游戏内存，也不拦截鼠标操作。
               </Typography.Text>
             </div>
