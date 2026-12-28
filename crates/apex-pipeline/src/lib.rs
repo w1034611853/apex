@@ -246,7 +246,7 @@ fn analyze_inner(
         }
         let tile =
             layout::crop(&img.to_luma8(), opts.pack.minimap).context("invalid minimap ROI")?;
-        path.push(tracker.locate(&imageops::resize(&tile, side, side, Triangle)));
+        path.push(tracker.locate_at(&imageops::resize(&tile, side, side, Triangle), t));
     }
     checkpoint();
     minimap::smooth(&mut path, side as f32 / 2.);
