@@ -10,11 +10,28 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 use tauri::{AppHandle, Emitter, Manager};
 type Result<T> = std::result::Result<T, String>;
+
+#[derive(Serialize)]
+struct DatabaseLocation {
+    directory: PathBuf,
+    path: PathBuf,
+}
+
+// Diagnostics must still work when opening or migrating the database fails.
+#[tauri::command]
+fn get_database_location(app: AppHandle) -> Result<DatabaseLocation> {
+    let directory = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
+    Ok(DatabaseLocation {
+        path: directory.join("review.sqlite"),
+        directory,
+    })
+}
+
 fn run<T>(app: &AppHandle, f: impl FnOnce(&mut Store, PathBuf) -> anyhow::Result<T>) -> Result<T> {
+    let DatabaseLocation { directory, path } = get_database_location(app.clone())?;
     (|| -> anyhow::Result<T> {
-        let dir = app.path().app_local_data_dir()?;
-        std::fs::create_dir_all(&dir)?;
-        f(&mut Store::open(dir.join("review.sqlite"))?, dir)
+        std::fs::create_dir_all(&directory)?;
+        f(&mut Store::open(path)?, directory)
     })()
     .map_err(|e| format!("{e:#}"))
 }
@@ -443,6 +460,7 @@ fn main() {
             desktop::pick_folder,
             desktop::pick_video_file,
             desktop::open_folder,
+            get_database_location,
             clip_share::export_highlight_clip,
             clip_share::reveal_file_in_explorer,
             clip_share::save_share_png,

@@ -1532,7 +1532,68 @@ export function AccountManager({
     </Modal>
   );
 }
-function App() {
+type HistoryState = "loading" | "ready" | { error: string };
+type DatabaseLocation = { path: string; directory: string };
+
+function HistoryError({
+  error,
+  version,
+  retry,
+}: {
+  error: string;
+  version: string;
+  retry: () => void;
+}) {
+  const [location, setLocation] = useState<DatabaseLocation>();
+  const [pathError, setPathError] = useState("");
+  useEffect(() => {
+    if (desktop) {
+      invoke<DatabaseLocation>("get_database_location")
+        .then(setLocation)
+        .catch((e) => setPathError(String(e)));
+    }
+  }, []);
+  return (
+    <Alert
+      type="error"
+      showIcon
+      role="alert"
+      message="无法读取对局历史"
+      description={
+        <Space direction="vertical" style={{ overflowWrap: "anywhere" }}>
+          <span>{error}</span>
+          <span>Apex Replay v{version}</span>
+          {desktop && (
+            <span>
+              数据库路径　{location?.path ?? (pathError || "正在获取…")}
+            </span>
+          )}
+          <span>请保留原始数据库和备份文件，勿卸载或删除应用数据。</span>
+          <Space>
+            <Button type="primary" onClick={retry}>
+              重试
+            </Button>
+            {desktop && (
+              <Button
+                disabled={!location}
+                onClick={() =>
+                  location &&
+                  void invoke("open_folder", {
+                    path: location.directory,
+                  }).catch(fail)
+                }
+              >
+                打开数据目录
+              </Button>
+            )}
+          </Space>
+        </Space>
+      }
+    />
+  );
+}
+
+export function App() {
   const [page, go] = useState("0"),
     [tacticalView, setTacticalView] = useReducer(
       tacticalViewReducer,
@@ -1557,8 +1618,14 @@ function App() {
     [r, show] = useState<Review>(),
     [settings, configure] = useState<Preferences>(DEFAULT_PREFERENCES),
     [preferencesLoaded, markPreferencesLoaded] = useState(!desktop),
-    [matchesLoaded, setMatchesLoaded] = useState(false),
+    [history, setHistory] = useState<HistoryState>("loading"),
+    [overviewError, setOverviewError] = useState(""),
     [onboardingOpen, setOnboardingOpen] = useState(false);
+  const totalMatches = accounts.reduce(
+    (sum, item) => sum + item.match_count,
+    0,
+  );
+  const matchesLoaded = history === "ready";
   const nextRequest = useRef(refreshSequence());
   const decideGuide = useRef(onboardingDecision());
   const [preferenceError, setPreferenceError] = useState(false);
@@ -1593,6 +1660,7 @@ function App() {
     localStorage.setItem(ACCOUNT_PREFERENCE, next);
     if (next !== account) {
       nextRequest.current();
+      setHistory("loading");
       set([]);
       setTotals(undefined);
       setAccount(next);
@@ -1652,7 +1720,7 @@ function App() {
       preferencesLoaded,
       matchesLoaded,
       onboardingCompleted: settings.onboarding_completed,
-      matchCount: accounts.reduce((total, item) => total + item.match_count, 0),
+      matchCount: Math.max(totalMatches, rows.length),
     });
     if (action === "open") setOnboardingOpen(true);
     if (action === "migrate") {
@@ -1666,7 +1734,8 @@ function App() {
     preferencesLoaded,
     matchesLoaded,
     settings.onboarding_completed,
-    accounts,
+    totalMatches,
+    rows.length,
   ]);
   useEffect(() => {
     if (
@@ -1686,15 +1755,6 @@ function App() {
         message.error(`自动开启游戏监控失败：${String(error)}`),
       );
   }, [preferencesLoaded]);
-  async function loadRows(name: string | null) {
-    const [data, summary] = await Promise.all([
-      list(name),
-      desktop
-        ? invoke<Totals>("get_stats_overview", { accountName: name })
-        : undefined,
-    ]);
-    return { data, summary };
-  }
   async function refresh(
     ready?: string,
     navigate = false,
@@ -1702,9 +1762,12 @@ function App() {
     selected = account,
   ) {
     const current = nextRequest.current();
+    setHistory("loading");
+    setOverviewError("");
     try {
       const accountList = await listAccounts();
       if (!current()) return;
+      setAccounts(accountList);
       const fallback =
         accountList.find((a) => a.account_name)?.account_name ?? ALL_ACCOUNTS;
       const valid =
@@ -1715,15 +1778,26 @@ function App() {
         localStorage.getItem(ACCOUNT_PREFERENCE) === null &&
         accountList.some((a) => a.account_name);
       const nextAccount = !valid || useDefault ? fallback : selected;
-      const { data, summary } = await loadRows(
-        nextAccount === ALL_ACCOUNTS ? null : nextAccount,
-      );
+      const name = nextAccount === ALL_ACCOUNTS ? null : nextAccount;
+      const data = await list(name);
       if (!current()) return;
-      if (nextAccount !== selected) selectAccount(nextAccount);
-      setAccounts(accountList);
-      setTotals(summary || undefined);
+      if (nextAccount !== selected) {
+        localStorage.setItem(ACCOUNT_PREFERENCE, nextAccount);
+        setAccount(nextAccount);
+      }
+      setTotals(undefined);
       set(data);
-      setMatchesLoaded(true);
+      setHistory("ready");
+      // Overview can fall back to aggregate(rows) without blocking the history.
+      if (desktop && data.length) {
+        void invoke<Totals>("get_stats_overview", { accountName: name })
+          .then((summary) => {
+            if (current()) setTotals(summary);
+          })
+          .catch((error) => {
+            if (current()) setOverviewError(String(error));
+          });
+      }
       setRevision((value) => value + 1);
       if (
         ready &&
@@ -1752,7 +1826,7 @@ function App() {
         });
       }
     } catch (e) {
-      if (current()) fail(e);
+      if (current()) setHistory({ error: String(e) });
     }
   }
   function reload(id?: string) {
@@ -1821,6 +1895,11 @@ function App() {
             <h1>{pages[+page]}</h1>
           </div>
           <Space wrap>
+            {totalMatches > 0 && (
+              <Typography.Text type="secondary">
+                全部账号共 {totalMatches} 场
+              </Typography.Text>
+            )}
             <Select
               aria-label="账号筛选"
               style={{ width: 250 }}
@@ -1947,20 +2026,55 @@ function App() {
             checkingUpdates={updater.state.phase === "checking"}
             accounts={accounts}
           />
+        ) : typeof history === "object" ? (
+          <HistoryError
+            error={history.error}
+            version={updater.state.currentVersion}
+            retry={() => void refresh()}
+          />
+        ) : !rows.length && history === "loading" ? (
+          <Card role="status" loading title="正在读取对局历史…" />
+        ) : !rows.length && totalMatches > 0 ? (
+          <Empty
+            description={
+              account === ALL_ACCOUNTS
+                ? "对局数量与账号统计不一致，请刷新重试"
+                : "当前筛选没有匹配的对局"
+            }
+          >
+            <Button
+              onClick={() =>
+                account === ALL_ACCOUNTS
+                  ? void refresh()
+                  : selectAccount(ALL_ACCOUNTS)
+              }
+            >
+              {account === ALL_ACCOUNTS ? "重试" : "查看全部账号"}
+            </Button>
+          </Empty>
         ) : !rows.length ? (
-          <Empty description="当前账号暂无对局">
+          <Empty description="本地数据库暂无对局">
             <Button type="primary" onClick={() => go("2")}>
               前往录制与监控
             </Button>
           </Empty>
         ) : page === "0" ? (
-          <Overview
-            rows={rows}
-            open={open}
-            edit={setEditing}
-            totals={totals}
-            accountKey={account}
-          />
+          <>
+            {overviewError && (
+              <Alert
+                type="warning"
+                showIcon
+                message={`概览统计异常，已按对局列表计算：${overviewError}`}
+              />
+            )}
+            <Overview
+              rows={rows}
+              open={open}
+              edit={setEditing}
+              totals={totals}
+              accountKey={account}
+            />
+          </>
         ) : (
           <>
             <TacticalViewSwitcher
@@ -2030,8 +2144,9 @@ function App() {
     </Layout>
   );
 }
-if (typeof document !== "undefined") {
-  createRoot(document.getElementById("root")!).render(
+const root = typeof document !== "undefined" && document.getElementById("root");
+if (root) {
+  createRoot(root).render(
     <ConfigProvider
       theme={{
         algorithm: theme.darkAlgorithm,

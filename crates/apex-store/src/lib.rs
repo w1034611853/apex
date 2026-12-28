@@ -280,46 +280,103 @@ pub struct AccountSummary {
     pub latest_rank_tier: Option<String>,
     pub latest_rank_points: Option<i64>,
 }
+const MIGRATIONS: &[&str] = &[
+    include_str!("001.sql"),
+    include_str!("002.sql"),
+    include_str!("003.sql"),
+    include_str!("004.sql"),
+    include_str!("005.sql"),
+    include_str!("006.sql"),
+    include_str!("007.sql"),
+    include_str!("008.sql"),
+    include_str!("009.sql"),
+];
+const CURRENT_SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+
+#[cfg(test)]
+mod migration_tests;
+
+fn migration_error(message: String) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+        Some(message),
+    )
+}
+
+fn schema_version(db: &Connection) -> Result<i64> {
+    let version = db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
+    if !(0..=CURRENT_SCHEMA_VERSION).contains(&version) {
+        return Err(migration_error(format!(
+            "无法读取数据库版本 {version}（本程序最高支持 {CURRENT_SCHEMA_VERSION}）。可能打开了旧版程序，请退出旧实例并启动最新版。"
+        )));
+    }
+    Ok(version)
+}
+
+fn backup_before_upgrade(
+    db: &Connection,
+    backup: &Path,
+    version: i64,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use rusqlite::backup::{Backup, StepResult};
+    if !backup.try_exists()? {
+        // Publish only complete snapshots. Another process may win this race.
+        let temp = tempfile::NamedTempFile::new_in(backup.parent().unwrap_or(Path::new(".")))?
+            .into_temp_path();
+        {
+            let mut dest = Connection::open(&temp)?;
+            let result = Backup::new(db, &mut dest)?.step(-1)?;
+            if !matches!(result, StepResult::Done) {
+                return Err("数据库正忙，请稍后重试".into());
+            }
+            // Keep the standalone backup independent of any WAL sidecars.
+            dest.pragma_update(None, "journal_mode", "DELETE")?;
+        }
+        if let Err(e) = temp.persist_noclobber(backup)
+            && e.error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(e.into());
+        }
+    }
+    // Never overwrite an existing backup or migrate past an unusable one.
+    let copy = Connection::open_with_flags(backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if schema_version(&copy)? != version
+        || copy.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))? != "ok"
+    {
+        return Err("备份版本或完整性校验失败".into());
+    }
+    Ok(())
+}
+
 pub struct Store(Connection);
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let mut db = Connection::open(path)?;
+        let mut db = Connection::open(path.as_ref())?;
         db.pragma_update(None, "foreign_keys", true)?;
+        let version = schema_version(&db)?;
+        if version == CURRENT_SCHEMA_VERSION {
+            return Ok(Self(db));
+        }
+        if version > 0 {
+            let file = db.path().map(Path::new).unwrap_or(path.as_ref());
+            if !file.as_os_str().is_empty() {
+                let backup = file.with_added_extension(format!("pre-v{version}.bak"));
+                backup_before_upgrade(&db, &backup, version).map_err(|error| {
+                    migration_error(format!(
+                        "升级前备份失败，已停止迁移（{}）：{error}",
+                        backup.display()
+                    ))
+                })?;
+            }
+        }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
-        match version {
-            0 => {
-                tx.execute_batch(include_str!("001.sql"))?;
-                tx.execute_batch(include_str!("002.sql"))?
-            }
-            1 => tx.execute_batch(include_str!("002.sql"))?,
-            2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => (),
-            v => {
-                return Err(rusqlite::Error::InvalidParameterName(format!(
-                    "unsupported schema version {v}"
-                )));
-            }
+        // Another opener may have finished the migration while we were backing up.
+        let locked_version = schema_version(&tx)?;
+        if locked_version != version && locked_version != CURRENT_SCHEMA_VERSION {
+            return Err(migration_error("数据库版本已改变，请重试升级".into()));
         }
-        if version < 3 {
-            tx.execute_batch(include_str!("003.sql"))?;
-        }
-        if version < 4 {
-            tx.execute_batch(include_str!("004.sql"))?;
-        }
-        if version < 5 {
-            tx.execute_batch(include_str!("005.sql"))?;
-        }
-        if version < 6 {
-            tx.execute_batch(include_str!("006.sql"))?;
-        }
-        if version < 7 {
-            tx.execute_batch(include_str!("007.sql"))?;
-        }
-        if version < 8 {
-            tx.execute_batch(include_str!("008.sql"))?;
-        }
-        if version < 9 {
-            tx.execute_batch(include_str!("009.sql"))?;
+        for sql in &MIGRATIONS[locked_version as usize..] {
+            tx.execute_batch(sql)?;
         }
         tx.commit()?;
         Ok(Self(db))

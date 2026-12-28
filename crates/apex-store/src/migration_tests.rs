@@ -1,0 +1,134 @@
+use super::*;
+
+fn legacy_db(path: &Path, version: usize) -> Result<Connection> {
+    let db = Connection::open(path)?;
+    for sql in &MIGRATIONS[..version] {
+        db.execute_batch(sql)?;
+    }
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA wal_autocheckpoint=0;
+         INSERT INTO matches(id,started_at,status,map_name,mode,legend)
+             VALUES('old',123,'complete','Olympus','ranked','Ash');
+         INSERT INTO match_stats(match_id,kills) VALUES('old',4);
+         INSERT INTO ring_zones VALUES('old',1,15,21,22,400,'next',1);
+         INSERT INTO hwapex_rank_outbox(local_match_id,origin,user_id,remote_account_id,
+             client_match_uuid,payload_json,payload_digest)
+             VALUES('old','origin','user','remote','uuid','{}','digest');",
+    )?;
+    Ok(db)
+}
+
+#[test]
+fn current_schema_reads_while_another_connection_holds_write_lock() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("review.sqlite");
+    let mut writer = Store::open(&path)?;
+    writer.save(&Review {
+        game: Match {
+            id: "old".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })?;
+    writer
+        .0
+        .execute_batch("BEGIN IMMEDIATE; DELETE FROM matches;")?;
+    assert_eq!(Store::open(&path)?.list(Filter::default())?[0].id, "old");
+    assert!(!dir.path().join("review.sqlite.pre-v9.bak").exists());
+    Ok(())
+}
+
+#[test]
+fn upgrades_preserve_committed_wal_rows_and_old_schema_backup() -> Result<()> {
+    for version in [7, 8] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("review.sqlite");
+        let old = legacy_db(&path, version)?;
+        assert!(
+            dir.path()
+                .join("review.sqlite-wal")
+                .metadata()
+                .unwrap()
+                .len()
+                > 0
+        );
+        let mut upgraded = Store::open(&path)?;
+        assert_eq!(schema_version(&old)?, 9);
+        let review = upgraded.review("old")?.unwrap();
+        assert_eq!(review.game.account_name, "");
+        assert_eq!(review.stats.unwrap().kills, Some(4));
+        assert_eq!(review.ring_zones[0].source, "legacy");
+        assert_eq!(review.ring_zones[0].radius, 400.);
+
+        let backup = dir.path().join(format!("review.sqlite.pre-v{version}.bak"));
+        let copy = Connection::open_with_flags(backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        assert_eq!(schema_version(&copy)?, version as i64);
+        let fields = copy.query_row(
+            "SELECT m.account_name,s.kills,r.radius,q.status FROM matches m
+             JOIN match_stats s ON s.match_id=m.id JOIN ring_zones r ON r.match_id=m.id
+             JOIN hwapex_rank_outbox q ON q.local_match_id=m.id WHERE m.id='old'",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )?;
+        assert_eq!(fields, (String::new(), 4, 400., "pending".into()));
+        assert!(copy.prepare("SELECT source FROM ring_zones").is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_migration_rolls_back_and_retry_keeps_first_backup() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("review.sqlite");
+    let db = legacy_db(&path, 7)?;
+    db.execute_batch("ALTER TABLE ring_zones ADD COLUMN source TEXT;")?;
+    assert!(Store::open(&path).is_err());
+    let backup = dir.path().join("review.sqlite.pre-v7.bak");
+    let original = std::fs::read(&backup).unwrap();
+    assert_eq!(schema_version(&db)?, 7);
+    assert!(db.prepare("SELECT capture FROM matches").is_err());
+    db.execute_batch("ALTER TABLE ring_zones DROP COLUMN source;")?;
+    Store::open(&path)?;
+    assert_eq!(schema_version(&db)?, 9);
+    assert_eq!(std::fs::read(backup).unwrap(), original);
+    Ok(())
+}
+
+#[test]
+fn invalid_existing_backup_stops_upgrade_without_overwriting() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("review.sqlite");
+    let db = legacy_db(&path, 8)?;
+    let backup = dir.path().join("review.sqlite.pre-v8.bak");
+    std::fs::write(&backup, b"keep").unwrap();
+    assert!(
+        Store::open(&path)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("备份失败")
+    );
+    assert_eq!(std::fs::read(backup).unwrap(), b"keep");
+    assert_eq!(schema_version(&db)?, 8);
+    Ok(())
+}
+
+#[test]
+fn future_schema_explains_old_program_without_migrating() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("review.sqlite");
+    let db = Connection::open(&path)?;
+    db.execute_batch("PRAGMA user_version=42; BEGIN IMMEDIATE")?;
+    let message = Store::open(&path).err().unwrap().to_string();
+    assert!(message.contains("42") && message.contains("旧版程序"));
+    assert!(!dir.path().join("review.sqlite.pre-v42.bak").exists());
+    Ok(())
+}
