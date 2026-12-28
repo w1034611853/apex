@@ -4,6 +4,7 @@ use apex_store::Store;
 use apex_vision::geometry::AspectMode;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::VecDeque,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -17,6 +18,18 @@ fn default_skip_existing() -> bool {
     true
 }
 
+fn default_hardware_accel() -> bool {
+    true
+}
+
+fn effective_concurrency(requested: usize) -> usize {
+    if requested == 0 {
+        (std::thread::available_parallelism().map_or(2, usize::from) / 2).clamp(2, 4)
+    } else {
+        requested.clamp(1, 8)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchImportRequest {
@@ -25,6 +38,10 @@ pub struct BatchImportRequest {
     pub fps: f64,
     #[serde(default = "default_skip_existing")]
     pub skip_existing: bool,
+    #[serde(default = "default_hardware_accel")]
+    pub hardware_accel: bool,
+    #[serde(default)]
+    pub concurrency: usize,
     pub aspect_mode: AspectMode,
 }
 
@@ -64,11 +81,16 @@ pub struct BatchImportStatus {
     pub current_file: Option<String>,
     pub last_error: Option<String>,
     pub finished: bool,
+    pub active_workers: usize,
+    pub hardware_accel: bool,
+    pub effective_concurrency: usize,
 }
 
 #[derive(Default)]
 struct Shared {
     status: Mutex<BatchImportStatus>,
+    active_files: Mutex<Vec<String>>,
+    db_write: Arc<Mutex<()>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -87,6 +109,8 @@ impl BatchImportController {
             *status = BatchImportStatus {
                 running: true,
                 folder_path: request.folder_path.display().to_string(),
+                hardware_accel: request.hardware_accel,
+                effective_concurrency: effective_concurrency(request.concurrency),
                 ..Default::default()
             };
         }
@@ -94,22 +118,21 @@ impl BatchImportController {
         if let Err(error) = thread::Builder::new()
             .name("apex-batch-import".into())
             .spawn(move || {
-                run_with(&shared, request, db_path, |path, request, db, cancel| {
-                    let report = simulate_live_video(SimulateRequest {
-                        input_path: path.to_path_buf(),
-                        db_path: Some(db.to_path_buf()),
-                        sample_fps: request.fps as f32,
-                        account_override: request.account_override.clone(),
-                        aspect_mode: request.aspect_mode,
-                        cancel: Some(cancel),
-                        ..Default::default()
-                    })?;
-                    Ok(report
-                        .matches
-                        .iter()
-                        .filter(|saved| saved.match_id.is_some())
-                        .count())
-                });
+                run_with(
+                    &shared,
+                    request,
+                    db_path,
+                    |path, request, db, cancel, db_write| {
+                        let report = simulate_live_video(simulation_request(
+                            path, request, db, cancel, db_write,
+                        ))?;
+                        Ok(report
+                            .matches
+                            .iter()
+                            .filter(|saved| saved.match_id.is_some())
+                            .count())
+                    },
+                );
             })
         {
             let mut status = self.shared.status.lock().unwrap();
@@ -177,48 +200,134 @@ fn discover_videos(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(files.into_iter().map(|(path, _)| path).collect())
 }
 
-fn run_with(
-    shared: &Shared,
-    request: BatchImportRequest,
-    db_path: PathBuf,
-    mut process: impl FnMut(&Path, &BatchImportRequest, &Path, Arc<AtomicBool>) -> Result<usize>,
-) {
+fn simulation_request(
+    path: &Path,
+    request: &BatchImportRequest,
+    db_path: &Path,
+    cancel: Arc<AtomicBool>,
+    db_write: Arc<Mutex<()>>,
+) -> SimulateRequest {
+    SimulateRequest {
+        input_path: path.to_path_buf(),
+        db_path: Some(db_path.to_path_buf()),
+        sample_fps: request.fps as f32,
+        account_override: request.account_override.clone(),
+        aspect_mode: request.aspect_mode,
+        hardware_accel: request.hardware_accel,
+        cancel: Some(cancel),
+        db_write_lock: Some(db_write),
+        ..Default::default()
+    }
+}
+
+fn current_file(active: &[String]) -> Option<String> {
+    let first = active.first()?;
+    if active.len() == 1 {
+        Some(first.clone())
+    } else {
+        let name = Path::new(first)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(first);
+        Some(format!("{name} (+{} 并行)", active.len() - 1))
+    }
+}
+
+fn run_with<F>(shared: &Shared, request: BatchImportRequest, db_path: PathBuf, process: F)
+where
+    F: Fn(&Path, &BatchImportRequest, &Path, Arc<AtomicBool>, Arc<Mutex<()>>) -> Result<usize>
+        + Send
+        + Sync,
+{
     let result = (|| -> Result<()> {
+        {
+            let mut status = shared.status.lock().unwrap();
+            status.hardware_accel = request.hardware_accel;
+            status.effective_concurrency = effective_concurrency(request.concurrency);
+        }
         let files = discover_videos(&request.folder_path)?;
         shared.status.lock().unwrap().total_files = files.len();
         let existing = request
             .skip_existing
             .then(|| Store::open(&db_path))
             .transpose()?;
+        let mut queue = VecDeque::new();
         for path in files {
             if shared.cancel.load(Ordering::Relaxed) {
                 break;
             }
             let display = path.display().to_string();
-            shared.status.lock().unwrap().current_file = Some(display.clone());
             if let Some(store) = &existing
                 && store.has_video_path(&display)?
             {
                 let mut status = shared.status.lock().unwrap();
                 status.processed_files += 1;
                 status.skipped_files += 1;
-                continue;
-            }
-            match process(&path, &request, &db_path, shared.cancel.clone()) {
-                Ok(imported) => {
-                    let mut status = shared.status.lock().unwrap();
-                    status.processed_files += 1;
-                    status.imported_matches += imported;
-                }
-                Err(_) if shared.cancel.load(Ordering::Relaxed) => break,
-                Err(error) => {
-                    let mut status = shared.status.lock().unwrap();
-                    status.processed_files += 1;
-                    status.failed_files += 1;
-                    status.last_error = Some(format!("{display}：{error:#}"));
-                }
+            } else {
+                queue.push_back(path);
             }
         }
+        let queue = Mutex::new(queue);
+        let worker_count =
+            effective_concurrency(request.concurrency).min(queue.lock().unwrap().len());
+        thread::scope(|scope| {
+            for _ in 0..worker_count {
+                let queue = &queue;
+                let process = &process;
+                let request = &request;
+                let db_path = &db_path;
+                scope.spawn(move || {
+                    loop {
+                        if shared.cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let Some(path) = queue.lock().unwrap().pop_front() else {
+                            break;
+                        };
+                        if shared.cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let display = path.display().to_string();
+                        {
+                            let mut active = shared.active_files.lock().unwrap();
+                            active.push(display.clone());
+                            let mut status = shared.status.lock().unwrap();
+                            status.active_workers = active.len();
+                            status.current_file = current_file(&active);
+                        }
+                        let outcome = process(
+                            &path,
+                            request,
+                            db_path,
+                            shared.cancel.clone(),
+                            shared.db_write.clone(),
+                        );
+                        {
+                            let mut active = shared.active_files.lock().unwrap();
+                            active.retain(|active| active != &display);
+                            let mut status = shared.status.lock().unwrap();
+                            status.active_workers = active.len();
+                            status.current_file = current_file(&active);
+                            match outcome {
+                                Ok(imported) => {
+                                    status.processed_files += 1;
+                                    status.imported_matches += imported;
+                                }
+                                Err(_) if shared.cancel.load(Ordering::Relaxed) => {}
+                                Err(error) => {
+                                    status.processed_files += 1;
+                                    status.failed_files += 1;
+                                    status.last_error = Some(format!("{display}：{error:#}"));
+                                }
+                            }
+                        }
+                        if shared.cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
         Ok(())
     })();
     let mut status = shared.status.lock().unwrap();
@@ -226,6 +335,7 @@ fn run_with(
         status.last_error = Some(format!("{error:#}"));
     }
     status.cancelled |= shared.cancel.load(Ordering::Relaxed);
+    status.active_workers = 0;
     status.running = false;
     status.finished = true;
     status.current_file = None;
@@ -248,8 +358,93 @@ mod tests {
             account_override: None,
             fps: 1.0,
             skip_existing: true,
+            hardware_accel: true,
+            concurrency: 0,
             aspect_mode: AspectMode::Auto,
         }
+    }
+
+    #[test]
+    fn concurrency_is_clamped_and_hardware_reaches_simulation() -> Result<()> {
+        assert!((2..=4).contains(&effective_concurrency(0)));
+        for (requested, expected) in [(1, 1), (2, 2), (4, 4), (6, 6), (8, 8), (20, 8)] {
+            assert_eq!(effective_concurrency(requested), expected);
+        }
+        let tmp = tempfile::tempdir()?;
+        let mut request = request(tmp.path());
+        request.hardware_accel = false;
+        request.concurrency = 6;
+        let request = request.prepare()?;
+        let simulated = simulation_request(
+            &tmp.path().join("video.mp4"),
+            &request,
+            &tmp.path().join("review.sqlite"),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(())),
+        );
+        assert!(!simulated.hardware_accel);
+        assert_eq!(request.concurrency, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_workers_dedup_and_save_without_sqlite_contention() -> Result<()> {
+        use std::sync::{Barrier, atomic::AtomicUsize};
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("videos");
+        for name in ["one.mp4", "two.mp4", "three.mp4", "four.mp4", "five.mp4"] {
+            video(&root.join(name));
+        }
+        let db = tmp.path().join("review.sqlite");
+        Store::open(&db)?.save(&Review {
+            game: Match {
+                id: "existing".into(),
+                video_path: Some(root.join("one.mp4").canonicalize()?.display().to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })?;
+        let controller = BatchImportController::default();
+        let mut request = request(&root);
+        request.concurrency = 4;
+        let barrier = Arc::new(Barrier::new(4));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        run_with(
+            &controller.shared,
+            request.prepare()?,
+            db.clone(),
+            |path, _, db, _, db_write| {
+                let running = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(running, Ordering::SeqCst);
+                barrier.wait();
+                let _guard = db_write.lock().unwrap();
+                Store::open(db)?.save(&Review {
+                    game: Match {
+                        id: path.file_stem().unwrap().to_string_lossy().into_owned(),
+                        video_path: Some(path.display().to_string()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })?;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(1)
+            },
+        );
+        let status = controller.status();
+        assert_eq!(status.total_files, 5);
+        assert_eq!(status.processed_files, 5);
+        assert_eq!(status.skipped_files, 1);
+        assert_eq!(status.imported_matches, 4);
+        assert_eq!(status.failed_files, 0, "{:?}", status.last_error);
+        assert_eq!(status.active_workers, 0);
+        assert_eq!(peak.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            Store::open(&db)?.list(apex_store::Filter::default())?.len(),
+            5
+        );
+        Ok(())
     }
 
     #[test]
@@ -311,8 +506,9 @@ mod tests {
             &controller.shared,
             req.clone(),
             db.clone(),
-            |path, request, db, _| {
+            |path, request, db, _, db_write| {
                 assert_eq!(request.fps, 4.0);
+                let _guard = db_write.lock().unwrap();
                 Store::open(db)?.save(&Review {
                     game: Match {
                         id: "imported".into(),
@@ -337,7 +533,7 @@ mod tests {
         );
 
         *controller.shared.status.lock().unwrap() = BatchImportStatus::default();
-        run_with(&controller.shared, req, db, |_, _, _, _| {
+        run_with(&controller.shared, req, db, |_, _, _, _, _| {
             panic!("existing videos must be skipped before processing")
         });
         let status = controller.status();
@@ -354,12 +550,13 @@ mod tests {
         video(&root.join("one.mp4"));
         video(&root.join("two.mp4"));
         let controller = BatchImportController::default();
-        let req = request(&root).prepare()?;
+        let mut req = request(&root);
+        req.concurrency = 1;
         run_with(
             &controller.shared,
-            req,
+            req.prepare()?,
             tmp.path().join("review.sqlite"),
-            |_, _, _, cancel| {
+            |_, _, _, cancel, _| {
                 cancel.store(true, Ordering::Relaxed);
                 Ok(1)
             },
@@ -376,6 +573,41 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_joins_parallel_workers_without_failures() -> Result<()> {
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("videos");
+        for name in ["one.mp4", "two.mp4", "three.mp4", "four.mp4"] {
+            video(&root.join(name));
+        }
+        let controller = BatchImportController::default();
+        let mut request = request(&root);
+        request.concurrency = 4;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let worker_calls = calls.clone();
+        run_with(
+            &controller.shared,
+            request.prepare()?,
+            tmp.path().join("review.sqlite"),
+            |_, _, _, cancel, _| {
+                if worker_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                anyhow::bail!("simulation cancelled")
+            },
+        );
+        let status = controller.status();
+        assert!(calls.load(Ordering::SeqCst) >= 1);
+        assert!(status.cancelled);
+        assert!(status.finished);
+        assert_eq!(status.failed_files, 0);
+        assert_eq!(status.active_workers, 0);
+        assert_eq!(status.current_file, None);
+        Ok(())
+    }
+
+    #[test]
     fn one_bad_file_does_not_stop_the_batch() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().join("videos");
@@ -383,14 +615,12 @@ mod tests {
         video(&root.join("good.mp4"));
         let controller = BatchImportController::default();
         let req = request(&root).prepare()?;
-        let mut calls = 0;
         run_with(
             &controller.shared,
             req,
             tmp.path().join("review.sqlite"),
-            |_, _, _, _| {
-                calls += 1;
-                if calls == 1 {
+            |path, _, _, _, _| {
+                if path.file_name().is_some_and(|name| name == "bad.mp4") {
                     anyhow::bail!("bad video")
                 }
                 Ok(1)
