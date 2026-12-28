@@ -1,3 +1,29 @@
+:root {
+  color-scheme: dark;
+}
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: #0b0e14;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.48);
+}
+::-webkit-scrollbar-corner {
+  background: #0b0e14;
+}
+html,
+body,
+#root {
+  height: 100vh;
+  overflow: hidden;
+}
 body {
   margin: 0;
   background: #0c0e13;
@@ -5,9 +31,20 @@ body {
   font: 14px system-ui;
 }
 #root > .ant-layout {
-  min-height: 100vh;
+  height: 100vh;
+  overflow: hidden;
+}
+.ant-layout-sider {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  height: 100vh;
 }
 .ant-layout-content {
+  box-sizing: border-box;
+  flex: 1;
+  min-width: 0;
+  height: 100vh;
   padding: 30px;
   display: flex;
   flex-direction: column;
@@ -15,6 +52,8 @@ body {
   max-width: 1700px;
   margin: auto auto 0;
   margin-top: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 .brand,
 header {
@@ -49,7 +88,8 @@ h1 {
 .ant-layout-sider-children {
   display: flex;
   flex-direction: column;
-  min-height: 100vh;
+  height: 100vh;
+  min-height: 0;
 }
 .sidebar-footer {
   margin-top: auto;

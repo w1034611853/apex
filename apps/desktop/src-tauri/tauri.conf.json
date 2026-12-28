@@ -10,7 +10,16 @@
   },
   "app": {
     "macOSPrivateApi": true,
-    "windows": [{ "title": "Apex Replay", "width": 1360, "height": 900 }],
+    "windows": [
+      {
+        "title": "Apex Replay",
+        "width": 1360,
+        "height": 900,
+        "decorations": true,
+        "theme": "Dark",
+        "backgroundColor": "#0b0e14"
+      }
+    ],
     "security": {
       "csp": "img-src 'self' data: blob: http://apexmedia.localhost https://apexmedia.localhost apexmedia:",
       "assetProtocol": { "enable": true, "scope": [] }
