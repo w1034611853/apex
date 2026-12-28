@@ -31,10 +31,12 @@ pub struct BatchImportRequest {
 impl BatchImportRequest {
     fn prepare(mut self) -> Result<Self> {
         ensure!(!self.folder_path.as_os_str().is_empty(), "请选择录像文件夹");
-        self.folder_path = self
-            .folder_path
-            .canonicalize()
-            .context("无法访问录像文件夹")?;
+        self.folder_path = apex_pipeline::strip_windows_verbatim_prefix(
+            &self
+                .folder_path
+                .canonicalize()
+                .context("无法访问录像文件夹")?,
+        );
         ensure!(self.folder_path.is_dir(), "录像路径不是文件夹");
         self.account_override = self
             .account_override
@@ -289,7 +291,11 @@ mod tests {
         store.save(&Review {
             game: Match {
                 id: "existing".into(),
-                video_path: Some(first.canonicalize()?.display().to_string()),
+                video_path: Some(
+                    apex_pipeline::strip_windows_verbatim_prefix(&first.canonicalize()?)
+                        .display()
+                        .to_string(),
+                ),
                 ..Default::default()
             },
             ..Default::default()

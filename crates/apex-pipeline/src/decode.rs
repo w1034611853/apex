@@ -36,7 +36,8 @@ impl Reader {
             MFCreateAttributes(&mut a, 1)?;
             let a = a.context("reader attributes")?;
             a.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
-            let r = MFCreateSourceReaderFromURL(&HSTRING::from(path), &a)?;
+            let path = crate::strip_windows_verbatim_prefix(path);
+            let r = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_path()), &a)?;
             r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
             r.SetStreamSelection(VIDEO, true)?;
             let t = MFCreateMediaType()?;

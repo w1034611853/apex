@@ -6,6 +6,7 @@ pub enum AspectMode {
     #[default]
     Auto,
     Native,
+    Native21x9,
     Stretch4x3,
     Stretch16x10,
 }
@@ -23,7 +24,7 @@ impl FrameGeometry {
         let logical_aspect = match aspect_mode {
             AspectMode::Stretch4x3 => 4.0 / 3.0,
             AspectMode::Stretch16x10 => 16.0 / 10.0,
-            AspectMode::Auto | AspectMode::Native => 0.0,
+            AspectMode::Auto | AspectMode::Native | AspectMode::Native21x9 => 0.0,
         };
         let horizontal_stretch_factor = if frame_width == 0 || frame_height == 0 {
             1.0
@@ -303,6 +304,7 @@ mod tests {
         for (mode, name) in [
             (AspectMode::Auto, "auto"),
             (AspectMode::Native, "native"),
+            (AspectMode::Native21x9, "native21x9"),
             (AspectMode::Stretch4x3, "stretch4x3"),
             (AspectMode::Stretch16x10, "stretch16x10"),
         ] {
@@ -317,10 +319,12 @@ mod tests {
     #[test]
     fn explicit_aspect_modes_compute_stretch() {
         for (width, height) in [(1920, 1080), (2560, 1440), (3840, 2160)] {
-            assert_eq!(
-                FrameGeometry::new(width, height, AspectMode::Native).horizontal_stretch_factor,
-                1.0
-            );
+            for mode in [AspectMode::Native, AspectMode::Native21x9] {
+                assert_eq!(
+                    FrameGeometry::new(width, height, mode).horizontal_stretch_factor,
+                    1.0
+                );
+            }
             assert!(
                 (FrameGeometry::new(width, height, AspectMode::Stretch4x3)
                     .horizontal_stretch_factor

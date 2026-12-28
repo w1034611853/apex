@@ -1,4 +1,11 @@
-import { useState, useEffect, useRef, ReactNode } from "react";
+import {
+  useState,
+  useEffect,
+  useRef,
+  ReactNode,
+  Dispatch,
+  SetStateAction,
+} from "react";
 import { createRoot } from "react-dom/client";
 import {
   Badge,
@@ -40,6 +47,7 @@ import {
   ShieldCheck,
   ChevronsUp,
   RefreshCw,
+  Settings as SettingsIcon,
 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
@@ -65,8 +73,14 @@ import {
   Actor,
 } from "./data";
 import BatchImportCard from "./BatchImportCard";
+import SettingsPage from "./SettingsPage";
 import UpdateModal from "./UpdateModal";
 import { useUpdater } from "./updater";
+import {
+  DEFAULT_PREFERENCES,
+  Preferences,
+  readAutoStartWatch,
+} from "./settings";
 import "./style.css";
 const options = (values: string[]) =>
   values.map((value) => ({ value, label: value }));
@@ -75,7 +89,7 @@ const clock = (ms: number) =>
   [Math.floor(ms / 60000), Math.floor(ms / 1000) % 60]
     .map((n) => String(n).padStart(2, "0"))
     .join(":");
-const pages = ["战绩总览", "战术复盘工作台", "多局热力图", "导入与状态"];
+const pages = ["战绩总览", "战术复盘工作台", "多局热力图", "导入与状态", "设置"];
 const ALL_ACCOUNTS = "__all_accounts__";
 const ACCOUNT_PREFERENCE = "apex-replay.selected-account";
 const accountLabel = (name: string) => name || "未归类账号";
@@ -683,14 +697,6 @@ const phases = {
   recording: "录制中",
   stopping: "正在保存",
 };
-type AspectMode = "auto" | "native" | "stretch4x3" | "stretch16x10";
-type Preferences = {
-  microphone?: boolean;
-  output_dir: string;
-  auto_analyze: boolean;
-  overlay_enabled: boolean;
-  aspect_mode: AspectMode;
-};
 type LiveStatus = {
   actual_fps?: number;
   rank_tier?: string | null;
@@ -751,10 +757,18 @@ function RecorderPanel({
   visible,
   refresh,
   onRecordingChange,
+  settings,
+  loaded,
+  save,
+  configure,
 }: {
   visible: boolean;
   refresh: (id?: string, savedAccount?: string) => void;
   onRecordingChange: (recording: boolean) => void;
+  settings: Preferences;
+  loaded: boolean;
+  save: (next: Preferences) => void;
+  configure: Dispatch<SetStateAction<Preferences>>;
 }) {
   const [s, set] = useState<LiveStatus>({
     state: "idle",
@@ -767,29 +781,6 @@ function RecorderPanel({
     bookmark_count: 0,
     analysis: "",
   });
-  const [settings, configure] = useState<Preferences>({
-    output_dir: "",
-    auto_analyze: true,
-    overlay_enabled: true,
-    aspect_mode: "auto",
-  });
-  const [loaded, markLoaded] = useState(!desktop);
-  useEffect(() => {
-    if (desktop)
-      invoke<Preferences>("get_preferences")
-        .then(configure)
-        .catch(fail)
-        .finally(() => markLoaded(true));
-  }, []);
-  function save(next: Preferences) {
-    configure(next);
-    if (desktop)
-      invoke("save_recording_preferences", {
-        outputDir: next.output_dir,
-        autoAnalyze: next.auto_analyze,
-        aspectMode: next.aspect_mode,
-      }).catch(fail);
-  }
   const [label, edit] = useState(""),
     [busy, lock] = useState(false);
   const active = s.state !== "idle",
@@ -997,13 +988,11 @@ function RecorderPanel({
             value={settings.aspect_mode}
             onChange={(aspect_mode) => save({ ...settings, aspect_mode })}
             options={[
-              { value: "auto", label: "自动检测 (推荐)" },
-              {
-                value: "native",
-                label: "原生比例 (16:9 · 16:10 · 21:9)",
-              },
-              { value: "stretch4x3", label: "4:3 全屏拉伸" },
-              { value: "stretch16x10", label: "16:10 全屏拉伸" },
+              { value: "auto", label: "自动检测（推荐）" },
+              { value: "native", label: "原生 16:9" },
+              { value: "stretch4x3", label: "4:3 拉伸" },
+              { value: "stretch16x10", label: "16:10 拉伸" },
+              { value: "native21x9", label: "21:9" },
             ]}
           />
         </Space>
@@ -1640,7 +1629,10 @@ function App() {
     [recording, setRecording] = useState(false),
     [revision, setRevision] = useState(0),
     [id, choose] = useState(""),
-    [r, show] = useState<Review>();
+    [r, show] = useState<Review>(),
+    [settings, configure] = useState<Preferences>(DEFAULT_PREFERENCES),
+    [preferencesLoaded, markPreferencesLoaded] = useState(!desktop);
+  const autoWatchAttempted = useRef(false);
   const updater = useUpdater(recording);
   const accountName = account === ALL_ACCOUNTS ? null : account;
   function openUpdates(runCheck = false) {
@@ -1655,6 +1647,38 @@ function App() {
     localStorage.setItem(ACCOUNT_PREFERENCE, next);
     setAccount(next);
   }
+  function savePreferences(next: Preferences) {
+    configure(next);
+    if (desktop)
+      invoke("save_recording_preferences", {
+        outputDir: next.output_dir,
+        autoAnalyze: next.auto_analyze,
+        aspectMode: next.aspect_mode,
+      }).catch(fail);
+  }
+  useEffect(() => {
+    if (desktop)
+      invoke<Preferences>("get_preferences")
+        .then(configure)
+        .catch(fail)
+        .finally(() => markPreferencesLoaded(true));
+  }, []);
+  useEffect(() => {
+    if (
+      !desktop ||
+      !preferencesLoaded ||
+      autoWatchAttempted.current ||
+      !readAutoStartWatch()
+    )
+      return;
+    autoWatchAttempted.current = true;
+    void invoke<LiveStatus>("get_recorder_status", { passive: true })
+      .then(async (status) => {
+        if (status.state === "idle")
+          await invoke("start_auto_watch", { settings });
+      })
+      .catch((error) => message.error(`自动开启游戏监控失败：${String(error)}`));
+  }, [preferencesLoaded]);
   async function loadRows(name: string | null) {
     const [data, summary] = await Promise.all([
       list(name),
@@ -1759,11 +1783,13 @@ function App() {
           mode="inline"
           selectedKeys={[page]}
           onClick={(e) => go(e.key)}
-          items={[Activity, Target, MapPinned, FolderInput].map((Icon, i) => ({
-            key: String(i),
-            icon: <Icon size={18} />,
-            label: pages[i],
-          }))}
+          items={[Activity, Target, MapPinned, FolderInput, SettingsIcon].map(
+            (Icon, i) => ({
+              key: String(i),
+              icon: <Icon size={18} />,
+              label: pages[i],
+            }),
+          )}
         />
         <div className="sidebar-footer">
           {updater.state.update && (
@@ -1779,7 +1805,10 @@ function App() {
       <Layout.Content>
         <header>
           <div>
-            <small>APEX REPLAY　 /　 0{+page + 1}</small>
+            <small>
+              APEX REPLAY　 /　 0{+page + 1}
+              {page === "4" ? " / 系统设置" : ""}
+            </small>
             <h1>{pages[+page]}</h1>
           </div>
           <Space wrap>
@@ -1838,6 +1867,10 @@ function App() {
             void refresh(ready, false, savedAccount)
           }
           onRecordingChange={setRecording}
+          settings={settings}
+          loaded={preferencesLoaded}
+          save={savePreferences}
+          configure={configure}
         />
         {page === "3" ? (
           <>
@@ -1850,6 +1883,16 @@ function App() {
               checkingUpdates={updater.state.phase === "checking"}
             />
           </>
+        ) : page === "4" ? (
+          <SettingsPage
+            settings={settings}
+            loaded={preferencesLoaded}
+            save={savePreferences}
+            configure={configure}
+            version={updater.state.currentVersion}
+            checkUpdates={() => openUpdates(true)}
+            checkingUpdates={updater.state.phase === "checking"}
+          />
         ) : !rows.length ? (
           <Empty description="当前账号暂无对局">
             <Button type="primary" onClick={() => go("3")}>

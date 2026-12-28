@@ -13,8 +13,8 @@ import {
 } from "antd";
 import { invoke } from "@tauri-apps/api/core";
 import { desktop } from "./data";
+import { AspectMode } from "./settings";
 
-type AspectMode = "auto" | "native" | "stretch4x3" | "stretch16x10";
 type BatchImportStatus = {
   running: boolean;
   cancelled: boolean;

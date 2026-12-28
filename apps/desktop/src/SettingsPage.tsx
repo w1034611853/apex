@@ -1,0 +1,261 @@
+import { Dispatch, SetStateAction, useEffect, useState } from "react";
+import {
+  Button,
+  Card,
+  Input,
+  Select,
+  Space,
+  Switch,
+  Tag,
+  Typography,
+  message,
+} from "antd";
+import { invoke } from "@tauri-apps/api/core";
+import { isEnabled } from "@tauri-apps/plugin-autostart";
+import { desktop } from "./data";
+import {
+  AspectMode,
+  Preferences,
+  persistAutoStartWatch,
+  readAutoStartWatch,
+  setAutostartEnabled,
+} from "./settings";
+import { RELEASES_URL } from "./updater";
+
+const aspectOptions: { value: AspectMode; label: string }[] = [
+  { value: "auto", label: "自动检测（推荐）" },
+  { value: "native", label: "原生 16:9" },
+  { value: "stretch4x3", label: "4:3 拉伸" },
+  { value: "stretch16x10", label: "16:10 拉伸" },
+  { value: "native21x9", label: "21:9" },
+];
+
+export default function SettingsPage({
+  settings,
+  loaded,
+  save,
+  configure,
+  version,
+  checkUpdates,
+  checkingUpdates,
+}: {
+  settings: Preferences;
+  loaded: boolean;
+  save: (next: Preferences) => void;
+  configure: Dispatch<SetStateAction<Preferences>>;
+  version: string;
+  checkUpdates: () => void;
+  checkingUpdates: boolean;
+}) {
+  const [autostart, setAutostart] = useState(false);
+  const [autostartLoaded, setAutostartLoaded] = useState(false);
+  const [autostartBusy, setAutostartBusy] = useState(false);
+  const [autoStartWatch, setAutoStartWatch] = useState(readAutoStartWatch);
+
+  useEffect(() => {
+    let live = true;
+    if (!desktop) {
+      setAutostartLoaded(true);
+      return;
+    }
+    isEnabled()
+      .then((enabled) => {
+        if (live) setAutostart(enabled);
+      })
+      .catch((error) => message.error(`读取开机自启动状态失败：${String(error)}`))
+      .finally(() => {
+        if (live) setAutostartLoaded(true);
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  async function toggleAutostart(enabled: boolean) {
+    if (!desktop) {
+      message.warning("开机自启动仅在桌面应用中可用");
+      return;
+    }
+    setAutostartBusy(true);
+    try {
+      await setAutostartEnabled(enabled);
+      setAutostart(enabled);
+      message.success(enabled ? "已开启开机自启动" : "已关闭开机自启动");
+    } catch (error) {
+      message.error(`设置开机自启动失败：${String(error)}`);
+    } finally {
+      setAutostartBusy(false);
+    }
+  }
+
+  function toggleAutoStartWatch(enabled: boolean) {
+    try {
+      persistAutoStartWatch(enabled);
+      setAutoStartWatch(enabled);
+    } catch (error) {
+      message.error(`保存启动偏好失败：${String(error)}`);
+    }
+  }
+
+  function toggleOverlay(enabled: boolean) {
+    const apply = () =>
+      configure((current) => ({ ...current, overlay_enabled: enabled }));
+    if (desktop) {
+      invoke("set_overlay_enabled", { enabled })
+        .then(apply)
+        .catch((error) => message.error(String(error)));
+    } else {
+      apply();
+    }
+  }
+
+  return (
+    <div className="settings-page">
+      <Card title="启动与后台行为">
+        <div className="settings-list">
+          <div className="settings-row">
+            <div>
+              <Typography.Text strong>开机自启动</Typography.Text>
+              <Typography.Text type="secondary" className="settings-description">
+                登录 Windows 后自动启动 Apex Replay。
+              </Typography.Text>
+            </div>
+            <Switch
+              aria-label="开机自启动"
+              checked={autostart}
+              loading={autostartBusy || !autostartLoaded}
+              onChange={(enabled) => void toggleAutostart(enabled)}
+            />
+          </div>
+          <div className="settings-row">
+            <div>
+              <Typography.Text strong>启动后自动开启游戏监控</Typography.Text>
+              <Typography.Text type="secondary" className="settings-description">
+                下次启动桌面应用时自动监控 Apex；已有监控或录制任务时不会重复启动。
+              </Typography.Text>
+            </div>
+            <Switch
+              aria-label="启动后自动开启游戏监控"
+              checked={autoStartWatch}
+              onChange={toggleAutoStartWatch}
+            />
+          </div>
+        </div>
+      </Card>
+
+      <Card title="录制与画面设置">
+        <Space direction="vertical" size="large" className="settings-section">
+          <div>
+            <Typography.Text strong>录像输出目录</Typography.Text>
+            <Space.Compact block className="settings-directory">
+              <Input
+                aria-label="录像输出目录"
+                disabled={!loaded}
+                placeholder="默认应用录制目录"
+                value={settings.output_dir}
+                onChange={(event) =>
+                  configure((current) => ({
+                    ...current,
+                    output_dir: event.target.value,
+                  }))
+                }
+                onBlur={() =>
+                  save({ ...settings, output_dir: settings.output_dir.trim() })
+                }
+              />
+              <Button
+                disabled={!desktop || !loaded}
+                onClick={() =>
+                  invoke<string | null>("pick_folder", {
+                    initialDir: settings.output_dir,
+                  })
+                    .then((path) => {
+                      if (path) save({ ...settings, output_dir: path });
+                    })
+                    .catch((error) => message.error(String(error)))
+                }
+              >
+                选择目录
+              </Button>
+              <Button
+                disabled={!desktop || !loaded}
+                onClick={() =>
+                  invoke("open_folder", { path: settings.output_dir }).catch(
+                    (error) => message.error(String(error)),
+                  )
+                }
+              >
+                打开目录
+              </Button>
+            </Space.Compact>
+          </div>
+          <div className="settings-row">
+            <div>
+              <Typography.Text strong>画面比例 / 拉伸屏模式</Typography.Text>
+              <Typography.Text type="secondary" className="settings-description">
+                与导入和实时监控共用同一画面识别配置。
+              </Typography.Text>
+            </div>
+            <Select
+              aria-label="设置画面比例 / 拉伸屏模式"
+              className="settings-aspect"
+              disabled={!loaded}
+              value={settings.aspect_mode}
+              onChange={(aspect_mode) => save({ ...settings, aspect_mode })}
+              options={aspectOptions}
+            />
+          </div>
+          <div className="settings-row">
+            <div>
+              <Typography.Text strong>混入麦克风</Typography.Text>
+              <Typography.Text type="secondary" className="settings-description">
+                录制时将麦克风与游戏声音混入同一条音轨。
+              </Typography.Text>
+            </div>
+            <Switch
+              aria-label="设置混入麦克风"
+              disabled={!loaded}
+              checked={settings.microphone ?? false}
+              onChange={(microphone) =>
+                configure((current) => ({ ...current, microphone }))
+              }
+            />
+          </div>
+          <div className="settings-row">
+            <div>
+              <Typography.Text strong>桌面悬浮提示（零注入穿透）</Typography.Text>
+              <Typography.Text type="secondary" className="settings-description">
+                在桌面显示录制和战绩提示，不读取游戏内存，也不拦截鼠标操作。
+              </Typography.Text>
+            </div>
+            <Switch
+              aria-label="设置桌面悬浮提示"
+              disabled={!loaded}
+              checked={settings.overlay_enabled}
+              onChange={toggleOverlay}
+            />
+          </div>
+        </Space>
+      </Card>
+
+      <Card title="版本与在线更新">
+        <div className="settings-row">
+          <Space wrap>
+            <Tag color="cyan">当前版本 v{version}</Tag>
+            <Typography.Text type="secondary">
+              从 GitHub Releases 获取签名更新。
+            </Typography.Text>
+          </Space>
+          <Space wrap>
+            <Button loading={checkingUpdates} onClick={checkUpdates}>
+              检查更新
+            </Button>
+            <Button href={RELEASES_URL} target="_blank" rel="noreferrer">
+              GitHub Releases
+            </Button>
+          </Space>
+        </div>
+      </Card>
+    </div>
+  );
+}

@@ -206,7 +206,7 @@ async fn analyze_match(app: AppHandle, req: Request) -> Result<String> {
                 ..Default::default()
             };
             let (w, h) = image::image_dimensions(&req.map)?;
-            let input = req.input.canonicalize()?;
+            let input = apex_pipeline::strip_windows_verbatim_prefix(&req.input.canonicalize()?);
             let mut r = apex_pipeline::analyze(
                 &mut Store::open(":memory:")?,
                 game,
@@ -314,7 +314,12 @@ async fn simulate_live_video(
 fn main() {
     let builder = tauri::Builder::default().plugin(tauri_plugin_process::init());
     #[cfg(desktop)]
-    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    let builder = builder
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ));
     builder
         .register_asynchronous_uri_scheme_protocol("apexmedia", |ctx, request, responder| {
             let scope = ctx.app_handle().asset_protocol_scope();

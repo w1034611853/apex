@@ -253,7 +253,8 @@ impl MfMp4Writer {
                 mgr.ResetDevice(&gpu.as_raw().GetDevice()?, token)?;
                 attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &mgr)?;
             }
-            let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path), None, &attrs)?;
+            let path = apex_pipeline::strip_windows_verbatim_prefix(path);
+            let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_path()), None, &attrs)?;
             let video_type = |sub, (w, h): (u32, u32)| -> Result<IMFMediaType> {
                 let t = media(MFMediaType_Video, sub)?;
                 t.SetUINT64(&MF_MT_FRAME_SIZE, (w as u64) << 32 | h as u64)?;

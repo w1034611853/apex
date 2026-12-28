@@ -1844,7 +1844,10 @@ impl LiveMatchAnalyzer {
                     }
                     let _ = enqueue(&ocr_tx, (t, img, post, frozen, geometry), replay);
                 } else if center_player
-                    && matches!(aspect_mode, AspectMode::Auto | AspectMode::Native)
+                    && matches!(
+                        aspect_mode,
+                        AspectMode::Auto | AspectMode::Native | AspectMode::Native21x9
+                    )
                     && votes.confirmed().unwrap_or(1.) == 1.
                     && let Some(shape) = apex_vision::digit_template::player_card(&img)
                     && !data.lock().unwrap().named_player
