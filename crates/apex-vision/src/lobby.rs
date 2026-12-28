@@ -84,26 +84,18 @@ pub fn parse_lobby_rank_text(text: &str) -> Option<LobbyRank> {
         })
 }
 
-pub fn read_lobby_rank(
-    img: &RgbImage,
-    geometry: FrameGeometry,
-    ocr: &dyn OcrBackend,
-) -> Option<LobbyRank> {
-    let (x, y, width, height) = layout::bounds_anchored(
+pub fn rank_panel_roi(geometry: FrameGeometry) -> Option<(u32, u32, u32, u32)> {
+    layout::bounds_anchored(
         geometry.frame_width,
         geometry.frame_height,
         RANK_PANEL,
         layout::Anchor::TopLeft,
         geometry.horizontal_stretch_factor,
-    )?;
-    let (pixels, width, height) = unstretch_roi_rgb(
-        img.as_raw(),
-        img.width(),
-        (x, y, width, height),
-        geometry.horizontal_stretch_factor,
-    );
-    let panel = RgbImage::from_raw(width, height, pixels)?;
-    let mut boxes = ocr.recognize_layout(&panel, OcrLayout::LobbyPanel).ok()?;
+    )
+}
+
+pub fn read_lobby_rank_panel(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<LobbyRank> {
+    let mut boxes = ocr.recognize_layout(img, OcrLayout::LobbyPanel).ok()?;
     boxes.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
     let text = boxes
         .into_iter()
@@ -111,6 +103,22 @@ pub fn read_lobby_rank(
         .collect::<Vec<_>>()
         .join("\n");
     parse_lobby_rank_text(&text)
+}
+
+pub fn read_lobby_rank(
+    img: &RgbImage,
+    geometry: FrameGeometry,
+    ocr: &dyn OcrBackend,
+) -> Option<LobbyRank> {
+    let (x, y, width, height) = rank_panel_roi(geometry)?;
+    let (pixels, width, height) = unstretch_roi_rgb(
+        img.as_raw(),
+        img.width(),
+        (x, y, width, height),
+        geometry.horizontal_stretch_factor,
+    );
+    let panel = RgbImage::from_raw(width, height, pixels)?;
+    read_lobby_rank_panel(&panel, ocr)
 }
 
 #[derive(Default)]

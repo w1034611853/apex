@@ -15,6 +15,9 @@ pub struct CaptureTarget {
     /// A window title to capture instead of a whole monitor. Matched case-insensitively
     /// ([`pick_window`]); `None` captures the monitor.
     pub window: Option<String>,
+    /// A previously verified window handle. Automatic Apex capture pins this instead of
+    /// selecting another window with the same title when the capture session opens.
+    pub window_id: Option<isize>,
 }
 
 impl CaptureTarget {
@@ -29,6 +32,7 @@ impl CaptureTarget {
         Self {
             monitor,
             window: (!window.is_empty()).then(|| window.to_string()),
+            window_id: None,
         }
     }
 }
@@ -270,7 +274,46 @@ mod tests {
 }
 
 #[cfg(any(windows, test))]
-pub(crate) fn apex_pid<'a>(list: &str, windows: &'a [(u32, String)]) -> Option<(u32, &'a str)> {
+const MAX_SOURCE_DIMENSION: u32 = 16_384;
+#[cfg(any(windows, test))]
+const MAX_SOURCE_PIXELS: u64 = 33_177_600;
+#[cfg(any(windows, test))]
+const MAX_SAMPLE_PIXELS: u64 = 2_073_600;
+
+#[cfg(any(windows, test))]
+fn valid_source_size(width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 || width > MAX_SOURCE_DIMENSION || height > MAX_SOURCE_DIMENSION {
+        return false;
+    }
+    let (w, h) = (u64::from(width), u64::from(height));
+    w >= h && w <= h.saturating_mul(4) && w.saturating_mul(h) <= MAX_SOURCE_PIXELS
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApexWindow {
+    pub pid: u32,
+    pub hwnd: isize,
+    pub width: u32,
+    pub height: u32,
+    pub minimized: bool,
+}
+
+#[cfg(any(windows, test))]
+impl ApexWindow {
+    pub(crate) fn is_capturable(&self) -> bool {
+        self.pid != 0
+            && self.hwnd != 0
+            && !self.minimized
+            && self.width >= 640
+            && self.height >= 360
+            && valid_source_size(self.width, self.height)
+    }
+}
+
+/// Select only a window owned by an Apex executable, preferring the largest valid client area.
+#[cfg(any(windows, test))]
+pub(crate) fn apex_pid<'a>(list: &str, windows: &'a [ApexWindow]) -> Option<&'a ApexWindow> {
     let owners = list
         .lines()
         .filter_map(|line| {
@@ -285,27 +328,157 @@ pub(crate) fn apex_pid<'a>(list: &str, windows: &'a [(u32, String)]) -> Option<(
             fields.next()?.parse::<u32>().ok()
         })
         .collect::<Vec<_>>();
-    let mut visible = windows.iter().filter(|(pid, _)| *pid != 0);
-    visible
-        .clone()
-        .find(|(pid, _)| owners.contains(pid))
-        .or_else(|| visible.find(|(_, title)| title.eq_ignore_ascii_case("Apex Legends")))
-        .map(|(pid, title)| (*pid, title.as_str()))
+    windows
+        .iter()
+        .filter(|window| owners.contains(&window.pid) && window.is_capturable())
+        .max_by_key(|window| u64::from(window.width) * u64::from(window.height))
 }
 
-#[test]
-fn apex_matches_process_before_exact_title() {
-    let windows = [
-        (0, "Apex Legends".into()),
-        (2, "APEX legends".into()),
-        (3, "Game".into()),
-    ];
-    for alias in ["R5APEX_DX12.EXE", "r5apex.exe", "R5APEX", "r5apex_dx12"] {
-        assert_eq!(
-            apex_pid(&format!(r#""{alias}","3","Console""#), &windows),
-            Some((3, "Game"))
-        );
+/// Require three unchanged polls before automatic capture starts.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub struct ApexTargetStability {
+    candidate: Option<ApexWindow>,
+    polls: u8,
+}
+
+#[cfg(any(windows, test))]
+impl ApexTargetStability {
+    pub fn observe(&mut self, window: Option<ApexWindow>) -> Option<ApexWindow> {
+        let Some(window) = window.filter(ApexWindow::is_capturable) else {
+            self.candidate = None;
+            self.polls = 0;
+            return None;
+        };
+        if self.candidate.is_some_and(|previous| {
+            (previous.pid, previous.hwnd, previous.width, previous.height)
+                == (window.pid, window.hwnd, window.width, window.height)
+        }) {
+            self.polls = self.polls.saturating_add(1);
+        } else {
+            self.candidate = Some(window);
+            self.polls = 1;
+        }
+        (self.polls >= 3).then_some(window)
     }
-    assert_eq!(apex_pid("", &windows), Some((2, "APEX legends")));
-    assert_eq!(apex_pid("", &[(4, "Apex Legends - browser".into())]), None);
+}
+
+/// Bound scene sampling before allocating a staging texture or output buffer.
+#[cfg(any(windows, test))]
+pub(crate) fn scene_sample_size(width: u32, height: u32) -> Option<(usize, usize)> {
+    if !valid_source_size(width, height) {
+        return None;
+    }
+    let (sw, sh) = (u64::from(width), u64::from(height));
+    let aspect_width = 360u64.checked_mul(sw)?.checked_add(sh - 1)? / sh;
+    let w = sw.clamp(640, 1440).max(aspect_width);
+    let h = (sh.checked_mul(w)? / sw).max(1);
+    let pixels = w.checked_mul(h)?;
+    if w > 1440 || h > 1440 || pixels > MAX_SAMPLE_PIXELS {
+        return None;
+    }
+    Some((usize::try_from(w).ok()?, usize::try_from(h).ok()?))
+}
+
+#[cfg(test)]
+mod apex_tests {
+    use super::*;
+
+    fn window(pid: u32, hwnd: isize, width: u32, height: u32) -> ApexWindow {
+        ApexWindow {
+            pid,
+            hwnd,
+            width,
+            height,
+            minimized: false,
+        }
+    }
+
+    #[test]
+    fn automatic_attach_requires_a_whitelisted_process() {
+        let windows = [window(2, 20, 1920, 1080), window(3, 30, 1920, 1080)];
+        for alias in ["R5APEX_DX12.EXE", "r5apex.exe", "R5APEX", "r5apex_dx12"] {
+            assert_eq!(
+                apex_pid(&format!(r#""{alias}","3","Console""#), &windows),
+                Some(&windows[1])
+            );
+        }
+        assert_eq!(apex_pid("", &windows), None);
+        assert_eq!(apex_pid(r#""browser.exe","2","Console""#, &windows), None);
+    }
+
+    #[test]
+    fn automatic_attach_rejects_transition_windows_and_supports_common_aspects() {
+        let mut minimized = window(3, 30, 1920, 1080);
+        minimized.minimized = true;
+        let list = r#""r5apex_dx12.exe","3","Console""#;
+        for invalid in [
+            window(3, 30, 639, 360),
+            window(3, 30, 640, 359),
+            window(3, 30, 0, 0),
+            window(3, 30, 1920, 1),
+            minimized,
+        ] {
+            assert_eq!(apex_pid(list, &[invalid]), None);
+        }
+        for valid in [
+            window(3, 30, 1280, 720),
+            window(3, 30, 1920, 1080),
+            window(3, 30, 2560, 1440),
+            window(3, 30, 1920, 1440),
+            window(3, 30, 1920, 1200),
+            window(3, 30, 3440, 1440),
+        ] {
+            assert_eq!(apex_pid(list, &[valid]), Some(&valid));
+        }
+    }
+
+    #[test]
+    fn automatic_attach_prefers_the_largest_valid_window() {
+        let list = r#""r5apex.exe","3","Console""#;
+        let windows = [window(3, 30, 640, 360), window(3, 31, 2560, 1440)];
+        assert_eq!(apex_pid(list, &windows), Some(&windows[1]));
+    }
+
+    #[test]
+    fn attach_waits_for_three_identical_polls_and_resets_on_changes() {
+        let target = window(3, 30, 1920, 1080);
+        let mut stability = ApexTargetStability::default();
+        assert_eq!(stability.observe(Some(target)), None);
+        assert_eq!(stability.observe(Some(target)), None);
+        assert_eq!(stability.observe(Some(target)), Some(target));
+
+        let resized = window(3, 30, 2560, 1440);
+        assert_eq!(stability.observe(Some(resized)), None);
+        assert_eq!(stability.observe(Some(resized)), None);
+        assert_eq!(stability.observe(Some(target)), None);
+        assert_eq!(stability.observe(None), None);
+        assert_eq!(stability.observe(Some(target)), None);
+        assert_eq!(stability.observe(Some(target)), None);
+        assert_eq!(stability.observe(Some(target)), Some(target));
+
+        assert_eq!(stability.observe(Some(window(4, 30, 1920, 1080))), None);
+        assert_eq!(stability.observe(Some(window(3, 31, 1920, 1080))), None);
+    }
+
+    #[test]
+    fn scene_sampling_bounds_dimensions_ratio_and_allocation() {
+        for (width, height) in [
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1440),
+            (1920, 1440),
+            (1920, 1200),
+            (3440, 1440),
+            (3840, 2160),
+        ] {
+            let (w, h) = scene_sample_size(width, height).unwrap();
+            assert!(w <= 1440 && h <= 1440 && w * h <= 2_073_600);
+            assert!(w.checked_mul(h).and_then(|n| n.checked_mul(3)).is_some());
+        }
+        for invalid in [(0, 1080), (1920, 0), (1920, 1), (1080, 1920), (u32::MAX, 1)] {
+            assert_eq!(scene_sample_size(invalid.0, invalid.1), None);
+        }
+        assert_eq!(scene_sample_size(7680, 4320), Some((1440, 810)));
+    }
 }

@@ -21,6 +21,7 @@ struct RankedTail {
 struct LobbyTail {
     frames: SyncSender<(i64, ReadFrame)>,
     active: bool,
+    stable_scenes: u8,
     next: u64,
 }
 
@@ -65,12 +66,20 @@ impl NativeSink {
         *self.lobby.borrow_mut() = Some(LobbyTail {
             frames,
             active: false,
+            stable_scenes: 0,
             next: 0,
         });
     }
-    pub(crate) fn lobby_scene(&self, active: bool) {
+    pub(crate) fn lobby_scene(&self, lobby_scene: bool) {
         if let Some(lobby) = self.lobby.borrow_mut().as_mut() {
-            lobby.active = active;
+            if lobby_scene {
+                lobby.stable_scenes = lobby.stable_scenes.saturating_add(1);
+                lobby.active = lobby.stable_scenes >= 2;
+            } else {
+                lobby.active = false;
+                lobby.stable_scenes = 0;
+                lobby.next = 0;
+            }
         }
     }
     pub(crate) fn ranked_watching(&self) -> bool {
@@ -217,7 +226,36 @@ impl LiveCapture {
         ))
     }
     pub fn pump(&mut self, timeout: Duration) -> Result<()> {
-        if let Some(frame) = self.video.next_frame(timeout)? {
+        let origin = self.origin;
+        let next_sample = self.next;
+        let next_slot = self.slot;
+        let interval = self.interval;
+        let sink = self.sink.clone();
+        let frame = self.video.next_frame_when(timeout, move |pts| {
+            let Some(origin) = origin else { return true };
+            let elapsed = pts.saturating_sub(origin);
+            let sample_due = pts >= next_sample;
+            if elapsed + interval / 2 < next_slot {
+                return sample_due;
+            }
+            if sink.active.borrow().is_some() {
+                return true;
+            }
+            let t = elapsed.as_millis() as u64;
+            let ranked_due = sink
+                .analysis
+                .borrow()
+                .ranked
+                .as_ref()
+                .is_some_and(|tail| t >= tail.next && t < tail.until);
+            let lobby_due = sink
+                .lobby
+                .borrow()
+                .as_ref()
+                .is_some_and(|tail| tail.active && t >= tail.next);
+            sample_due || ranked_due || lobby_due
+        })?;
+        if let Some(frame) = frame {
             // WGC and WASAPI use a process clock. The muxer starts a new
             // run-relative timeline each time capture is opened.
             let elapsed = frame
@@ -314,15 +352,28 @@ impl LiveCapture {
                     && t >= tail.next
                     && let Some(gpu) = frame.texture.clone()
                 {
-                    tail.next = t + 500;
                     let (w, h) = (frame.width, frame.height);
-                    let _ = tail.frames.try_send((
-                        t as i64,
-                        Box::new(move || {
-                            let bgra = crate::mf_writer::readback(&gpu, (w, h))?;
-                            crate::live_analyzer::from_bgra(w, h, &bgra)
-                        }),
-                    ));
+                    let geometry = self.sink.geometry.get(w, h, self.sink.aspect_mode);
+                    if let Some(region) = apex_vision::lobby::rank_panel_roi(geometry) {
+                        tail.next = t + 500;
+                        let _ = tail.frames.try_send((
+                            t as i64,
+                            Box::new(move || {
+                                let bgra = crate::mf_writer::readback_region(&gpu, region)?;
+                                let rgb =
+                                    crate::live_analyzer::from_bgra(region.2, region.3, &bgra)?;
+                                let (pixels, width, height) =
+                                    apex_vision::geometry::unstretch_roi_rgb(
+                                        rgb.as_raw(),
+                                        region.2,
+                                        (0, 0, region.2, region.3),
+                                        geometry.horizontal_stretch_factor,
+                                    );
+                                image::RgbImage::from_raw(width, height, pixels)
+                                    .context("invalid lobby rank panel")
+                            }),
+                        ));
+                    }
                 }
             }
         }

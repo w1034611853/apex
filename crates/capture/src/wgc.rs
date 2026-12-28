@@ -60,13 +60,13 @@
 
 use crate::platform::init_com;
 use crate::target::{
-    indexed_displays, ordered_monitors, pick_monitor, pick_window, CaptureTarget, DisplayInfo,
-    DisplayMode,
+    indexed_displays, ordered_monitors, pick_monitor, pick_window, scene_sample_size, ApexWindow,
+    CaptureTarget, DisplayInfo, DisplayMode,
 };
 use crate::wasapi::ApartmentOwner;
 use crate::watch::{
-    classify_frame, is_device_lost_code, FrameGeometry, Liveness, RetryBudget, RetryStep,
-    StallWatch, DEVICE_RETRIES, DEVICE_RETRY_INTERVAL,
+    classify_frame, is_device_lost_code, FrameGeometry, Liveness, ResizeDebounce, RetryBudget,
+    RetryStep, StallWatch, DEVICE_RETRIES, DEVICE_RETRY_INTERVAL,
 };
 use crate::{
     clock_base, take_or_wait, CaptureBackend, CaptureLost, Frame, FrameSignal, GpuTexture,
@@ -111,7 +111,8 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
+    EnumWindows, GetClientRect, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindow,
+    IsWindowVisible,
 };
 
 /// Buffers in the frame pool. A consumer that copies each frame out before asking for the next needs only a couple.
@@ -324,6 +325,7 @@ impl Handover {
 enum PolledFrame {
     Ready(Frame),
     Skipped,
+    NotDue,
 }
 
 #[test]
@@ -467,6 +469,8 @@ struct Session {
     capture: GraphicsCaptureSession,
     /// A resize the owner has not collected yet (see [`WgcCapture::next_frame`]).
     resized: Option<(u32, u32)>,
+    /// A new content size must remain unchanged briefly before replacing the pool.
+    resize: ResizeDebounce,
     /// Re-created when the frame size or format changes (resolution switch).
     staging: Option<Staging>,
     /// The capture's clock, and the frame pool's presentation times on it.
@@ -704,6 +708,67 @@ impl WgcCapture {
             }
         }
     }
+
+    /// Pull a frame, closing it before any GPU copy when the caller's schedule does not need it.
+    pub fn next_frame_when(
+        &mut self,
+        timeout: Duration,
+        accept: impl FnMut(Duration) -> bool,
+    ) -> Result<Option<Frame>> {
+        if !self.started {
+            bail!("WGC capture is not started");
+        }
+        if self.recovery.is_some() {
+            self.recover(timeout)?;
+            return Ok(None);
+        }
+        let session = self
+            .session
+            .as_mut()
+            .context("WGC capture has no session (already stopped)")?;
+        let mut copied = Duration::ZERO;
+        let mut accept = accept;
+        let taken = take_or_wait(
+            &mut || {
+                if session.is_closed() {
+                    return Err(CaptureLost::TargetClosed.into());
+                }
+                let before = Instant::now();
+                let polled = session.poll_frame(&mut accept);
+                copied += before.elapsed();
+                polled
+            },
+            &self.signal,
+            timeout,
+        );
+        self.size = session.size;
+        if let Some(resized) = session.resized.take() {
+            self.pending_size = Some(resized);
+        }
+        self.copying += copied;
+        let (frame, waited) = match taken {
+            Ok(taken) => taken,
+            Err(e) => {
+                self.absorb(e)?;
+                return Ok(None);
+            }
+        };
+        self.waiting += waited;
+        let now = Instant::now();
+        let liveness = match frame {
+            Some(_) => self.stall.frame(now),
+            None => self.stall.idle(now),
+        };
+        self.note_liveness(liveness);
+        match frame {
+            Some(PolledFrame::Ready(frame)) => Ok(Some(frame)),
+            Some(PolledFrame::Skipped) => {
+                self.handover_drops = self.handover_drops.saturating_add(1);
+                Ok(None)
+            }
+            Some(PolledFrame::NotDue) | None => Ok(None),
+        }
+    }
 }
 
 impl CaptureBackend for WgcCapture {
@@ -734,66 +799,7 @@ impl CaptureBackend for WgcCapture {
     /// arrived yet. A resize is not an error and not a frame: the call returns `Ok(None)` and the
     /// change is waiting in [`CaptureBackend::take_size_change`].
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<Frame>> {
-        if !self.started {
-            bail!("WGC capture is not started");
-        }
-        if self.recovery.is_some() {
-            self.recover(timeout)?;
-            return Ok(None);
-        }
-        let session = self
-            .session
-            .as_mut()
-            .context("WGC capture has no session (already stopped)")?;
-        let mut copied = Duration::ZERO;
-        // The pool is asked for a frame first, because a frame it already holds costs nothing to
-        // take; when it has none, the wait blocks until the pool's own `FrameArrived` handler
-        // says one is there. Nothing polls in between.
-        let taken = take_or_wait(
-            &mut || {
-                // Before the pool is asked: a closed item's pool answers "nothing" for ever, and
-                // that answer is the one this check exists to stop trusting. The item's `Closed`
-                // handler wakes the wait, so this is reached as soon as it fires.
-                if session.is_closed() {
-                    return Err(CaptureLost::TargetClosed.into());
-                }
-                let before = Instant::now();
-                let polled = session.poll_frame();
-                copied += before.elapsed();
-                polled
-            },
-            &self.signal,
-            timeout,
-        );
-        // Whatever the outcome, the session's geometry is what the backend reports from here, and a
-        // resize it found is the caller's to be told about.
-        self.size = session.size;
-        if let Some(resized) = session.resized.take() {
-            self.pending_size = Some(resized);
-        }
-        self.copying += copied;
-        let (frame, waited) = match taken {
-            Ok(taken) => taken,
-            Err(e) => {
-                self.absorb(e)?;
-                return Ok(None);
-            }
-        };
-        self.waiting += waited;
-        let now = Instant::now();
-        let liveness = match frame {
-            Some(_) => self.stall.frame(now),
-            None => self.stall.idle(now),
-        };
-        self.note_liveness(liveness);
-        match frame {
-            Some(PolledFrame::Ready(frame)) => Ok(Some(frame)),
-            Some(PolledFrame::Skipped) => {
-                self.handover_drops = self.handover_drops.saturating_add(1);
-                Ok(None)
-            }
-            None => Ok(None),
-        }
+        self.next_frame_when(timeout, |_| true)
     }
 
     fn take_handover_drops(&mut self) -> u64 {
@@ -968,6 +974,7 @@ impl Session {
             closed_token,
             capture,
             resized: None,
+            resize: ResizeDebounce::default(),
             staging: None,
             handover: None,
             clock: crate::CaptureClock::new(),
@@ -975,7 +982,11 @@ impl Session {
     }
 
     /// One poll of the frame pool. `Ok(None)` means nothing is available yet.
-    fn poll_frame(&mut self) -> Result<Option<PolledFrame>> {
+    fn poll_frame(&mut self, accept: impl FnOnce(Duration) -> bool) -> Result<Option<PolledFrame>> {
+        if let Some(size) = self.resize.ready(Instant::now()) {
+            self.recreate_pool(size)?;
+            return Ok(None);
+        }
         let frame = match self.pool.TryGetNextFrame() {
             Ok(frame) => frame,
             // `TryGetNextFrame` reports "no frames ready" as S_OK with a null frame, which this binding
@@ -997,19 +1008,25 @@ impl Session {
             .context("Direct3D11CaptureFrame::ContentSize")?;
         let texture = self.surface_size(&frame)?;
         match classify_frame((content.Width, content.Height), texture, self.size) {
-            FrameGeometry::Current => {}
+            FrameGeometry::Current => self.resize.clear(),
             FrameGeometry::Resized(to) => {
                 let from = self.size;
-                // Whether or not the rebuild works, this frame is a crop or a padding and is released.
-                let rebuilt = self.recreate_pool(to);
+                self.resize.observe(to, Instant::now());
+                // Whether or not the debounce has elapsed, this transitional frame is released.
+                let rebuilt = self
+                    .resize
+                    .ready(Instant::now())
+                    .map(|size| self.recreate_pool(size));
                 let closed = frame.Close();
-                rebuilt?;
+                if let Some(rebuilt) = rebuilt {
+                    rebuilt?;
+                    tracing::info!(
+                        from = ?from,
+                        to = ?to,
+                        "the captured content stayed at a new size; the frame pool was rebuilt"
+                    );
+                }
                 closed.context("closing a WGC frame of the old size")?;
-                tracing::info!(
-                    from = ?from,
-                    to = ?to,
-                    "the captured content changed size; the frame pool was rebuilt at the new size"
-                );
                 return Ok(None);
             }
             FrameGeometry::Stale | FrameGeometry::Empty => {
@@ -1032,6 +1049,12 @@ impl Session {
         let stamp = frame.SystemRelativeTime().ok().map(presentation_stamp);
         let wall = clock_base().elapsed();
         let pts = self.clock.at(stamp, wall);
+        if !accept(pts) {
+            frame
+                .Close()
+                .context("closing a WGC frame that is not due")?;
+            return Ok(Some(PolledFrame::NotDue));
+        }
 
         let staged = self.copy_out(&frame, pts);
         // Release the frame whether or not the copy worked, or the pool starves after BUFFER_COUNT frames.
@@ -1126,6 +1149,7 @@ impl Session {
         old.close();
         self.size = to;
         self.resized = Some(to);
+        self.resize.clear();
         Ok(())
     }
 
@@ -1513,10 +1537,36 @@ fn winrt_device(device: &ID3D11Device) -> Result<IDirect3DDevice> {
 /// been executed on Windows.
 fn create_capture_item(target: &CaptureTarget, pid: Option<u32>) -> Result<GraphicsCaptureItem> {
     if let Some(pid) = pid {
-        let (hwnd, _) = visible_windows()
-            .into_iter()
-            .find(|(hwnd, _)| window_pid(*hwnd) == pid)
-            .context("game window closed")?;
+        let handle = target
+            .window_id
+            .context("automatic target has no pinned HWND")?;
+        let hwnd = HWND(handle as _);
+        // SAFETY: these are read-only checks on the handle selected during the stability period.
+        unsafe {
+            anyhow::ensure!(
+                IsWindow(Some(hwnd)).as_bool()
+                    && IsWindowVisible(hwnd).as_bool()
+                    && window_pid(hwnd) == pid,
+                "pinned game window changed or closed"
+            );
+            let mut rect = RECT::default();
+            anyhow::ensure!(
+                GetClientRect(hwnd, &mut rect).is_ok(),
+                "game client area unavailable"
+            );
+            let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+            let window = ApexWindow {
+                pid,
+                hwnd: handle,
+                width: width.max(0) as u32,
+                height: height.max(0) as u32,
+                minimized: IsIconic(hwnd).as_bool(),
+            };
+            anyhow::ensure!(
+                window.is_capturable(),
+                "pinned game window is minimized or has an invalid size"
+            );
+        }
         return create_item_for_window(hwnd);
     }
     if let Some(title) = &target.window {
@@ -1698,6 +1748,45 @@ fn visible_windows() -> Vec<(HWND, String)> {
     windows
 }
 
+/// Visible top-level Apex process windows and their current client geometry.
+fn apex_windows() -> Vec<ApexWindow> {
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
+        // SAFETY: `data` is the `&mut Vec` passed below, alive for the whole call.
+        let out = unsafe { &mut *(data.0 as *mut Vec<ApexWindow>) };
+        // SAFETY: plain queries on a handle the OS just handed us.
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut rect = RECT::default();
+            if !GetClientRect(hwnd, &mut rect).is_ok() {
+                return BOOL(1);
+            }
+            let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+            if width <= 0 || height <= 0 {
+                return BOOL(1);
+            }
+            out.push(ApexWindow {
+                pid: window_pid(hwnd),
+                hwnd: hwnd.0 as isize,
+                width: width as u32,
+                height: height as u32,
+                minimized: IsIconic(hwnd).as_bool(),
+            });
+        }
+        BOOL(1)
+    }
+    let mut windows = Vec::new();
+    // SAFETY: the callback only pushes into `windows`, which outlives the synchronous call.
+    unsafe {
+        let _ = EnumWindows(
+            Some(collect),
+            LPARAM(&mut windows as *mut Vec<ApexWindow> as isize),
+        );
+    }
+    windows
+}
+
 /// `IGraphicsCaptureItemInterop::CreateForWindow`.
 fn create_item_for_window(hwnd: HWND) -> Result<GraphicsCaptureItem> {
     let interop: IGraphicsCaptureItemInterop =
@@ -1767,8 +1856,8 @@ fn window_pid(hwnd: HWND) -> u32 {
     pid
 }
 
-/// Query process metadata only. Match the PID again when WGC opens or recovers.
-pub fn apex_window() -> Result<Option<(CaptureTarget, u32)>> {
+/// Query process metadata only. Return an eligible window owned by a whitelisted Apex process.
+pub fn apex_window() -> Result<Option<ApexWindow>> {
     use std::os::windows::process::CommandExt;
     let list = std::env::var_os("SystemRoot")
         .map(std::path::PathBuf::from)
@@ -1782,14 +1871,8 @@ pub fn apex_window() -> Result<Option<(CaptureTarget, u32)>> {
         .filter(|output| output.status.success())
         .map(|output| output.stdout)
         .unwrap_or_default();
-    let windows = visible_windows()
-        .into_iter()
-        .map(|(hwnd, title)| (window_pid(hwnd), title))
-        .collect::<Vec<_>>();
-    Ok(
-        crate::target::apex_pid(&String::from_utf8_lossy(&list), &windows)
-            .map(|(pid, title)| (CaptureTarget::from_config(0, title), pid)),
-    )
+    let windows = apex_windows();
+    Ok(crate::target::apex_pid(&String::from_utf8_lossy(&list), &windows).copied())
 }
 
 /// Sample a WGC BGRA surface on the scene consumer. Never map the encoder input itself.
@@ -1801,9 +1884,17 @@ pub fn scene_bgr(frame: &GpuTexture) -> Result<(usize, usize, Vec<u8>)> {
     unsafe {
         src.GetDesc(&mut desc);
         anyhow::ensure!(
-            desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM && desc.Width > 0 && desc.Height > 0,
-            "invalid scene texture"
+            desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM,
+            "invalid scene texture format"
         );
+        let (w, h) = scene_sample_size(desc.Width, desc.Height)
+            .context("invalid scene texture dimensions")?;
+        let (sw, sh) = (desc.Width as usize, desc.Height as usize);
+        let output_bytes = w
+            .checked_mul(h)
+            .and_then(|pixels| pixels.checked_mul(3))
+            .context("scene sample allocation overflow")?;
+        let source_row_bytes = sw.checked_mul(4).context("scene row size overflow")?;
         let device = src.GetDevice()?;
         let ctx = device.GetImmediateContext()?;
         desc.Usage = D3D11_USAGE_STAGING;
@@ -1814,21 +1905,24 @@ pub fn scene_bgr(frame: &GpuTexture) -> Result<(usize, usize, Vec<u8>)> {
         device.CreateTexture2D(&desc, None, Some(&mut staging))?;
         let dst = staging.context("missing staging texture")?;
         ctx.CopyResource(&dst, src);
-        let (sw, sh) = (desc.Width as usize, desc.Height as usize);
         // Keep the thin squad portrait rail visible under nearest sampling.
-        let w = sw.clamp(640, 1440).max((360 * sw).div_ceil(sh));
-        let h = (sh * w / sw).max(1);
-        let mut data = Vec::with_capacity(w * h * 3);
+        let mut data = Vec::with_capacity(output_bytes);
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
         ctx.Map(&dst, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
-        if map.pData.is_null() || (map.RowPitch as usize) < sw * 4 {
+        if map.pData.is_null() || (map.RowPitch as usize) < source_row_bytes {
             ctx.Unmap(&dst, 0);
             bail!("invalid scene mapping")
         }
         for y in 0..h {
-            let row = (map.pData as *const u8).add((y * sh / h) * map.RowPitch as usize);
+            let source_y = y.checked_mul(sh).context("scene row overflow")? / h;
+            let row_offset = source_y
+                .checked_mul(map.RowPitch as usize)
+                .context("scene mapping offset overflow")?;
+            let row = (map.pData as *const u8).add(row_offset);
             for x in 0..w {
-                data.extend_from_slice(std::slice::from_raw_parts(row.add((x * sw / w) * 4), 3));
+                let source_x = x.checked_mul(sw).context("scene column overflow")? / w;
+                let pixel_offset = source_x.checked_mul(4).context("scene pixel overflow")?;
+                data.extend_from_slice(std::slice::from_raw_parts(row.add(pixel_offset), 3));
             }
         }
         ctx.Unmap(&dst, 0);
