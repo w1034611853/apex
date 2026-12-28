@@ -74,6 +74,7 @@ import {
 import MatchEditModal from "./MatchEditModal";
 import SettingsPage from "./SettingsPage";
 import UpdateModal from "./UpdateModal";
+import CommunityActivationModal from "./CommunityActivationModal";
 import ShareCardModal from "./ShareCardModal";
 import HighlightClipper, { EventClipButton } from "./HighlightClipper";
 import InteractiveMapViewport from "./InteractiveMapViewport";
@@ -89,6 +90,7 @@ import {
   readAutoStartWatch,
   readMinimizeToTray,
 } from "./settings";
+import { useVersionGesture } from "./versionGesture";
 import "./style.css";
 const options = (values: string[]) =>
   values.map((value) => ({ value, label: value }));
@@ -1444,6 +1446,7 @@ function App() {
     [editing, setEditing] = useState<Row | null>(null),
     [shareOpen, setShareOpen] = useState(false),
     [updateOpen, setUpdateOpen] = useState(false),
+    [activationOpen, setActivationOpen] = useState(false),
     [recording, setRecording] = useState(false),
     [revision, setRevision] = useState(0),
     [id, choose] = useState(""),
@@ -1453,6 +1456,13 @@ function App() {
   const autoWatchAttempted = useRef(false);
   const updater = useUpdater(recording);
   const accountName = account === ALL_ACCOUNTS ? null : account;
+  const clickVersion = useVersionGesture(
+    () => openUpdates(),
+    () => {
+      if (settings.hwapex_unlocked) go("3");
+      else setActivationOpen(true);
+    },
+  );
   function openUpdates(runCheck = false) {
     setUpdateOpen(true);
     if (runCheck || !updater.state.update) void updater.check();
@@ -1627,7 +1637,7 @@ function App() {
               有新版本 v{updater.state.update.version}
             </Button>
           )}
-          <Button type="text" onClick={() => openUpdates()}>
+          <Button type="text" onClick={clickVersion}>
             v{updater.state.currentVersion} · 检查更新
           </Button>
         </div>
@@ -1696,6 +1706,15 @@ function App() {
           review={r}
           onClose={() => setShareOpen(false)}
         />
+        <CommunityActivationModal
+          open={activationOpen}
+          onClose={() => setActivationOpen(false)}
+          onUnlocked={() => {
+            configure((current) => ({ ...current, hwapex_unlocked: true }));
+            setActivationOpen(false);
+            go("3");
+          }}
+        />
         <UpdateModal
           open={updateOpen}
           close={() => setUpdateOpen(false)}
@@ -1737,6 +1756,7 @@ function App() {
             configure={configure}
             version={updater.state.currentVersion}
             checkUpdates={() => openUpdates(true)}
+            onVersionClick={clickVersion}
             checkingUpdates={updater.state.phase === "checking"}
             accounts={accounts}
           />

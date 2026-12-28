@@ -179,7 +179,9 @@ fn get_heatmap(
                 .as_ref()
                 .is_none_or(|k| k == "all" || k == &p.kind || (k == "elim" && p.kind == "kill"))
         });
-        Ok(apex_pipeline::heatmap::filter_heatmap_points(&map_name, pts))
+        Ok(apex_pipeline::heatmap::filter_heatmap_points(
+            &map_name, pts,
+        ))
     })
 }
 #[tauri::command]
@@ -409,8 +411,8 @@ fn main() {
         .manage(RecorderController::default())
         .manage(apex_recorder::batch_import::BatchImportController::default())
         .setup(|app| {
-            app.manage(hwapex_sync::setup(app.handle())?);
             desktop::setup(app)?;
+            app.manage(hwapex_sync::setup(app.handle())?);
             setup_tray(app)
         })
         .on_window_event(|w, e| {
@@ -434,6 +436,7 @@ fn main() {
             desktop::save_recording_preferences,
             desktop::set_overlay_enabled,
             desktop::set_minimize_to_tray,
+            desktop::set_hwapex_unlocked,
             desktop::pick_folder,
             desktop::pick_video_file,
             desktop::open_folder,
@@ -461,6 +464,7 @@ fn main() {
             batch::start_batch_folder_import,
             batch::get_batch_import_status,
             batch::cancel_batch_folder_import,
+            hwapex_sync::verify_community_activation_code,
             hwapex_sync::hwapex_sync_status,
             hwapex_sync::hwapex_login_start,
             hwapex_sync::hwapex_login_cancel,

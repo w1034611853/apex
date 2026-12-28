@@ -360,6 +360,12 @@ video {
   justify-content: space-between;
   gap: 24px;
 }
+.hwapex-hide-entry {
+  color: #8e96a8;
+}
+.activation-error {
+  margin-top: 12px;
+}
 .hwapex-sync-overview {
   position: relative;
   display: grid;

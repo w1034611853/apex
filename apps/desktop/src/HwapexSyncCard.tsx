@@ -76,9 +76,11 @@ const loggedOut: HwapexStatus = {
 export default function HwapexSyncCard({
   accounts,
   onChanged,
+  onHide,
 }: {
   accounts: AccountSummary[];
   onChanged?: () => void;
+  onHide?: () => void | Promise<void>;
 }) {
   const [status, setStatus] = useState<HwapexStatus>(loggedOut);
   const [loaded, setLoaded] = useState(false);
@@ -110,6 +112,17 @@ export default function HwapexSyncCard({
       const next = await invoke<HwapexStatus | null>(command, args);
       if (next) setStatus(next);
       onChanged?.();
+    } catch (error) {
+      message.error(String(error));
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function hide() {
+    setBusy("set_hwapex_unlocked");
+    try {
+      await onHide?.();
     } catch (error) {
       message.error(String(error));
     } finally {
@@ -160,6 +173,17 @@ export default function HwapexSyncCard({
             {status.login_waiting && (
               <Button onClick={() => void run("hwapex_login_cancel")}>
                 取消
+              </Button>
+            )}
+            {onHide && (
+              <Button
+                type="text"
+                size="small"
+                className="hwapex-hide-entry"
+                loading={busy === "set_hwapex_unlocked"}
+                onClick={() => void hide()}
+              >
+                隐藏入口
               </Button>
             )}
           </Space>

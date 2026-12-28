@@ -11,6 +11,8 @@ pub struct Preferences {
     aspect_mode: apex_vision::geometry::AspectMode,
     #[serde(default = "default_minimize_to_tray")]
     minimize_to_tray: bool,
+    #[serde(default)]
+    hwapex_unlocked: bool,
 }
 fn default_minimize_to_tray() -> bool {
     true
@@ -45,6 +47,7 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
             overlay_enabled: true,
             aspect_mode: Default::default(),
             minimize_to_tray: true,
+            hwapex_unlocked: false,
         });
     app.manage(Settings {
         file,
@@ -176,6 +179,23 @@ pub fn set_overlay_enabled(app: AppHandle, enabled: bool) -> Result<()> {
 pub fn set_minimize_to_tray(app: AppHandle, enabled: bool) -> Result<()> {
     app.state::<Settings>()
         .update(|p| p.minimize_to_tray = enabled)
+}
+
+#[tauri::command]
+pub fn set_hwapex_unlocked(app: AppHandle, unlocked: bool) -> Result<()> {
+    if !unlocked
+        && app
+            .state::<crate::hwapex_sync::HwapexSync>()
+            .has_valid_session()
+    {
+        return Err("请先退出登录后再隐藏入口".into());
+    }
+    set_hwapex_unlocked_setting(&app, unlocked)
+}
+
+pub(crate) fn set_hwapex_unlocked_setting(app: &AppHandle, unlocked: bool) -> Result<()> {
+    app.state::<Settings>()
+        .update(|p| p.hwapex_unlocked = unlocked)
 }
 
 pub fn minimize_to_tray(app: &AppHandle) -> bool {

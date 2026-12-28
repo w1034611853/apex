@@ -41,7 +41,10 @@ test("auto-start-watch preference persists and reads its real value", () => {
 
   expect(readAutoStartWatch(storage)).toBe(false);
   persistAutoStartWatch(true, storage);
-  expect(storage.setItem).toHaveBeenLastCalledWith(AUTO_START_WATCH_KEY, "true");
+  expect(storage.setItem).toHaveBeenLastCalledWith(
+    AUTO_START_WATCH_KEY,
+    "true",
+  );
   expect(readAutoStartWatch(storage)).toBe(true);
 
   persistAutoStartWatch(false, storage);
@@ -60,7 +63,10 @@ test("minimize-to-tray defaults on and persists the selected value", () => {
   };
   expect(readMinimizeToTray(storage)).toBe(true);
   persistMinimizeToTray(false, storage);
-  expect(storage.setItem).toHaveBeenLastCalledWith(MINIMIZE_TO_TRAY_KEY, "false");
+  expect(storage.setItem).toHaveBeenLastCalledWith(
+    MINIMIZE_TO_TRAY_KEY,
+    "false",
+  );
   expect(readMinimizeToTray(storage)).toBe(false);
   persistMinimizeToTray(true, storage);
   expect(readMinimizeToTray(storage)).toBe(true);
@@ -79,6 +85,7 @@ test("settings page exposes version, recording preferences, and update actions",
       configure={() => {}}
       version="0.5.1"
       checkUpdates={() => {}}
+      onVersionClick={() => {}}
       checkingUpdates={false}
     />,
   );
@@ -91,4 +98,5 @@ test("settings page exposes version, recording preferences, and update actions",
   expect(markup).toContain("21:9");
   expect(markup).toContain("检查更新");
   expect(markup).toContain("GitHub Releases");
+  expect(markup).not.toContain("HWAPEX");
 });
