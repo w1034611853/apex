@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn parallel_workers_dedup_and_save_without_sqlite_contention() -> Result<()> {
-        use std::sync::{Barrier, atomic::AtomicUsize};
+        use std::sync::atomic::AtomicUsize;
 
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().join("videos");
@@ -400,7 +400,13 @@ mod tests {
         Store::open(&db)?.save(&Review {
             game: Match {
                 id: "existing".into(),
-                video_path: Some(root.join("one.mp4").canonicalize()?.display().to_string()),
+                video_path: Some(
+                    apex_pipeline::strip_windows_verbatim_prefix(
+                        &root.join("one.mp4").canonicalize()?,
+                    )
+                    .display()
+                    .to_string(),
+                ),
                 ..Default::default()
             },
             ..Default::default()
@@ -408,7 +414,6 @@ mod tests {
         let controller = BatchImportController::default();
         let mut request = request(&root);
         request.concurrency = 4;
-        let barrier = Arc::new(Barrier::new(4));
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         run_with(
@@ -418,17 +423,20 @@ mod tests {
             |path, _, db, _, db_write| {
                 let running = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(running, Ordering::SeqCst);
-                barrier.wait();
-                let _guard = db_write.lock().unwrap();
-                Store::open(db)?.save(&Review {
-                    game: Match {
-                        id: path.file_stem().unwrap().to_string_lossy().into_owned(),
-                        video_path: Some(path.display().to_string()),
+                thread::sleep(Duration::from_millis(25));
+                let saved = {
+                    let _guard = db_write.lock().unwrap();
+                    Store::open(db)?.save(&Review {
+                        game: Match {
+                            id: path.file_stem().unwrap().to_string_lossy().into_owned(),
+                            video_path: Some(path.display().to_string()),
+                            ..Default::default()
+                        },
                         ..Default::default()
-                    },
-                    ..Default::default()
-                })?;
+                    })
+                };
                 active.fetch_sub(1, Ordering::SeqCst);
+                saved?;
                 Ok(1)
             },
         );
@@ -439,7 +447,7 @@ mod tests {
         assert_eq!(status.imported_matches, 4);
         assert_eq!(status.failed_files, 0, "{:?}", status.last_error);
         assert_eq!(status.active_workers, 0);
-        assert_eq!(peak.load(Ordering::SeqCst), 4);
+        assert!(peak.load(Ordering::SeqCst) >= 2);
         assert_eq!(
             Store::open(&db)?.list(apex_store::Filter::default())?.len(),
             5

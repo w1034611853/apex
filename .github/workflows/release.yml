@@ -18,6 +18,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ubuntu-guard"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -30,6 +33,7 @@ jobs:
   release-windows:
     needs: guard-and-test
     runs-on: windows-latest
+    timeout-minutes: 15
     env:
       RELEASE_DIR: apps/desktop/src-tauri/target/release
       GH_TOKEN: ${{ github.token }}
@@ -46,6 +50,7 @@ jobs:
           workspaces: |
             .
             apps/desktop/src-tauri
+          shared-key: "windows-tauri"
       - name: Resolve release tag
         shell: bash
         run: |
