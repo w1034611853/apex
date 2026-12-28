@@ -5,7 +5,11 @@ import {
   copySharePng,
   saveSharePngBlob,
 } from "./ShareCardModal";
-import { formatMatchDuration, shareCardLayout } from "./share_card";
+import {
+  formatMatchDuration,
+  renderShareCard,
+  shareCardLayout,
+} from "./share_card";
 import { highlightClipWindow } from "./HighlightClipper";
 import { Review, sample } from "./data";
 
@@ -121,4 +125,60 @@ test("highlight windows respect source duration and the three-minute cap", () =>
     startSec: 60,
     endSec: 240,
   });
+});
+
+test("share canvas draws every detected round through R6", async () => {
+  const arcs: Array<{ x: number; y: number; radius: number }> = [];
+  const labels: string[] = [];
+  const context = new Proxy(
+    {
+      arc: (x: number, y: number, radius: number) => {
+        arcs.push({ x, y, radius });
+      },
+      fillText: (value: string) => {
+        labels.push(value);
+      },
+      createRadialGradient: () => ({ addColorStop: () => {} }),
+    },
+    {
+      get(target, property) {
+        if (property in target) return target[property as keyof typeof target];
+        return () => {};
+      },
+      set() {
+        return true;
+      },
+    },
+  ) as unknown as CanvasRenderingContext2D;
+  const canvas = {
+    width: 0,
+    height: 0,
+    getContext: () => context,
+  } as unknown as HTMLCanvasElement;
+  vi.stubGlobal("document", { createElement: () => canvas });
+  const sixRounds = structuredClone(review);
+  sixRounds.ring_zones = Array.from({ length: 6 }, (_, index) => ({
+    round: index + 1,
+    timestamp_ms: index * 1000,
+    center_x: 500,
+    center_y: 500,
+    radius: 400 - index * 60,
+    kind: "ring",
+    confidence: 0.9,
+    source: index % 2 ? "minimap_arc" : "full_map",
+  }));
+  await renderShareCard(sixRounds, {
+    hideAccount: false,
+    includeTeammates: false,
+    pixelScale: 1,
+  });
+  for (let round = 1; round <= 6; round++) {
+    expect(labels).toContain(`R${round}`);
+    expect(
+      arcs.some(
+        (arc) =>
+          Math.abs(arc.radius - (400 - (round - 1) * 60) * 0.624) < 0.001,
+      ),
+    ).toBe(true);
+  }
 });

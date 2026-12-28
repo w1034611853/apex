@@ -4,9 +4,10 @@ use anyhow::Result;
 use apex_events::{
     derive::derive, detect::Detector, events::EventTracker, models::FrameResult, profile::Profile,
 };
-use apex_pipeline::{align, hud, zone};
+use apex_pipeline::{align, calibrated_zone, hud};
 use apex_store::{CombatEvent, Match, Review, Stats, Store};
 use apex_vision::{
+    calibration::RingCalibrator,
     geometry::{AspectMode, FrameGeometry, unstretch_gray, unstretch_roi_rgb},
     hud_counter::{self, HudCounterTracker, HudDeltaEvent},
     layout::{self, Pack},
@@ -114,6 +115,8 @@ struct Snapshot {
     map_hits: u8,
     map_scans: u32,
     rings: Vec<apex_store::RingZone>,
+    ring_calibrator: RingCalibrator,
+    ring_pack: Option<String>,
     review_snapshot: Option<RgbImage>,
 }
 impl Snapshot {
@@ -1182,6 +1185,24 @@ impl MapTracker {
         }
         best
     }
+
+    fn register_big_map(
+        &self,
+        img: &RgbImage,
+        geometry: FrameGeometry,
+    ) -> Option<(minimap::Fix, u32)> {
+        let tile = rgb_roi(img, self.pack.ring_map, geometry)?;
+        let gray = imageops::grayscale(&tile);
+        [512, 384, 256, 192]
+            .into_iter()
+            .filter_map(|viewport| {
+                self.tracker
+                    .search(&imageops::resize(&gray, viewport, viewport, Triangle), None)
+                    .filter(|fix| fix.confidence >= 0.38)
+                    .map(|fix| (fix, viewport))
+            })
+            .max_by(|a, b| a.0.confidence.total_cmp(&b.0.confidence))
+    }
 }
 fn scan_map(
     maps: &mut [MapTracker],
@@ -1191,30 +1212,54 @@ fn scan_map(
     locate: bool,
     geometry: FrameGeometry,
 ) {
-    // Ring geometry does not depend on the optional local map artwork.
+    // Register M-map pan/zoom when map artwork is available; empty map sets use the default viewport.
     static DEFAULT_PACK: std::sync::LazyLock<Pack> = std::sync::LazyLock::new(Pack::default);
     let pack = maps.first().map_or_else(|| &*DEFAULT_PACK, |m| &m.pack);
-    if geometry.horizontal_stretch_factor == 1.0
-        && let Some(r) = ring::shaded_first_zone(img)
-    {
-        let mut s = state.lock().unwrap();
-        if s.rings.is_empty() {
-            s.rings.push(zone(&r, 1000. / 240., t, 0));
-        }
-    } else if ring::is_big_map_frame_with_geometry(img, pack, geometry) {
-        if let Some(map) = rgb_roi(img, pack.big_map, geometry)
-            && let Some(r) = ring::detect(&map)
-        {
-            let scale = 1000. / map.width() as f64;
+    if ring::is_big_map_frame_with_geometry(img, pack, geometry) {
+        if let Some(map) = rgb_roi(img, pack.ring_map, geometry) {
+            let registration = maps
+                .iter()
+                .enumerate()
+                .filter_map(|(index, tracker)| {
+                    tracker
+                        .register_big_map(img, geometry)
+                        .map(|(fix, viewport)| (index, fix, viewport))
+                })
+                .max_by(|a, b| a.1.confidence.total_cmp(&b.1.confidence));
+            let Some((r, side)) = ring::detect_full_map(&map) else {
+                return;
+            };
+            let calibrated = if let Some((index, fix, viewport)) = registration {
+                let pack = &maps[index].pack;
+                let mut s = state.lock().unwrap();
+                if s.rings.is_empty() {
+                    s.ring_calibrator = RingCalibrator::new(1000., pack.ring_radius_ranges);
+                    s.ring_pack = Some(pack.season.clone());
+                }
+                let scale = viewport as f64 / (512. * side as f64) * 1000.;
+                ring::Ring {
+                    cx: fix.x as f64 / 512. * 1000. + (r.cx - side as f64 / 2.) * scale,
+                    cy: fix.y as f64 / 512. * 1000. + (r.cy - side as f64 / 2.) * scale,
+                    radius: r.radius * scale,
+                    confidence: r.confidence * fix.confidence as f64,
+                }
+            } else {
+                let scale = 1000. / side as f64;
+                ring::Ring {
+                    cx: r.cx * scale,
+                    cy: r.cy * scale,
+                    radius: r.radius * scale,
+                    confidence: r.confidence,
+                }
+            };
             let mut s = state.lock().unwrap();
-            let n = s.rings.len();
-            if r.confidence >= 0.25
-                && s.rings
-                    .last()
-                    .is_none_or(|p| r.radius * scale < p.radius * 0.9)
-            {
-                s.rings.push(zone(&r, scale, t, n))
-            }
+            s.ring_calibrator.observe_full_map(calibrated, t);
+            s.rings = s
+                .ring_calibrator
+                .zones()
+                .iter()
+                .map(|zone| calibrated_zone(zone, 1.))
+                .collect();
         }
     } else if locate && !maps.is_empty() {
         let gray = imageops::grayscale(img);
@@ -1240,6 +1285,22 @@ fn scan_map(
             best.filter(|v| v.1.confidence >= 0.38 && v.1.confidence - runner >= 0.04)
         {
             let m = &maps[i];
+            if s.ring_pack.as_deref() != Some(&m.pack.season) {
+                if s.rings.is_empty() {
+                    s.ring_calibrator = RingCalibrator::new(1000., m.pack.ring_radius_ranges);
+                }
+                s.ring_pack = Some(m.pack.season.clone());
+            }
+            if let Some(tile) = rgb_roi(img, m.pack.minimap, geometry) {
+                s.ring_calibrator
+                    .observe_minimap(&tile, fix, 1000. * m.pack.map_width_fraction, t);
+                s.rings = s
+                    .ring_calibrator
+                    .zones()
+                    .iter()
+                    .map(|zone| calibrated_zone(zone, 1.))
+                    .collect();
+            }
             s.record_fix(t, fix, &m.pack, side, side == 26);
         } else {
             s.missed_fix(t);
@@ -2228,16 +2289,40 @@ fn summary_damage_requires_agreement_when_it_diverges_from_hud() {
 }
 
 #[test]
+fn big_map_registration_recovers_pan_and_zoom() {
+    let mut seed = 71u32;
+    let map = GrayImage::from_fn(512, 512, |_, _| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        image::Luma([(seed >> 24) as u8])
+    });
+    let pack = Pack::default();
+    let tracker = MapTracker::new(pack, map.clone());
+    let viewport =
+        image::DynamicImage::ImageLuma8(imageops::crop_imm(&map, 100, 80, 192, 192).to_image())
+            .to_rgb8();
+    let mut frame = RgbImage::new(960, 540);
+    let resized = imageops::resize(&viewport, 475, 420, Triangle);
+    imageops::replace(&mut frame, &resized, 243, 44);
+    let (fix, side) = tracker
+        .register_big_map(&frame, FrameGeometry::new(960, 540, AspectMode::Native))
+        .unwrap();
+    assert_eq!(side, 192);
+    assert!((fix.x - 196.).abs() <= 1., "{fix:?}");
+    assert!((fix.y - 176.).abs() <= 1., "{fix:?}");
+}
+
+#[test]
 fn ring_detection_does_not_require_map_assets() {
     let img = RgbImage::from_fn(960, 540, |x, y| {
-        let dx = (x as f64 - 480.) / 476.;
-        let dy = (y as f64 - 254.) / 420.;
-        let value = if y == 506 {
-            0
-        } else if dx.hypot(dy) < 71. / 240. {
-            100
+        let in_map = (237..723).contains(&x) && (27..513).contains(&y);
+        let dx = (x as f64 - 480.5) / 142.5;
+        let dy = (y as f64 - 254.) / 126.;
+        let value = if in_map && (dx.hypot(dy) - 1.).abs() < 0.015 {
+            240
+        } else if in_map {
+            90
         } else {
-            65
+            0
         };
         image::Rgb([value; 3])
     });
@@ -2250,7 +2335,14 @@ fn ring_detection_does_not_require_map_assets() {
         true,
         FrameGeometry::new(960, 540, AspectMode::Auto),
     );
-    assert_eq!(state.lock().unwrap().rings.len(), 1);
+    let state = state.lock().unwrap();
+    assert_eq!(state.rings.len(), 1);
+    assert!(
+        (state.rings[0].radius - 300.).abs() < 2.,
+        "{:?}",
+        state.rings
+    );
+    assert_eq!(state.rings[0].source, "full_map");
 }
 
 #[test]

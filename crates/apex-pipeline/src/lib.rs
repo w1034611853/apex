@@ -10,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 use apex_events::{cv::Image, derive::derive, detect::Detector, events::EventTracker};
 use apex_store::{CombatEvent, Match, Review, RingZone, Stats, Store, TrackPoint};
 use apex_vision::{
+    calibration::{CalibratedZone, RingCalibrator},
     geometry::{AspectMode, FrameGeometry},
     layout::{self, Pack},
     minimap, ring, summary_ocr,
@@ -186,6 +187,9 @@ fn analyze_inner(
         "invalid minimap scale"
     );
     let mut tracker = map.as_ref().map(|m| minimap::Tracker::new(&m.to_luma8()));
+    let registration_tracker = map
+        .as_ref()
+        .map(|map| minimap::Tracker::new(&map.thumbnail(512, 512).to_luma8()));
     let profile = apex_events::load_default_profile()?;
     let detector = Detector::new(&profile, 1., None, None)?;
     let mut events = EventTracker::new(&profile, None);
@@ -195,6 +199,7 @@ fn analyze_inner(
     let mut deaths = opts.deaths_ms.clone();
     let mut death = apex_vision::death::LifeDetector::default();
     let mut ring_zones = Vec::new();
+    let mut calibrator = RingCalibrator::new(width as f64, opts.pack.ring_radius_ranges);
     let mut next_scan = 0;
     let files = frames(opts.input, fps, tmp.path())?;
     for (i, file) in files.iter().enumerate() {
@@ -223,32 +228,81 @@ fn analyze_inner(
             path.push(None);
             continue;
         };
-        if opts.rings.is_empty()
+        let big_map = opts.rings.is_empty()
             && width == height
             && t >= next_scan
-            && ring::is_big_map_frame(&rgb, opts.pack)
-        {
+            && ring::is_big_map_frame(&rgb, opts.pack);
+        if big_map {
             next_scan = t + 1000;
-            if let Some((x, y, w, h)) = layout::bounds(rgb.width(), rgb.height(), opts.pack.big_map)
+            if let Some((x, y, w, h)) =
+                layout::bounds(rgb.width(), rgb.height(), opts.pack.ring_map)
             {
                 let crop = imageops::crop_imm(&rgb, x, y, w, h).to_image();
-                if let Some(r) = ring::detect(&crop) {
-                    let scale = width as f64 / w as f64;
-                    if r.confidence >= 0.25
-                        && ring_zones
-                            .last()
-                            .is_none_or(|prev: &RingZone| r.radius * scale < prev.radius * 0.9)
-                    {
-                        ring_zones.push(zone(&r, scale, t, ring_zones.len()));
-                    }
+                let gray = imageops::grayscale(&crop);
+                let registration = registration_tracker.as_ref().and_then(|tracker| {
+                    [512, 384, 256, 192]
+                        .into_iter()
+                        .filter_map(|viewport| {
+                            let tile = imageops::resize(&gray, viewport, viewport, Triangle);
+                            let fix = tracker
+                                .search(&tile, None)
+                                .filter(|fix| fix.confidence >= 0.38)?;
+                            Some((fix, viewport))
+                        })
+                        .max_by(|a, b| a.0.confidence.total_cmp(&b.0.confidence))
+                });
+                if let Some((r, side)) = ring::detect_full_map(&crop) {
+                    let mut calibrated = if let Some((fix, viewport)) = registration {
+                        let scale = viewport as f64 * width as f64 / (512. * side as f64);
+                        ring::Ring {
+                            cx: fix.x as f64 / 512. * width as f64
+                                + (r.cx - side as f64 / 2.) * scale,
+                            cy: fix.y as f64 / 512. * width as f64
+                                + (r.cy - side as f64 / 2.) * scale,
+                            radius: r.radius * scale,
+                            confidence: r.confidence * fix.confidence as f64,
+                        }
+                    } else {
+                        let scale = width as f64 / side as f64;
+                        ring::Ring {
+                            cx: r.cx * scale,
+                            cy: r.cy * scale,
+                            radius: r.radius * scale,
+                            confidence: r.confidence,
+                        }
+                    };
+                    calibrated.confidence = calibrated.confidence.clamp(0., 1.);
+                    calibrator.observe_full_map(calibrated, t);
                 }
             }
+            path.push(None);
+            continue;
         }
-        let tile =
-            layout::crop(&img.to_luma8(), opts.pack.minimap).context("invalid minimap ROI")?;
-        path.push(tracker.locate_at(&imageops::resize(&tile, side, side, Triangle), t));
+        let (x, y, w, h) = layout::bounds(rgb.width(), rgb.height(), opts.pack.minimap)
+            .context("invalid minimap ROI")?;
+        let rgb_tile = imageops::crop_imm(&rgb, x, y, w, h).to_image();
+        let tile = imageops::grayscale(&rgb_tile);
+        let fix = tracker.locate_at(&imageops::resize(&tile, side, side, Triangle), t);
+        if width == height
+            && let Some(fix) = fix
+        {
+            calibrator.observe_minimap(
+                &rgb_tile,
+                fix,
+                width as f64 * opts.pack.map_width_fraction,
+                t,
+            );
+        }
+        path.push(fix);
     }
     checkpoint();
+    let map_scale = 1000. / width as f64;
+    ring_zones.extend(
+        calibrator
+            .zones()
+            .iter()
+            .map(|zone| calibrated_zone(zone, map_scale)),
+    );
     minimap::smooth(&mut path, side as f32 / 2.);
     let duration = ms(path.len());
     game.ended_at = Some(
@@ -378,6 +432,25 @@ fn analyze_inner(
     Ok(review)
 }
 
+pub fn calibrated_zone(zone: &CalibratedZone, scale: f64) -> RingZone {
+    RingZone {
+        round: zone.round as i64,
+        timestamp_ms: zone.discovered_at_ms,
+        center_x: zone.center_x * scale,
+        center_y: zone.center_y * scale,
+        radius: zone.radius * scale,
+        kind: "ring".into(),
+        confidence: zone.confidence,
+        source: match zone.source {
+            apex_vision::calibration::RingSource::FullMap => "full_map",
+            apex_vision::calibration::RingSource::MinimapArc => "minimap_arc",
+        }
+        .into(),
+        closing_started_at_ms: zone.closing_started_at_ms,
+        closed_at_ms: zone.closed_at_ms,
+    }
+}
+
 pub fn zone(r: &ring::Ring, scale: f64, t: i64, i: usize) -> RingZone {
     RingZone {
         round: i as i64 + 1,
@@ -387,5 +460,8 @@ pub fn zone(r: &ring::Ring, scale: f64, t: i64, i: usize) -> RingZone {
         radius: r.radius * scale,
         kind: "ring".into(),
         confidence: r.confidence,
+        source: "full_map".into(),
+        closing_started_at_ms: None,
+        closed_at_ms: None,
     }
 }

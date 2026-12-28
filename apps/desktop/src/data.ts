@@ -43,9 +43,25 @@ export type Hit = {
   map_x: number | null;
   map_y: number | null;
 };
+export type RingZone = {
+  round: number;
+  timestamp_ms: number;
+  center_x: number;
+  center_y: number;
+  radius: number;
+  kind: string;
+  confidence: number;
+  source?: "full_map" | "minimap_arc" | "legacy" | string;
+  closing_started_at_ms?: number | null;
+  closed_at_ms?: number | null;
+};
 export type Review = Pick<Row, "game" | "stats"> &
-  Omit<Pick<Demo, "track_points" | "ring_zones">, "track_points"> & {
+  Omit<
+    Pick<Demo, "track_points" | "ring_zones">,
+    "track_points" | "ring_zones"
+  > & {
     track_points: TrackPoint[];
+    ring_zones: RingZone[];
     combat_events: Hit[];
   };
 export type Heat = Point & { kind: string; count: number };
@@ -237,7 +253,10 @@ export type MatchDetails = {
   account_name: string;
 };
 
-export async function updateMatchDetails(matchId: string, details: MatchDetails) {
+export async function updateMatchDetails(
+  matchId: string,
+  details: MatchDetails,
+) {
   if (desktop)
     return invoke<boolean>("update_match_details", { matchId, details });
   const row = sample.find((row) => row.game.id === matchId);

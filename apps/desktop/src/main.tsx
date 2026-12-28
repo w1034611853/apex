@@ -79,6 +79,13 @@ import CommunityActivationModal from "./CommunityActivationModal";
 import ShareCardModal from "./ShareCardModal";
 import HighlightClipper, { EventClipButton } from "./HighlightClipper";
 import InteractiveMapViewport from "./InteractiveMapViewport";
+import {
+  analyzeRound,
+  normalizeRingZones,
+  playerRingState,
+  survivedRound,
+  timelineRings,
+} from "./ringAnalysis";
 import { RpTrendCard } from "./RpTrendCard";
 import {
   PlayableMask,
@@ -443,12 +450,13 @@ const label: Record<string, string> = {
   assist_knock: "助攻击倒",
   death: "阵亡",
 };
-function Replay({ r }: { r: Review }) {
+export function Replay({ r }: { r: Review }) {
   const [t, time] = useState(0),
     [playing, play] = useState(false),
     [speed, rate] = useState(1),
     [active, select] = useState(""),
-    [rings, toggle] = useState([1, 2, 3, 4]),
+    [rings, toggle] = useState<number[]>([]),
+    [ringMode, setRingMode] = useState<"timeline" | "all">("timeline"),
     [actors, toggleActors] = useState<Actor[]>([
       "self",
       "teammate_1",
@@ -462,6 +470,12 @@ function Replay({ r }: { r: Review }) {
     1,
     (r.game.ended_at ?? r.game.started_at) - r.game.started_at,
   );
+  const orderedRings = normalizeRingZones(r.ring_zones);
+  useEffect(() => {
+    toggle(orderedRings.map((zone) => zone.round));
+    setRingMode("timeline");
+    select("");
+  }, [r.game.id]);
   useEffect(() => {
     const v = video.current;
     if (v) {
@@ -496,6 +510,17 @@ function Replay({ r }: { r: Review }) {
         t,
       )
     : undefined;
+  const activeRings = timelineRings(orderedRings, t);
+  const visibleRings =
+    ringMode === "all"
+      ? orderedRings.filter(
+          (zone) =>
+            rings.includes(zone.round) || active === `ring-${zone.round}`,
+        )
+      : [activeRings.current, activeRings.next].flatMap((zone) =>
+          zone ? [zone] : [],
+        );
+  const ringState = playerRingState(p, activeRings.current ?? activeRings.next);
   const actorOptions = [
     { value: "self", label: "本人" },
     ...(["teammate_1", "teammate_2"] as const)
@@ -520,34 +545,62 @@ function Replay({ r }: { r: Review }) {
               value={actors}
               onChange={(values) => toggleActors(values.map(String) as Actor[])}
             />
-            <Checkbox.Group
-              options={[1, 2, 3, 4].map((value) => ({
-                value,
-                label: "R" + value,
-              }))}
-              value={rings}
-              onChange={toggle}
-            />
+            <Space wrap size={4}>
+              <Segmented
+                size="small"
+                value={ringMode}
+                options={[
+                  { value: "timeline", label: "跟随时间轴" },
+                  { value: "all", label: "显示全部" },
+                ]}
+                onChange={(value) => setRingMode(value as "timeline" | "all")}
+              />
+              {orderedRings.map((zone) => (
+                <Tag.CheckableTag
+                  key={zone.round}
+                  checked={rings.includes(zone.round)}
+                  onChange={(checked) => {
+                    toggle((current) =>
+                      checked
+                        ? [...new Set([...current, zone.round])]
+                        : current.filter((round) => round !== zone.round),
+                    );
+                    jump(zone.timestamp_ms, `ring-${zone.round}`);
+                  }}
+                >
+                  R{zone.round}
+                </Tag.CheckableTag>
+              ))}
+            </Space>
           </Space>
         }
       >
         <InteractiveMapViewport resetKey={r.game.id}>
           <Grid name={r.game.map_name} mapDataUrl={mapDataUrl}>
             <svg viewBox="0 0 1000 1000" style={{ overflow: "hidden" }}>
-              {r.ring_zones
-                .filter((z) => rings.includes(z.round))
-                .map((z) => (
-                  <circle
+              {visibleRings.map((z) => {
+                const current = z.round === activeRings.current?.round;
+                const selected = active === `ring-${z.round}`;
+                return (
+                  <Tooltip
                     key={z.round}
-                    cx={z.center_x}
-                    cy={z.center_y}
-                    r={z.radius}
-                    stroke="#78acf5"
-                    fill="#569bff09"
-                    strokeWidth="3"
-                    strokeDasharray="11 6"
-                  />
-                ))}
+                    title={`R${z.round} · ${z.source === "full_map" ? "大地图精确标定" : z.source === "minimap_arc" ? "小地图多帧弧线拟合" : "旧记录"}`}
+                  >
+                    <circle
+                      cx={z.center_x}
+                      cy={z.center_y}
+                      r={z.radius}
+                      stroke={
+                        selected ? "#ffffff" : current ? "#f2b84b" : "#78acf5"
+                      }
+                      fill={current ? "#f2b84b0b" : "#569bff09"}
+                      strokeWidth={selected || current ? 4 : 3}
+                      strokeDasharray={current ? undefined : "11 6"}
+                      onClick={() => jump(z.timestamp_ms, `ring-${z.round}`)}
+                    />
+                  </Tooltip>
+                );
+              })}
               {segments.map(({ actor, segment_id, points }, i) => (
                 <polyline
                   key={`${actor}:${segment_id}:${i}`}
@@ -599,6 +652,68 @@ function Replay({ r }: { r: Review }) {
             </svg>
           </Grid>
         </InteractiveMapViewport>
+        <div className="ring-analysis" aria-label="毒圈轮次分析">
+          <Space wrap size={8}>
+            <Tag color="blue">
+              本局存活至 R
+              {survivedRound(
+                orderedRings,
+                (r.stats?.survival_secs ?? duration / 1000) * 1000,
+              )}
+            </Tag>
+            {activeRings.current && (
+              <Tag>当前 R{activeRings.current.round}</Tag>
+            )}
+            {activeRings.next && (
+              <Tag color="cyan">下一轮 R{activeRings.next.round}</Tag>
+            )}
+            <Tag
+              color={
+                ringState === "inside"
+                  ? "green"
+                  : ringState === "outside"
+                    ? "orange"
+                    : "default"
+              }
+            >
+              {ringState === "inside"
+                ? "圈内"
+                : ringState === "outside"
+                  ? "跑毒中（圈外）"
+                  : "玩家位置未知"}
+            </Tag>
+          </Space>
+          <div className="ring-analysis-rounds">
+            {orderedRings.map((zone, index) => {
+              const analysis = analyzeRound(
+                zone,
+                orderedRings[index + 1],
+                r.track_points,
+                duration,
+              );
+              return (
+                <Button
+                  key={zone.round}
+                  size="small"
+                  type={active === `ring-${zone.round}` ? "primary" : "text"}
+                  onClick={() => jump(zone.timestamp_ms, `ring-${zone.round}`)}
+                >
+                  R{zone.round} ·{" "}
+                  {zone.source === "full_map"
+                    ? "M 精确"
+                    : zone.source === "minimap_arc"
+                      ? "弧线拟合"
+                      : "旧记录"}
+                  {analysis.insideRatio != null &&
+                    ` · 圈内 ${Math.round(analysis.insideRatio * 100)}%`}
+                  {analysis.entryDistance != null &&
+                    analysis.entryDistance > 0 &&
+                    ` · 进圈 ${Math.round(analysis.entryDistance)}`}
+                </Button>
+              );
+            })}
+          </div>
+        </div>
       </Card>
       <Card
         title="回放时间轴"

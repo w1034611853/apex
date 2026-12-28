@@ -11,5 +11,7 @@ within [0,1]. A stretched or off-center capture needs preprocessing.
 Set season to a descriptive string. Crop minimap to a square centered on the
 player. Measure two landmarks on both views. Set map_width_fraction to
 (minimap crop width / landmark distance in crop) × (landmark distance on map /
-full map width). Use the same zoom throughout. Crop each summary field tightly
-around the value including signs and the time separator. Keys are output verbatim.
+full map width). Use the same zoom throughout. Set ring_map to the M-key map's
+content rectangle and ring_radius_ranges to the six safe-zone limits in a
+1000×1000 map coordinate system. Crop each summary field tightly around the
+value including signs and the time separator. Keys are output verbatim.

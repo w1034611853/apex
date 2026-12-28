@@ -4,11 +4,12 @@ import {
   MapBackdrop,
   Overview,
   RecordingStatusCard,
+  Replay,
   TacticalViewSwitcher,
   pages,
   tacticalViewReducer,
 } from "./main";
-import { sample, type Row } from "./data";
+import { sample, type Review, type Row } from "./data";
 
 test("recording page keeps status without historical video import controls", () => {
   expect(pages[2]).toBe("录制与监控");
@@ -112,4 +113,27 @@ test("overview renders an absolute RP route when a total RP anchor exists", () =
   expect(markup).toContain("净变化");
   expect(markup).toContain("白银");
   expect(markup).not.toContain("设初始分");
+});
+
+test("replay renders detected R1-R6 controls and timeline analysis", () => {
+  const review = structuredClone(sample[0]) as Review;
+  review.ring_zones = Array.from({ length: 6 }, (_, index) => ({
+    ...review.ring_zones[0],
+    round: index + 1,
+    radius: 420 - index * 60,
+    timestamp_ms: index * 100000,
+  }));
+  const markup = renderToStaticMarkup(<Replay r={review} />);
+  for (let round = 1; round <= 6; round++) {
+    expect(markup).toContain(`R${round}`);
+  }
+  for (const text of [
+    "跟随时间轴",
+    "显示全部",
+    "毒圈轮次分析",
+    "跑毒中（圈外）",
+    "旧记录",
+  ]) {
+    expect(markup).toContain(text);
+  }
 });

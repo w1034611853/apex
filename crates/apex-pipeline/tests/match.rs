@@ -136,9 +136,11 @@ fn automatic_map_and_death() -> anyhow::Result<()> {
     let map = root.join("map.png");
     RgbImage::new(160, 160).save(&map)?;
     let frame = RgbImage::from_fn(640, 360, |x, y| {
+        let dx = (x as f64 - 320.5) / (40. * 317. / 1000.);
+        let dy = (y as f64 - 169.) / (40. * 280. / 1000.);
         if !(158..482).contains(&x) || !(18..342).contains(&y) {
             Rgb([0; 3])
-        } else if ((x as f64 - 320.).hypot(y as f64 - 180.) - 81.).abs() < 1.5 {
+        } else if (dx.hypot(dy) - 1.).abs() < 0.04 {
             Rgb([255; 3])
         } else {
             Rgb([90; 3])
@@ -177,7 +179,11 @@ fn automatic_map_and_death() -> anyhow::Result<()> {
         },
     )?;
     assert_eq!(review.ring_zones.len(), 1);
-    assert!((review.ring_zones[0].radius - 40.).abs() < 1.);
+    assert!(
+        (review.ring_zones[0].radius - 40.).abs() < 1.,
+        "{:?}",
+        review.ring_zones
+    );
     assert_eq!(
         review
             .combat_events

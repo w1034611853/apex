@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use apex_pipeline::{Analysis, analyze, frames};
+use apex_pipeline::{Analysis, analyze, calibrated_zone, frames};
 use apex_store::{Filter, Match, Store};
 use apex_vision::{
     layout::{self, Pack},
@@ -98,6 +98,12 @@ enum Cmd {
     Ring {
         #[arg(long)]
         input: PathBuf,
+        #[arg(long)]
+        full_map: bool,
+        #[arg(long)]
+        minimap: bool,
+        #[arg(long)]
+        map: Option<PathBuf>,
     },
     Summary {
         #[arg(long)]
@@ -259,10 +265,124 @@ fn main() -> Result<()> {
             );
         }
 
-        Cmd::Ring { input } => println!(
-            "{}",
-            serde_json::to_string_pretty(&ring::detect(&image::open(input)?.to_rgb8()))?
-        ),
+        Cmd::Ring {
+            input,
+            full_map,
+            minimap: use_minimap,
+            map,
+        } => {
+            ensure!(!(full_map && use_minimap), "choose one ring input mode");
+            if use_minimap {
+                let map = image::open(map.context("minimap mode requires --map")?)?;
+                let side = (map.width() as f64 * pack.map_width_fraction).round() as u32;
+                let tracker = minimap::Tracker::new(&map.to_luma8());
+                let mut calibrator = apex_vision::calibration::RingCalibrator::new(
+                    map.width() as f64,
+                    pack.ring_radius_ranges,
+                );
+                let mut files = fs::read_dir(input)?
+                    .map(|entry| entry.map(|entry| entry.path()))
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                files.sort();
+                for (index, file) in files.iter().enumerate() {
+                    let frame = image::open(file)?.to_rgb8();
+                    let Some((x, y, w, h)) =
+                        layout::bounds(frame.width(), frame.height(), pack.minimap)
+                    else {
+                        continue;
+                    };
+                    let tile = image::imageops::crop_imm(&frame, x, y, w, h).to_image();
+                    let gray = image::imageops::grayscale(&tile);
+                    let timestamp = index as i64 * 5000;
+                    let mut scales = vec![side];
+                    if pack.season == "s2026-ranked/e_district" {
+                        scales.extend([map.width() * 79 / 512, map.width() * 100 / 512]);
+                    } else if pack.season == "s2026-ranked/worlds_edge" {
+                        scales.extend([map.width() * 106 / 512, map.width() * 95 / 512]);
+                    }
+                    let fix = scales
+                        .into_iter()
+                        .filter_map(|scale| {
+                            tracker
+                                .search(
+                                    &image::imageops::resize(
+                                        &gray,
+                                        scale,
+                                        scale,
+                                        image::imageops::FilterType::Triangle,
+                                    ),
+                                    None,
+                                )
+                                .filter(|fix| fix.confidence >= 0.38)
+                        })
+                        .max_by(|a, b| a.confidence.total_cmp(&b.confidence));
+                    if let Some(fix) = fix {
+                        calibrator.observe_minimap(
+                            &tile,
+                            fix,
+                            map.width() as f64 * pack.map_width_fraction,
+                            timestamp,
+                        );
+                    }
+                }
+                let zones: Vec<_> = calibrator
+                    .zones()
+                    .iter()
+                    .map(|zone| calibrated_zone(zone, 1000. / map.width() as f64))
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&zones)?);
+                return Ok(());
+            }
+            let frame = image::open(input)?.to_rgb8();
+            let result = if full_map {
+                let (x, y, w, h) = layout::bounds(frame.width(), frame.height(), pack.ring_map)
+                    .context("invalid full-map ROI")?;
+                let crop = image::imageops::crop_imm(&frame, x, y, w, h).to_image();
+                let registration = map
+                    .map(|path| -> Result<_> {
+                        let map = image::open(path)?;
+                        let gray = image::imageops::grayscale(&crop);
+                        let tracker = minimap::Tracker::new(&map.thumbnail(512, 512).to_luma8());
+                        let registration = [512, 384, 256, 192]
+                            .into_iter()
+                            .filter_map(|viewport| {
+                                let tile = image::imageops::resize(
+                                    &gray,
+                                    viewport,
+                                    viewport,
+                                    image::imageops::FilterType::Triangle,
+                                );
+                                let fix = tracker
+                                    .search(&tile, None)
+                                    .filter(|fix| fix.confidence >= 0.38)?;
+                                Some((fix, viewport))
+                            })
+                            .max_by(|a, b| a.0.confidence.total_cmp(&b.0.confidence));
+                        Ok(registration)
+                    })
+                    .transpose()?;
+                ring::detect_full_map(&crop).map(|(mut ring, side)| {
+                    if let Some(Some((fix, viewport))) = registration {
+                        let scale = viewport as f64 * 1000. / (512. * side as f64);
+                        ring.cx =
+                            fix.x as f64 / 512. * 1000. + (ring.cx - side as f64 / 2.) * scale;
+                        ring.cy =
+                            fix.y as f64 / 512. * 1000. + (ring.cy - side as f64 / 2.) * scale;
+                        ring.radius *= scale;
+                        ring.confidence *= fix.confidence as f64;
+                    } else {
+                        let scale = 1000. / side as f64;
+                        ring.cx *= scale;
+                        ring.cy *= scale;
+                        ring.radius *= scale;
+                    }
+                    ring
+                })
+            } else {
+                ring::detect(&frame)
+            };
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
         Cmd::Summary { input, tesseract } => {
             let image = image::open(input)?.to_luma8();
             let geometry = apex_vision::geometry::FrameGeometry::from_frame(

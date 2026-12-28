@@ -1,3 +1,4 @@
+pub mod calibration;
 pub mod death;
 pub mod digit_template;
 pub mod geometry;

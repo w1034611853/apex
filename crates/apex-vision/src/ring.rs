@@ -1,15 +1,17 @@
-use image::RgbImage;
+use image::{RgbImage, imageops};
 use serde::Serialize;
-#[derive(Serialize, Debug)]
+
+#[derive(Serialize, Debug, Clone, Copy)]
 pub struct Ring {
     pub cx: f64,
     pub cy: f64,
     pub radius: f64,
     pub confidence: f64,
 }
-type Point = (f64, f64);
+pub type Point = (f64, f64);
+
 // Centered normal equations for x²+y² = 2ax + 2by + c.
-fn fit(p: &[Point]) -> Option<Ring> {
+fn least_squares(p: &[Point]) -> Option<Ring> {
     let n = p.len() as f64;
     if n < 3. {
         return None;
@@ -24,69 +26,364 @@ fn fit(p: &[Point]) -> Option<Ring> {
         yy += b * b;
         xy += a * b;
         xz += a * z;
-        yz += b * z
+        yz += b * z;
     }
     let d = 2. * (xx * yy - xy * xy);
-    if d < 1e-6 {
+    if d.abs() < 1e-6 {
         return None;
     }
     let a = (xz * yy - yz * xy) / d;
     let b = (yz * xx - xz * xy) / d;
-    Some(Ring {
+    let radius = ((xx + yy) / n + a * a + b * b).max(0.).sqrt();
+    (radius.is_finite() && radius > 0.).then_some(Ring {
         cx: x + a,
         cy: y + b,
-        radius: ((xx + yy) / n + a * a + b * b).sqrt(),
+        radius,
         confidence: 0.,
     })
 }
-pub fn detect(img: &RgbImage) -> Option<Ring> {
-    let mut groups = [vec![], vec![]];
+
+fn residual(ring: &Ring, point: Point) -> f64 {
+    ((point.0 - ring.cx).hypot(point.1 - ring.cy) - ring.radius).abs()
+}
+
+/// Fit the dominant circle with deterministic RANSAC and two trimmed least-squares passes.
+pub fn fit_robust_points(
+    points: &[Point],
+    radius_range: (f64, f64),
+    minimum_confidence: f64,
+) -> Option<Ring> {
+    if points.len() < 24
+        || !radius_range.0.is_finite()
+        || !radius_range.1.is_finite()
+        || radius_range.0 <= 0.
+        || radius_range.0 > radius_range.1
+    {
+        return None;
+    }
+    let mut seed = 17u64;
+    let mut pick = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        points[(seed >> 32) as usize % points.len()]
+    };
+    let tolerance = (radius_range.1 * 0.012).clamp(1.5, 4.);
+    let stride = (points.len() / 3000).max(1);
+    let sample = points.iter().step_by(stride);
+    let candidate = (0..480)
+        .filter_map(|_| least_squares(&[pick(), pick(), pick()]))
+        .filter(|r| (radius_range.0..=radius_range.1).contains(&r.radius))
+        .max_by_key(|r| {
+            sample
+                .clone()
+                .filter(|&&p| residual(r, p) <= tolerance)
+                .count()
+        })?;
+    let mut best = candidate;
+    for _ in 0..2 {
+        let support: Vec<_> = points
+            .iter()
+            .copied()
+            .filter(|&p| residual(&best, p) <= tolerance)
+            .collect();
+        best = least_squares(&support)?;
+    }
+    let support: Vec<_> = points
+        .iter()
+        .copied()
+        .filter(|&p| residual(&best, p) <= tolerance)
+        .collect();
+    if support.len() < 24 || !(radius_range.0..=radius_range.1).contains(&best.radius) {
+        return None;
+    }
+    let mut bins = [false; 36];
+    let mut squared_error = 0.;
+    for &point in &support {
+        let angle = (point.1 - best.cy).atan2(point.0 - best.cx).to_degrees() + 180.;
+        bins[(angle / 10.) as usize % 36] = true;
+        squared_error += residual(&best, point).powi(2);
+    }
+    let coverage = bins.iter().filter(|&&v| v).count() as f64 / 36.;
+    let rms = (squared_error / support.len() as f64).sqrt();
+    let inlier_ratio = support.len() as f64 / points.len() as f64;
+    best.confidence =
+        coverage * (0.65 + 0.35 * inlier_ratio) * (1. / (1. + (rms / tolerance).powi(2)));
+    (best.confidence >= minimum_confidence).then_some(best)
+}
+
+/// White, cyan and orange map lines are fitted independently. Safe-zone white
+/// takes precedence over the current-zone cyan/orange ring in the same frame.
+pub fn classified_points(img: &RgbImage) -> [Vec<Point>; 3] {
+    let mut groups = [vec![], vec![], vec![]];
     for (x, y, c) in img.enumerate_pixels() {
         let [r, g, b] = c.0;
-        if r.min(g).min(b) > 220 {
-            groups[0].push((x as f64, y as f64))
-        } else if r > 210 && (75..200).contains(&g) && b < 90 {
-            groups[1].push((x as f64, y as f64))
+        let point = (x as f64, y as f64);
+        if r.min(g).min(b) > 215 {
+            groups[0].push(point);
+        } else if (g > 145 && b > 145 && g.abs_diff(b) < 75 && g.saturating_sub(r) > 25)
+            || (b > 140 && r > 90 && b.saturating_sub(g) > 35)
+        {
+            groups[1].push(point);
+        } else if r > 200 && (65..205).contains(&g) && b < 110 && r.saturating_sub(g) > 35 {
+            groups[2].push(point);
         }
     }
-    let mut best = None;
-    let mut seed = 17u64;
-    for points in groups {
-        if points.len() < 24 {
-            continue;
+    groups
+}
+
+fn detect_groups(groups: &[Vec<Point>; 3], radius_range: (f64, f64)) -> Option<Ring> {
+    groups
+        .iter()
+        .filter_map(|points| fit_robust_points(points, radius_range, 0.))
+        .max_by(|a, b| a.confidence.total_cmp(&b.confidence))
+}
+
+pub fn detect(img: &RgbImage) -> Option<Ring> {
+    detect_groups(
+        &classified_points(img),
+        (4., img.width().max(img.height()) as f64),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct GradientPoint {
+    x: f64,
+    y: f64,
+    nx: f64,
+    ny: f64,
+}
+
+fn gradient_points(img: &RgbImage) -> Vec<GradientPoint> {
+    let mut points = Vec::new();
+    let luma = |x: u32, y: u32| {
+        let pixel = img.get_pixel(x, y).0;
+        (pixel[0] as f64 + pixel[1] as f64 + pixel[2] as f64) / 3.
+    };
+    for y in 1..img.height() - 1 {
+        for x in 1..img.width() - 1 {
+            let gx = luma(x + 1, y) - luma(x - 1, y);
+            let gy = luma(x, y + 1) - luma(x, y - 1);
+            let magnitude = gx.hypot(gy);
+            if magnitude >= 10. {
+                points.push(GradientPoint {
+                    x: x as f64,
+                    y: y as f64,
+                    nx: gx / magnitude,
+                    ny: gy / magnitude,
+                });
+            }
         }
-        let mut pick = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            points[(seed >> 32) as usize % points.len()]
-        };
-        let near = |r: &Ring, (x, y): Point| ((x - r.cx).hypot(y - r.cy) - r.radius).abs() < 3.;
-        let sample = points.iter().step_by((points.len() / 3000).max(1));
-        let candidate = (0..160)
-            .filter_map(|_| fit(&[pick(), pick(), pick()]))
-            .filter(|r| r.radius >= 6. && r.radius <= img.width().max(img.height()) as f64)
-            .max_by_key(|r| sample.clone().filter(|&&p| near(r, p)).count());
-        if let Some(c) = candidate {
-            let support: Vec<_> = points.iter().copied().filter(|&p| near(&c, p)).collect();
-            if let Some(mut r) = fit(&support) {
-                let mut bins = [false; 36];
-                for &(x, y) in &support {
-                    bins[(((y - r.cy).atan2(x - r.cx).to_degrees() + 180.) / 10.) as usize % 36] =
-                        true
-                }
-                r.confidence = bins.iter().filter(|&&v| v).count() as f64 / 36.
-                    * support.len() as f64
-                    / points.len() as f64;
-                if r.confidence > 0.12
-                    && best
-                        .as_ref()
-                        .is_none_or(|b: &Ring| b.confidence < r.confidence)
-                {
-                    best = Some(r)
+    }
+    points
+}
+
+/// Normal-guided RANSAC handles faint, translucent rings without lowering the
+/// color threshold enough to admit map labels and terrain as ring pixels.
+fn fit_gradient(img: &RgbImage, radius_range: (f64, f64), prior: Option<Ring>) -> Option<Ring> {
+    let points = gradient_points(img);
+    if points.len() < 48 {
+        return None;
+    }
+    let cross = |ax: f64, ay: f64, bx: f64, by: f64| ax * by - ay * bx;
+    let mut seed = 91u64;
+    let mut pick = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        points[(seed >> 32) as usize % points.len()]
+    };
+    let stride = (points.len() / 4000).max(1);
+    let tolerance = (radius_range.1 * 0.008).clamp(1.5, 3.5);
+    let candidate = (0..6000)
+        .filter_map(|_| {
+            let a = pick();
+            let b = pick();
+            let denominator = cross(a.nx, a.ny, b.nx, b.ny);
+            if denominator.abs() < 0.12 {
+                return None;
+            }
+            let t = cross(b.x - a.x, b.y - a.y, b.nx, b.ny) / denominator;
+            let cx = a.x + t * a.nx;
+            let cy = a.y + t * a.ny;
+            let radius = ((a.x - cx).hypot(a.y - cy) + (b.x - cx).hypot(b.y - cy)) / 2.;
+            if !(radius_range.0..=radius_range.1).contains(&radius)
+                || cx < -radius
+                || cy < -radius
+                || cx > img.width() as f64 + radius
+                || cy > img.height() as f64 + radius
+                || prior.is_some_and(|prior| {
+                    (cx - prior.cx).hypot(cy - prior.cy) > prior.radius * 0.2
+                        || (radius - prior.radius).abs() > prior.radius * 0.2
+                })
+            {
+                return None;
+            }
+            Some(Ring {
+                cx,
+                cy,
+                radius,
+                confidence: 0.,
+            })
+        })
+        .max_by_key(|ring| {
+            points
+                .iter()
+                .step_by(stride)
+                .filter(|point| {
+                    let dx = point.x - ring.cx;
+                    let dy = point.y - ring.cy;
+                    let distance = dx.hypot(dy);
+                    (distance - ring.radius).abs() <= tolerance
+                        && distance > 0.
+                        && ((point.nx * dx + point.ny * dy) / distance).abs() > 0.65
+                })
+                .count()
+        })?;
+    let support: Vec<Point> = points
+        .iter()
+        .filter(|point| {
+            let dx = point.x - candidate.cx;
+            let dy = point.y - candidate.cy;
+            let distance = dx.hypot(dy);
+            (distance - candidate.radius).abs() <= tolerance
+                && distance > 0.
+                && ((point.nx * dx + point.ny * dy) / distance).abs() > 0.6
+        })
+        .map(|point| (point.x, point.y))
+        .collect();
+    let mut best = least_squares(&support)?;
+    let mut bins = [false; 36];
+    for &(x, y) in &support {
+        let angle = (y - best.cy).atan2(x - best.cx).to_degrees() + 180.;
+        bins[(angle / 10.) as usize % 36] = true;
+    }
+    let coverage = bins.iter().filter(|&&v| v).count() as f64 / 36.;
+    best.confidence = coverage * support.len() as f64 / points.len() as f64;
+    (support.len() >= 36 && best.confidence >= 0.025).then_some(best)
+}
+
+fn fit_shaded_circle(img: &RgbImage) -> Option<Ring> {
+    let gray = imageops::grayscale(&imageops::resize(
+        img,
+        240,
+        240,
+        imageops::FilterType::Triangle,
+    ));
+    let score = |cx: i32, cy: i32, radius: i32, samples: usize| {
+        let mut score = 0;
+        for i in 0..samples {
+            let angle = i as f64 * std::f64::consts::TAU / samples as f64;
+            let point = |r: f64| {
+                (
+                    (cx as f64 + angle.cos() * r).round() as i32,
+                    (cy as f64 + angle.sin() * r).round() as i32,
+                )
+            };
+            let inside = point(radius as f64 - 2.);
+            let outside = point(radius as f64 + 2.);
+            if [inside, outside]
+                .into_iter()
+                .any(|(x, y)| x < 0 || y < 0 || x >= 240 || y >= 240)
+            {
+                continue;
+            }
+            let a = gray.get_pixel(inside.0 as u32, inside.1 as u32)[0] as i32;
+            let b = gray.get_pixel(outside.0 as u32, outside.1 as u32)[0] as i32;
+            score += (a - b).clamp(-20, 20);
+        }
+        score
+    };
+    let mut best = (0, 0, 0, 0);
+    for radius in (40..=112).step_by(4) {
+        for cy in (24..216).step_by(4) {
+            for cx in (24..216).step_by(4) {
+                let score = score(cx, cy, radius, 48);
+                if score > best.0 {
+                    best = (score, cx, cy, radius);
                 }
             }
         }
     }
-    best
+    if best.0 == 0 {
+        return None;
+    }
+    let (_, coarse_x, coarse_y, coarse_radius) = best;
+    best = (0, 0, 0, 0);
+    for radius in coarse_radius - 4..=coarse_radius + 4 {
+        for cy in coarse_y - 4..=coarse_y + 4 {
+            for cx in coarse_x - 4..=coarse_x + 4 {
+                let score = score(cx, cy, radius, 96);
+                if score > best.0 {
+                    best = (score, cx, cy, radius);
+                }
+            }
+        }
+    }
+    let scale = img.width() as f64 / 240.;
+    Some(Ring {
+        cx: best.1 as f64 * scale,
+        cy: best.2 as f64 * scale,
+        radius: best.3 as f64 * scale,
+        confidence: best.0 as f64 / (96. * 20.),
+    })
+}
+
+/// The M-key map viewport is rectangular at 1080p. Normalize it to the square
+/// map-pack coordinate system before fitting so circles do not become ellipses.
+pub fn detect_full_map(img: &RgbImage) -> Option<(Ring, u32)> {
+    let side = img.width().max(img.height());
+    if side < 32 {
+        return None;
+    }
+    let square = imageops::resize(img, side, side, imageops::FilterType::Triangle);
+    let range = (side as f64 * 0.005, side as f64 * 0.65);
+    let color = detect_groups(&classified_points(&square), range);
+    let gradient = fit_gradient(&square, range, None);
+    let shaded = fit_shaded_circle(&square).map(|seed| {
+        fit_gradient(&square, range, Some(seed))
+            .map(|mut refined| {
+                refined.confidence = refined.confidence.max(seed.confidence * 0.8);
+                refined
+            })
+            .unwrap_or(seed)
+    });
+    [color, gradient, shaded]
+        .into_iter()
+        .flatten()
+        .max_by(|a, b| a.confidence.total_cmp(&b.confidence))
+        .map(|ring| (ring, side))
+}
+
+#[test]
+fn full_circle_fit_is_subpixel_and_rejects_outliers() {
+    let expected = (120.35, 87.65, 54.25);
+    let mut points: Vec<_> = (0..720)
+        .map(|i| {
+            let a = i as f64 * std::f64::consts::TAU / 720.;
+            (
+                expected.0 + expected.2 * a.cos(),
+                expected.1 + expected.2 * a.sin(),
+            )
+        })
+        .collect();
+    points.extend((0..200).map(|i| (i as f64 * 0.7, 173.)));
+    let ring = fit_robust_points(&points, (40., 70.), 0.5).unwrap();
+    assert!((ring.cx - expected.0).abs() < 0.02, "{ring:?}");
+    assert!((ring.cy - expected.1).abs() < 0.02, "{ring:?}");
+    assert!((ring.radius - expected.2).abs() < 0.02, "{ring:?}");
+}
+
+#[test]
+fn cyan_safe_zone_is_detected_on_a_realistic_map_background() {
+    let img = RgbImage::from_fn(320, 240, |x, y| {
+        let d = (x as f64 - 157.4).hypot(y as f64 - 119.6);
+        if (d - 82.2).abs() < 1.1 {
+            image::Rgb([45, 205, 215])
+        } else {
+            image::Rgb([50 + (x % 30) as u8, 55 + (y % 25) as u8, 60])
+        }
+    });
+    let ring = detect(&img).unwrap();
+    assert!((ring.cx - 157.4).abs() < 0.2, "{ring:?}");
+    assert!((ring.cy - 119.6).abs() < 0.2, "{ring:?}");
+    assert!((ring.radius - 82.2).abs() < 0.2, "{ring:?}");
 }
 
 /// Require a square viewport with a sustained contrast step on both sides.

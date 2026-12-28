@@ -65,7 +65,8 @@ fn circle() {
         assert!(
             (r.cx - 145.).hypot(r.cy - 97.) < 0.5
                 && (r.radius - 74.).abs() < 0.5
-                && r.confidence > 0.8
+                && r.confidence > 0.8,
+            "{r:?}"
         );
     }
 }

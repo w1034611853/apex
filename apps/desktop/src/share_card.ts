@@ -1,4 +1,5 @@
 import { Actor, Review, trackSegments } from "./data";
+import { normalizeRingZones } from "./ringAnalysis";
 
 export const SHARE_CARD_WIDTH = 1200;
 export const SHARE_CARD_HEIGHT = 720;
@@ -197,9 +198,7 @@ function drawMap(
       "rgba(133, 169, 190, .13)",
     );
   }
-  for (const zone of review.ring_zones.filter(
-    (zone) => zone.round >= 1 && zone.round <= 4,
-  )) {
+  for (const zone of normalizeRingZones(review.ring_zones)) {
     const center = point(zone.center_x, zone.center_y);
     context.strokeStyle = "rgba(103, 170, 246, .78)";
     context.fillStyle = "rgba(62, 131, 210, .055)";

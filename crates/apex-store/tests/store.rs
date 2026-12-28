@@ -39,6 +39,9 @@ fn sample(id: &str, map: &str) -> Review {
             round: 1,
             radius: 20.,
             kind: "next".into(),
+            source: "minimap_arc".into(),
+            closing_started_at_ms: Some(30),
+            closed_at_ms: Some(40),
             ..Default::default()
         }],
     }
@@ -239,7 +242,7 @@ fn account_migration_is_safe_for_fresh_and_v3_databases() -> rusqlite::Result<()
     let raw = rusqlite::Connection::open(&fresh)?;
     assert_eq!(
         raw.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-        8
+        9
     );
     assert_eq!(
         raw.query_row(
@@ -276,6 +279,9 @@ fn account_migration_is_safe_for_fresh_and_v3_databases() -> rusqlite::Result<()
     assert_eq!(legacy.track_points[0].actor, "self");
     assert_eq!(legacy.track_points[0].segment_id, 0);
     assert_eq!(legacy.ring_zones.len(), 1);
+    assert_eq!(legacy.ring_zones[0].source, "legacy");
+    assert_eq!(legacy.ring_zones[0].closing_started_at_ms, None);
+    assert_eq!(legacy.ring_zones[0].closed_at_ms, None);
     assert_eq!(db.list_accounts()?[0].account_name, "");
     drop(db);
     assert_eq!(Store::open(&upgraded)?.review("legacy")?, Some(legacy));

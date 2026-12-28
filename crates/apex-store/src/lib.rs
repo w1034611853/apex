@@ -174,7 +174,7 @@ impl Default for TrackPoint {
         }
     }
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RingZone {
     pub round: i64,
     pub timestamp_ms: i64,
@@ -183,6 +183,31 @@ pub struct RingZone {
     pub radius: f64,
     pub kind: String,
     pub confidence: f64,
+    #[serde(default = "default_ring_source")]
+    pub source: String,
+    #[serde(default)]
+    pub closing_started_at_ms: Option<i64>,
+    #[serde(default)]
+    pub closed_at_ms: Option<i64>,
+}
+fn default_ring_source() -> String {
+    "legacy".into()
+}
+impl Default for RingZone {
+    fn default() -> Self {
+        Self {
+            round: 0,
+            timestamp_ms: 0,
+            center_x: 0.,
+            center_y: 0.,
+            radius: 0.,
+            kind: String::new(),
+            confidence: 0.,
+            source: default_ring_source(),
+            closing_started_at_ms: None,
+            closed_at_ms: None,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 
@@ -227,7 +252,7 @@ impl Store {
                 tx.execute_batch(include_str!("002.sql"))?
             }
             1 => tx.execute_batch(include_str!("002.sql"))?,
-            2 | 3 | 4 | 5 | 6 | 7 | 8 => (),
+            2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => (),
             v => {
                 return Err(rusqlite::Error::InvalidParameterName(format!(
                     "unsupported schema version {v}"
@@ -251,6 +276,9 @@ impl Store {
         }
         if version < 8 {
             tx.execute_batch(include_str!("008.sql"))?;
+        }
+        if version < 9 {
+            tx.execute_batch(include_str!("009.sql"))?;
         }
         tx.commit()?;
         Ok(Self(db))
@@ -356,8 +384,8 @@ impl Store {
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO ring_zones
-                (match_id, round, timestamp_ms, center_x, center_y, radius, kind, confidence)
-                VALUES (?,?,?,?,?,?,?,?)",
+                (match_id, round, timestamp_ms, center_x, center_y, radius, kind, confidence, source, closing_started_at_ms, closed_at_ms)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             )?;
             for v in bundle.ring_zones.iter() {
                 stmt.execute(params![
@@ -368,7 +396,10 @@ impl Store {
                     v.center_y,
                     v.radius,
                     v.kind,
-                    v.confidence
+                    v.confidence,
+                    v.source,
+                    v.closing_started_at_ms,
+                    v.closed_at_ms
                 ])?;
             }
         }
@@ -758,7 +789,7 @@ impl Store {
             .collect::<Result<Vec<_>>>()?;
         let ring_zones = tx
             .prepare(
-                "SELECT round, timestamp_ms, center_x, center_y, radius, kind, confidence
+                "SELECT round, timestamp_ms, center_x, center_y, radius, kind, confidence, source, closing_started_at_ms, closed_at_ms
              FROM ring_zones
              WHERE match_id=? ORDER BY timestamp_ms, rowid",
             )?
@@ -771,6 +802,9 @@ impl Store {
                     radius: row.get(4)?,
                     kind: row.get(5)?,
                     confidence: row.get(6)?,
+                    source: row.get(7)?,
+                    closing_started_at_ms: row.get(8)?,
+                    closed_at_ms: row.get(9)?,
                 })
             })?
             .collect::<Result<Vec<_>>>()?;

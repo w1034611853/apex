@@ -33,6 +33,10 @@ pub struct Pack {
     pub pois: BTreeMap<String, [f64; 2]>,
     #[serde(default = "default_big_map")]
     pub big_map: Roi,
+    #[serde(default = "default_ring_map")]
+    pub ring_map: Roi,
+    #[serde(default = "default_ring_radius_ranges")]
+    pub ring_radius_ranges: [[f64; 2]; crate::calibration::MAX_RING_ROUNDS],
     pub minimap: Roi,
     pub map_width_fraction: f64,
     pub summary: BTreeMap<String, Roi>,
@@ -139,6 +143,19 @@ pub fn crop_geometry(i: &GrayImage, r: Roi, geometry: FrameGeometry) -> Option<G
 
 fn default_big_map() -> Roi {
     [0.246875, 0.05, 0.50625, 0.9]
+}
+
+fn default_ring_map() -> Roi {
+    [
+        0.2526041666666667,
+        0.08148148148148149,
+        0.4947916666666667,
+        0.7777777777777778,
+    ]
+}
+
+fn default_ring_radius_ranges() -> [[f64; 2]; crate::calibration::MAX_RING_ROUNDS] {
+    crate::calibration::DEFAULT_RING_RADIUS_RANGES
 }
 
 #[test]

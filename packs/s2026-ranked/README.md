@@ -37,9 +37,13 @@ under engine/tests/fixtures. Coordinates are [left, top, width, height].
   only 240×24. The seven numeric summary rectangles and 0.16 scale are
   inherited example defaults. Legend and centered 90%-height map viewport
   [0.246875,0.05,0.50625,0.9] are estimates. POIs are approximate label
-  anchors from the upper left. Verify with full frames and paired landmarks
-  as described in ../README.md before relying on stats or trajectories.
-* Automatic rings assume an unzoomed square map and dark side panels.
-  Scans run at most once per second and accept successive radii shrinking
-  by over 10%. Round numbers follow observed circles. Explicit ring crops
-  and death timestamps independently replace their automatic results.
+  anchors from the upper left. The M-key content rectangle ring_map is measured
+  from a 1920×1080 ranked frame; ring_radius_ranges use normalized 1000×1000
+  map coordinates. Verify both with full frames and paired landmarks as
+  described in ../README.md before relying on stats or trajectories.
+* Automatic rings register M-map pan/zoom against the map artwork when
+  available, then fit white, cyan and orange circles. Without it, minimap arc
+  points are projected through the player fix and accumulated
+  across frames before fitting. Radius ranges and nested containment reject
+  outliers; full-map fits take precedence over minimap arcs. Explicit ring
+  crops and death timestamps independently replace their automatic results.

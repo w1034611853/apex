@@ -384,6 +384,29 @@ h1 {
     stroke-opacity: 0.35;
   }
 }
+.ring-analysis {
+  display: grid;
+  margin-top: 12px;
+  padding: 10px 12px;
+  gap: 8px;
+  border: 1px solid #293747;
+  border-radius: 6px;
+  background: #101722;
+}
+.ring-analysis-rounds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.ring-analysis-rounds .ant-btn {
+  height: auto;
+  padding: 4px 7px;
+  color: #9fb4c8;
+  font-size: 11px;
+}
+.ring-analysis-rounds .ant-btn-primary {
+  color: #fff;
+}
 .events {
   max-height: 390px;
   overflow: auto;
