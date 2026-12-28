@@ -1,0 +1,169 @@
+import { useEffect, useState } from "react";
+import {
+  Alert,
+  Col,
+  Form,
+  Input,
+  InputNumber,
+  Modal,
+  Row as GridRow,
+  Typography,
+  message,
+} from "antd";
+import {
+  getMatchSnapshot,
+  MatchDetails,
+  Row,
+  updateMatchDetails,
+} from "./data";
+
+export default function MatchEditModal({
+  match,
+  open,
+  onClose,
+  onSaved,
+}: {
+  match: Row | null;
+  open: boolean;
+  onClose: () => void;
+  onSaved: (accountName: string) => void | Promise<void>;
+}) {
+  const [form] = Form.useForm<MatchDetails>();
+  const [snapshot, setSnapshot] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    setSnapshot(null);
+    if (open && match?.game.review_snapshot_path)
+      getMatchSnapshot(match.game.id)
+        .then((data) => {
+          if (live) setSnapshot(data);
+        })
+        .catch((error) => message.error(`读取结算快照失败：${String(error)}`));
+    return () => {
+      live = false;
+    };
+  }, [open, match?.game.id, match?.game.review_snapshot_path]);
+
+  if (!match) return null;
+  const stats = match.stats;
+
+  async function save(values: MatchDetails) {
+    if (!match) return;
+    setSaving(true);
+    try {
+      if (!(await updateMatchDetails(match.game.id, values)))
+        throw new Error("未找到对局");
+      await onSaved(values.account_name);
+      message.success("对局数据已更新并标记为已核对");
+      onClose();
+    } catch (error) {
+      message.error(`保存对局失败：${String(error)}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Modal
+      title="编辑 / 核对对局"
+      open={open}
+      onCancel={onClose}
+      onOk={() => form.submit()}
+      okText="保存并确认"
+      cancelText="取消"
+      confirmLoading={saving}
+      width={900}
+      destroyOnClose
+    >
+      {match.game.review_note && (
+        <Alert
+          type="warning"
+          showIcon
+          message={match.game.review_note}
+          style={{ marginBottom: 16 }}
+        />
+      )}
+      {snapshot && (
+        <div style={{ marginBottom: 20, textAlign: "center" }}>
+          <Typography.Text type="secondary">结算快照</Typography.Text>
+          <img
+            src={snapshot}
+            alt="对局结算快照"
+            style={{
+              display: "block",
+              width: "100%",
+              maxHeight: 360,
+              objectFit: "contain",
+              marginTop: 8,
+              background: "#0c0e13",
+            }}
+          />
+        </div>
+      )}
+      <Form<MatchDetails>
+        form={form}
+        layout="vertical"
+        onFinish={save}
+        initialValues={{
+          map_name: match.game.map_name,
+          legend: match.game.legend,
+          placement: stats?.placement ?? null,
+          kills: stats?.kills ?? null,
+          assists: stats?.assists ?? null,
+          knocks: stats?.knocks ?? null,
+          damage: stats?.damage ?? null,
+          rank_tier: stats?.rank_tier ?? "",
+          rank_points: stats?.rank_points ?? null,
+          rp_delta: stats?.rp_delta ?? null,
+          account_name: match.game.account_name,
+        }}
+      >
+        <GridRow gutter={16}>
+          <Col span={12}>
+            <Form.Item name="map_name" label="地图" rules={[{ required: true }]}>
+              <Input />
+            </Form.Item>
+          </Col>
+          <Col span={12}>
+            <Form.Item name="legend" label="传奇" rules={[{ required: true }]}>
+              <Input />
+            </Form.Item>
+          </Col>
+          {[
+            ["placement", "排名", 1, 60],
+            ["kills", "击杀", 0, 60],
+            ["assists", "助攻", 0, 60],
+            ["knocks", "击倒", 0, 60],
+            ["damage", "伤害", 0, 30000],
+            ["rank_points", "总 RP", 0, 999999],
+            ["rp_delta", "RP 变化", -1000, 1000],
+          ].map(([name, label, min, max]) => (
+            <Col span={8} key={String(name)}>
+              <Form.Item name={name as keyof MatchDetails} label={String(label)}>
+                <InputNumber
+                  aria-label={String(label)}
+                  min={Number(min)}
+                  max={Number(max)}
+                  precision={0}
+                  style={{ width: "100%" }}
+                />
+              </Form.Item>
+            </Col>
+          ))}
+          <Col span={12}>
+            <Form.Item name="rank_tier" label="段位">
+              <Input allowClear placeholder="例如 Platinum II / 铂金 II" />
+            </Form.Item>
+          </Col>
+          <Col span={12}>
+            <Form.Item name="account_name" label="账号名称">
+              <Input allowClear />
+            </Form.Item>
+          </Col>
+        </GridRow>
+      </Form>
+    </Modal>
+  );
+}

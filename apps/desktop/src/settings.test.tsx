@@ -5,8 +5,11 @@ import SettingsPage from "./SettingsPage";
 import {
   AUTO_START_WATCH_KEY,
   DEFAULT_PREFERENCES,
+  MINIMIZE_TO_TRAY_KEY,
   persistAutoStartWatch,
+  persistMinimizeToTray,
   readAutoStartWatch,
+  readMinimizeToTray,
   setAutostartEnabled,
 } from "./settings";
 
@@ -49,6 +52,20 @@ test("auto-start-watch preference persists and reads its real value", () => {
   expect(readAutoStartWatch(storage)).toBe(false);
 });
 
+test("minimize-to-tray defaults on and persists the selected value", () => {
+  const values = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: vi.fn((key: string, value: string) => values.set(key, value)),
+  };
+  expect(readMinimizeToTray(storage)).toBe(true);
+  persistMinimizeToTray(false, storage);
+  expect(storage.setItem).toHaveBeenLastCalledWith(MINIMIZE_TO_TRAY_KEY, "false");
+  expect(readMinimizeToTray(storage)).toBe(false);
+  persistMinimizeToTray(true, storage);
+  expect(readMinimizeToTray(storage)).toBe(true);
+});
+
 test("settings page exposes version, recording preferences, and update actions", () => {
   const markup = renderToStaticMarkup(
     <SettingsPage
@@ -69,6 +86,7 @@ test("settings page exposes version, recording preferences, and update actions",
   expect(markup).toContain("v0.2.1");
   expect(markup).toContain("启动与后台行为");
   expect(markup).toContain("启动后自动开启游戏监控");
+  expect(markup).toContain("关闭窗口时最小化到系统托盘");
   expect(markup).toContain("G:\\Outplayed");
   expect(markup).toContain("21:9");
   expect(markup).toContain("检查更新");

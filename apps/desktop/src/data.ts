@@ -10,11 +10,15 @@ export type Row = {
     account_name: string;
     teammate_1_name: string | null;
     teammate_2_name: string | null;
+    needs_review: boolean;
+    review_note: string | null;
+    review_snapshot_path: string | null;
   };
   stats:
     | ({ [K in keyof Demo["stats"]]: number | null } & {
         rank_tier?: string | null;
         rank_points?: number | null;
+        knocks?: number | null;
       })
     | null;
   deaths: number;
@@ -151,6 +155,9 @@ export const sample = demos.map((r) => ({
     account_name: "演示账号",
     teammate_1_name: null,
     teammate_2_name: null,
+    needs_review: false,
+    review_note: null,
+    review_snapshot_path: null,
   },
   track_points: r.track_points as TrackPoint[],
   deaths: r.combat_events.filter((e) => e.kind === "death").length,
@@ -216,6 +223,50 @@ export const review = async (matchId: string) =>
   desktop
     ? invoke<Review>("get_match_review", { matchId })
     : sample.find((r) => r.game.id === matchId)!;
+export type MatchDetails = {
+  map_name: string;
+  legend: string;
+  placement: number | null;
+  kills: number | null;
+  assists: number | null;
+  knocks: number | null;
+  damage: number | null;
+  rank_tier: string | null;
+  rank_points: number | null;
+  rp_delta: number | null;
+  account_name: string;
+};
+
+export async function updateMatchDetails(matchId: string, details: MatchDetails) {
+  if (desktop)
+    return invoke<boolean>("update_match_details", { matchId, details });
+  const row = sample.find((row) => row.game.id === matchId);
+  if (!row) return false;
+  Object.assign(row.game, {
+    map_name: details.map_name,
+    legend: details.legend,
+    account_name: details.account_name,
+    needs_review: false,
+    review_note: null,
+  });
+  Object.assign(row.stats, {
+    placement: details.placement,
+    kills: details.kills,
+    assists: details.assists,
+    knocks: details.knocks,
+    damage: details.damage,
+    rank_tier: details.rank_tier,
+    rank_points: details.rank_points,
+    rp_delta: details.rp_delta,
+  });
+  return true;
+}
+
+export async function getMatchSnapshot(matchId: string) {
+  if (!desktop) return null;
+  return invoke<string | null>("get_match_snapshot", { matchId });
+}
+
 export const heat = async (
   mapName: string,
   kindFilter: string,

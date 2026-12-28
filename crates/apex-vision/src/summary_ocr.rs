@@ -576,7 +576,7 @@ fn legend_dialogue(text: &str) -> bool {
     })
 }
 
-fn semantic(raw: &str) -> SummaryStats {
+pub(crate) fn semantic(raw: &str) -> SummaryStats {
     let text: String = raw
         .chars()
         .filter(|c| !c.is_whitespace())

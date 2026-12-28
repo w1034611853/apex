@@ -73,6 +73,7 @@ import {
   Actor,
 } from "./data";
 import BatchImportCard from "./BatchImportCard";
+import MatchEditModal from "./MatchEditModal";
 import SettingsPage from "./SettingsPage";
 import UpdateModal from "./UpdateModal";
 import { useUpdater } from "./updater";
@@ -80,6 +81,7 @@ import {
   DEFAULT_PREFERENCES,
   Preferences,
   readAutoStartWatch,
+  readMinimizeToTray,
 } from "./settings";
 import "./style.css";
 const options = (values: string[]) =>
@@ -148,11 +150,13 @@ type Totals = ReturnType<typeof aggregate>;
 function Overview({
   rows,
   open,
+  edit,
   totals,
   showAccount,
 }: {
   rows: Row[];
   open: (id: string) => void;
+  edit: (row: Row) => void;
   totals?: Totals;
   showAccount: boolean;
 }) {
@@ -226,8 +230,16 @@ function Overview({
           columns={[
             {
               title: "时间",
-              render: (_, r) =>
-                new Date(r.game.started_at).toLocaleString("zh-CN"),
+              render: (_, r) => (
+                <Space>
+                  {new Date(r.game.started_at).toLocaleString("zh-CN")}
+                  {r.game.needs_review && (
+                    <Tooltip title={r.game.review_note || "请核对对局数据"}>
+                      <Tag color="amber">待确认</Tag>
+                    </Tooltip>
+                  )}
+                </Space>
+              ),
             },
             ...(showAccount
               ? [
@@ -283,6 +295,20 @@ function Overview({
                     {signed(r.stats.rp_delta)}
                   </b>
                 ),
+            },
+            {
+              title: "操作",
+              render: (_, r) => (
+                <Button
+                  size="small"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    edit(r);
+                  }}
+                >
+                  编辑 / 核对
+                </Button>
+              ),
             },
           ]}
         />
@@ -1625,6 +1651,7 @@ function App() {
       () => localStorage.getItem(ACCOUNT_PREFERENCE) ?? ALL_ACCOUNTS,
     ),
     [managing, setManaging] = useState(false),
+    [editing, setEditing] = useState<Row | null>(null),
     [updateOpen, setUpdateOpen] = useState(false),
     [recording, setRecording] = useState(false),
     [revision, setRevision] = useState(0),
@@ -1643,6 +1670,13 @@ function App() {
     choose(id);
     go("1");
   }
+  useEffect(() => {
+    if (!desktop) return;
+    const unlisten = listen("tray-check-updates", () => openUpdates(true));
+    return () => {
+      void unlisten.then((stop) => stop());
+    };
+  }, [updater.check]);
   function selectAccount(next: string) {
     localStorage.setItem(ACCOUNT_PREFERENCE, next);
     setAccount(next);
@@ -1657,11 +1691,15 @@ function App() {
       }).catch(fail);
   }
   useEffect(() => {
-    if (desktop)
+    if (desktop) {
+      invoke("set_minimize_to_tray", {
+        enabled: readMinimizeToTray(),
+      }).catch(fail);
       invoke<Preferences>("get_preferences")
         .then(configure)
         .catch(fail)
         .finally(() => markPreferencesLoaded(true));
+    }
   }, []);
   useEffect(() => {
     if (
@@ -1861,6 +1899,12 @@ function App() {
           install={() => void updater.install()}
           restart={() => void updater.restart()}
         />
+        <MatchEditModal
+          match={editing}
+          open={editing !== null}
+          onClose={() => setEditing(null)}
+          onSaved={async () => refresh()}
+        />
         <RecorderPanel
           visible={page === "3"}
           refresh={(ready, savedAccount) =>
@@ -1903,6 +1947,7 @@ function App() {
           <Overview
             rows={rows}
             open={open}
+            edit={setEditing}
             totals={totals}
             showAccount={account === ALL_ACCOUNTS}
           />
@@ -1930,6 +1975,20 @@ function App() {
                 ].join(" · "),
               }))}
             />
+            <Button
+              disabled={!r}
+              onClick={() => {
+                const selected = rows.find((row) => row.game.id === r?.game.id);
+                if (selected) setEditing(selected);
+              }}
+            >
+              编辑 / 核对
+            </Button>
+            {r?.game.needs_review && (
+              <Tooltip title={r.game.review_note || "请核对对局数据"}>
+                <Tag color="amber">待确认</Tag>
+              </Tooltip>
+            )}
             {r?.stats && (
               <Tag color="cyan">
                 段位 {r.stats.rank_tier ?? "—"} · 排位分{" "}

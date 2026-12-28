@@ -2,10 +2,11 @@
 mod batch;
 mod desktop;
 mod media;
-use apex_store::{AccountSummary, Filter, HeatPoint, Match, Review, Stats, Store};
+mod window_focus;
+use apex_store::{AccountSummary, Filter, HeatPoint, Match, MatchDetails, Review, Stats, Store};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 type Result<T> = std::result::Result<T, String>;
 fn run<T>(app: &AppHandle, f: impl FnOnce(&mut Store, PathBuf) -> anyhow::Result<T>) -> Result<T> {
     (|| -> anyhow::Result<T> {
@@ -105,8 +106,7 @@ fn get_match_review(app: AppHandle, match_id: String) -> Result<Review> {
     })
 }
 fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let value = (u32::from(chunk[0]) << 16)
@@ -140,6 +140,28 @@ fn map_image_data_url_uses_standard_base64() {
             .starts_with("data:image/jpeg;base64,/9j/")
     );
 }
+#[tauri::command]
+fn update_match_details(app: AppHandle, match_id: String, details: MatchDetails) -> Result<bool> {
+    run(&app, |db, _| {
+        Ok(db.update_match_details(&match_id, &details)?)
+    })
+}
+
+#[tauri::command]
+fn get_match_snapshot(app: AppHandle, match_id: String) -> Result<Option<String>> {
+    run(&app, |db, _| {
+        let path = db
+            .review(&match_id)?
+            .and_then(|review| review.game.review_snapshot_path);
+        let Some(path) = path else { return Ok(None) };
+        match std::fs::read(path) {
+            Ok(jpeg) => Ok(Some(format!("data:image/jpeg;base64,{}", base64(&jpeg)))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    })
+}
+
 #[tauri::command]
 fn get_heatmap(
     app: AppHandle,
@@ -311,6 +333,61 @@ async fn simulate_live_video(
     .await
     .map_err(|e| e.to_string())?
 }
+fn restore_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        window_focus::bring_forward(&window);
+    }
+}
+
+fn setup_tray(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use tauri::{
+        menu::{Menu, MenuItem},
+        tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    };
+    let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+    let toggle = MenuItem::with_id(app, "toggle", "切换自动监控", true, None::<&str>)?;
+    let update = MenuItem::with_id(app, "update", "检查更新", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "彻底退出", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &toggle, &update, &quit])?;
+    let mut tray = TrayIconBuilder::new()
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .tooltip("Apex Replay")
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => restore_main_window(app),
+            "toggle" => {
+                if let Err(error) = desktop::toggle_auto_watch(app) {
+                    eprintln!("切换自动监控失败: {error}");
+                }
+            }
+            "update" => {
+                restore_main_window(app);
+                let _ = app.emit_to("main", "tray-check-updates", ());
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => restore_main_window(tray.app_handle()),
+            _ => {}
+        });
+    if let Some(icon) = app.default_window_icon().cloned() {
+        tray = tray.icon(icon);
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
 fn main() {
     let builder = tauri::Builder::default().plugin(tauri_plugin_process::init());
     #[cfg(desktop)]
@@ -329,10 +406,23 @@ fn main() {
         })
         .manage(RecorderController::default())
         .manage(apex_recorder::batch_import::BatchImportController::default())
-        .setup(desktop::setup)
+        .setup(|app| {
+            desktop::setup(app)?;
+            setup_tray(app)
+        })
         .on_window_event(|w, e| {
-            if w.label() == "main" && matches!(e, tauri::WindowEvent::Destroyed) {
-                w.app_handle().exit(0)
+            if w.label() != "main" {
+                return;
+            }
+            match e {
+                tauri::WindowEvent::CloseRequested { api, .. }
+                    if desktop::minimize_to_tray(w.app_handle()) =>
+                {
+                    api.prevent_close();
+                    let _ = w.hide();
+                }
+                tauri::WindowEvent::Destroyed => w.app_handle().exit(0),
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -340,6 +430,7 @@ fn main() {
             desktop::get_preferences,
             desktop::save_recording_preferences,
             desktop::set_overlay_enabled,
+            desktop::set_minimize_to_tray,
             desktop::pick_folder,
             desktop::pick_video_file,
             desktop::open_folder,
@@ -352,6 +443,8 @@ fn main() {
             list_matches,
             get_stats_overview,
             get_match_review,
+            update_match_details,
+            get_match_snapshot,
             get_map_image,
             get_heatmap,
             list_accounts,

@@ -24,3 +24,35 @@ test("account IPC preserves empty unclassified names and uses camelCase argument
     newName: "MisakaMikoto008",
   });
 });
+
+test("match edits and snapshots use the Tauri IPC contract", async () => {
+  vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
+  const details = {
+    map_name: "风暴点",
+    legend: "恶灵",
+    placement: 2,
+    kills: 6,
+    assists: 3,
+    knocks: 7,
+    damage: 1800,
+    rank_tier: "Platinum II",
+    rank_points: 10450,
+    rp_delta: 128,
+    account_name: "MisakaMikoto008",
+  };
+  vi.mocked(invoke).mockResolvedValueOnce(true);
+  const { getMatchSnapshot, updateMatchDetails } = await import("./data");
+  await expect(updateMatchDetails("match", details)).resolves.toBe(true);
+  expect(invoke).toHaveBeenLastCalledWith("update_match_details", {
+    matchId: "match",
+    details,
+  });
+
+  vi.mocked(invoke).mockResolvedValueOnce("data:image/jpeg;base64,/9j/");
+  await expect(getMatchSnapshot("match")).resolves.toBe(
+    "data:image/jpeg;base64,/9j/",
+  );
+  expect(invoke).toHaveBeenLastCalledWith("get_match_snapshot", {
+    matchId: "match",
+  });
+});

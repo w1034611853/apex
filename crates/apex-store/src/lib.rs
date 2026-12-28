@@ -18,6 +18,26 @@ pub struct Match {
     pub account_name: String,
     pub teammate_1_name: Option<String>,
     pub teammate_2_name: Option<String>,
+    #[serde(default)]
+    pub needs_review: bool,
+    #[serde(default)]
+    pub review_note: Option<String>,
+    #[serde(default)]
+    pub review_snapshot_path: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MatchDetails {
+    pub map_name: String,
+    pub legend: String,
+    pub placement: Option<i64>,
+    pub kills: Option<i64>,
+    pub assists: Option<i64>,
+    pub knocks: Option<i64>,
+    pub damage: Option<i64>,
+    pub rank_tier: Option<String>,
+    pub rank_points: Option<i64>,
+    pub rp_delta: Option<i64>,
+    pub account_name: String,
 }
 fn trim_account_name<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
 where
@@ -25,7 +45,7 @@ where
 {
     Ok(String::deserialize(deserializer)?.trim().to_owned())
 }
-const MATCH_SELECT: &str = "SELECT id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, TRIM(COALESCE(account_name, '')), teammate_1_name, teammate_2_name FROM matches";
+const MATCH_SELECT: &str = "SELECT id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, TRIM(COALESCE(account_name, '')), teammate_1_name, teammate_2_name, needs_review, review_note, review_snapshot_path FROM matches";
 fn decode_match(row: &rusqlite::Row) -> Result<Match> {
     Ok(Match {
         id: row.get(0)?,
@@ -40,6 +60,9 @@ fn decode_match(row: &rusqlite::Row) -> Result<Match> {
         account_name: row.get::<_, String>(9)?.trim().to_owned(),
         teammate_1_name: row.get(10)?,
         teammate_2_name: row.get(11)?,
+        needs_review: row.get(12)?,
+        review_note: row.get(13)?,
+        review_snapshot_path: row.get(14)?,
     })
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -47,6 +70,8 @@ pub struct Stats {
     pub placement: Option<i64>,
     pub kills: Option<i64>,
     pub assists: Option<i64>,
+    #[serde(default)]
+    pub knocks: Option<i64>,
     pub participations: Option<i64>,
     pub damage: Option<i64>,
     pub survival_secs: Option<i64>,
@@ -95,6 +120,7 @@ impl Stats {
         let plausible = |value: Option<i64>, max: i64| value.filter(|v| (0..=max).contains(v));
         self.kills = plausible(self.kills, 60);
         self.assists = plausible(self.assists, 60);
+        self.knocks = plausible(self.knocks, 60);
         self.participations = plausible(self.participations, 60);
         self.damage = plausible(self.damage, 30000);
         self.rank_points = self
@@ -193,7 +219,7 @@ impl Store {
                 tx.execute_batch(include_str!("002.sql"))?
             }
             1 => tx.execute_batch(include_str!("002.sql"))?,
-            2 | 3 | 4 | 5 => (),
+            2 | 3 | 4 | 5 | 6 => (),
             v => {
                 return Err(rusqlite::Error::InvalidParameterName(format!(
                     "unsupported schema version {v}"
@@ -208,6 +234,9 @@ impl Store {
         }
         if version < 5 {
             tx.execute_batch(include_str!("005.sql"))?;
+        }
+        if version < 6 {
+            tx.execute_batch(include_str!("006.sql"))?;
         }
         tx.commit()?;
         Ok(Self(db))
@@ -233,8 +262,8 @@ impl Store {
         tx.execute("DELETE FROM matches WHERE id=?", [&m.id])?;
         tx.execute(
             "INSERT INTO matches
-                (id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, account_name, teammate_1_name, teammate_2_name)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, account_name, teammate_1_name, teammate_2_name, needs_review, review_note, review_snapshot_path)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 m.id,
                 m.started_at,
@@ -247,13 +276,16 @@ impl Store {
                 m.status,
                 account_name,
                 m.teammate_1_name,
-                m.teammate_2_name
+                m.teammate_2_name,
+                m.needs_review,
+                m.review_note,
+                m.review_snapshot_path
             ],
         )?;
         {
             let mut stmt=tx.prepare("INSERT INTO match_stats
-                (match_id, placement, kills, assists, participations, damage, survival_secs, rp_delta, rank_tier, rank_points)
-                VALUES (?,?,?,?,?,?,?,?,?,?)")?;
+                (match_id, placement, kills, assists, participations, damage, survival_secs, rp_delta, rank_tier, rank_points, knocks)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)")?;
             for v in bundle.stats.iter().cloned().map(Stats::sanitized) {
                 stmt.execute(params![
                     m.id,
@@ -265,7 +297,8 @@ impl Store {
                     v.survival_secs,
                     v.rp_delta,
                     v.rank_tier,
-                    v.rank_points
+                    v.rank_points,
+                    v.knocks
                 ])?;
             }
         }
@@ -380,6 +413,105 @@ impl Store {
         }
         tx.commit()?;
         Ok(changed)
+    }
+
+    pub fn update_match_details(&mut self, id: &str, details: &MatchDetails) -> Result<bool> {
+        let tx = self.0.transaction()?;
+        let changed = tx.execute(
+            "UPDATE matches SET map_name=?2, legend=?3, account_name=?4,
+                needs_review=0, review_note=NULL WHERE id=?1",
+            params![
+                id,
+                details.map_name.trim(),
+                details.legend.trim(),
+                details.account_name.trim()
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        let current = read_stats(&tx, id)?.unwrap_or_default();
+        let stats = Stats {
+            placement: details.placement,
+            kills: details.kills,
+            assists: details.assists,
+            knocks: details.knocks,
+            damage: details.damage,
+            rank_tier: details
+                .rank_tier
+                .as_deref()
+                .map(str::trim)
+                .filter(|tier| !tier.is_empty())
+                .map(str::to_owned),
+            rank_points: details.rank_points,
+            rp_delta: details.rp_delta,
+            ..current
+        }
+        .sanitized();
+        tx.execute(
+            "INSERT INTO match_stats
+                (match_id,placement,kills,assists,knocks,damage,rank_tier,rank_points,rp_delta)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(match_id) DO UPDATE SET
+                placement=excluded.placement,kills=excluded.kills,assists=excluded.assists,
+                knocks=excluded.knocks,damage=excluded.damage,rank_tier=excluded.rank_tier,
+                rank_points=excluded.rank_points,rp_delta=excluded.rp_delta",
+            params![
+                id,
+                stats.placement,
+                stats.kills,
+                stats.assists,
+                stats.knocks,
+                stats.damage,
+                stats.rank_tier,
+                stats.rank_points,
+                stats.rp_delta
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn apply_lobby_differential(
+        &mut self,
+        id: &str,
+        rank_tier: &str,
+        rank_points: i64,
+        diff: i64,
+    ) -> Result<bool> {
+        let tx = self.0.transaction()?;
+        let current = read_stats(&tx, id)?.unwrap_or_default();
+        let tier = current.rank_tier.is_none().then_some(rank_tier);
+        let points = (current.rank_points != Some(rank_points)).then_some(rank_points);
+        let mismatch = current
+            .rp_delta
+            .is_some_and(|ocr_delta| (ocr_delta - diff).abs() > 5);
+        let delta = (current.rp_delta.is_none() || mismatch).then_some(diff);
+        let changed = tx.execute(
+            "UPDATE match_stats SET
+                rank_tier=COALESCE(?2,rank_tier),
+                rank_points=COALESCE(?3,rank_points),
+                rp_delta=COALESCE(?4,rp_delta)
+             WHERE match_id=?1 AND (?2 IS NOT NULL OR ?3 IS NOT NULL OR ?4 IS NOT NULL)",
+            params![id, tier, points, delta],
+        )? > 0;
+        if mismatch {
+            tx.execute(
+                "UPDATE matches SET needs_review=1, review_note='排位分待核对' WHERE id=?1",
+                [id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE matches SET needs_review=0, review_note=NULL
+                 WHERE id=?1 AND review_note='排位分待核对'",
+                [id],
+            )?;
+        }
+        if changed || mismatch {
+            tx.execute("UPDATE matches SET mode='Ranked' WHERE id=?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(changed || mismatch)
     }
 
     pub fn backfill_session_account(&mut self, ids: &[String], account_name: &str) -> Result<u64> {
@@ -652,7 +784,7 @@ mod video_path_tests {
 
 fn read_stats(db: &Connection, id: &str) -> Result<Option<Stats>> {
     db.query_row(
-        "SELECT placement, kills, assists, participations, damage, survival_secs, rp_delta, rank_tier, rank_points
+        "SELECT placement, kills, assists, participations, damage, survival_secs, rp_delta, rank_tier, rank_points, knocks
              FROM match_stats WHERE match_id=?",
         [id],
         |row| {
@@ -666,6 +798,7 @@ fn read_stats(db: &Connection, id: &str) -> Result<Option<Stats>> {
                 rp_delta: row.get(6)?,
                 rank_tier: row.get(7)?,
                 rank_points: row.get(8)?,
+                knocks: row.get(9)?,
             }
             .sanitized())
         },

@@ -66,6 +66,7 @@ dependencies = [
  "tauri-plugin-autostart",
  "tauri-plugin-process",
  "tauri-plugin-updater",
+ "windows",
 ]
 
 [[package]]

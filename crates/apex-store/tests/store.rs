@@ -221,7 +221,7 @@ fn account_migration_is_safe_for_fresh_and_v3_databases() -> rusqlite::Result<()
     let raw = rusqlite::Connection::open(&fresh)?;
     assert_eq!(
         raw.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-        5
+        6
     );
     assert_eq!(
         raw.query_row(
@@ -621,5 +621,72 @@ fn multi_actor_tracks_persist_and_never_pollute_personal_drop_heatmaps() -> rusq
         (3., 0., 1)
     );
     assert_eq!(db.heatmap("Olympus")?.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn review_migration_and_manual_match_details_round_trip() -> rusqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("review.sqlite");
+    let mut db = Store::open(&path)?;
+    let mut review = sample("review", "未知地图");
+    review.game.needs_review = true;
+    review.game.review_note = Some("未识别到地图".into());
+    review.game.review_snapshot_path = Some("snapshots/review.jpg".into());
+    db.save(&review)?;
+    drop(db);
+
+    let mut db = Store::open(&path)?;
+    assert_eq!(
+        db.review("review")?.unwrap().game.review_note,
+        review.game.review_note
+    );
+    let details = MatchDetails {
+        map_name: "风暴点".into(),
+        legend: "恶灵".into(),
+        placement: Some(2),
+        kills: Some(6),
+        assists: Some(3),
+        knocks: Some(7),
+        damage: Some(1800),
+        rank_tier: Some("Platinum II".into()),
+        rank_points: Some(10450),
+        rp_delta: Some(128),
+        account_name: " MisakaMikoto008 ".into(),
+    };
+    assert!(db.update_match_details("review", &details)?);
+    assert!(!db.update_match_details("missing", &details)?);
+    drop(db);
+
+    let mut db = Store::open(&path)?;
+    let saved = db.review("review")?.unwrap();
+    assert_eq!(saved.game.map_name, "风暴点");
+    assert_eq!(saved.game.legend, "恶灵");
+    assert_eq!(saved.game.account_name, "MisakaMikoto008");
+    assert!(!saved.game.needs_review);
+    assert_eq!(saved.game.review_note, None);
+    assert_eq!(
+        saved.game.review_snapshot_path.as_deref(),
+        Some("snapshots/review.jpg")
+    );
+    let stats = saved.stats.unwrap();
+    assert_eq!(
+        (
+            stats.placement,
+            stats.kills,
+            stats.assists,
+            stats.knocks,
+            stats.damage
+        ),
+        (Some(2), Some(6), Some(3), Some(7), Some(1800))
+    );
+    assert_eq!(
+        (
+            stats.rank_tier.as_deref(),
+            stats.rank_points,
+            stats.rp_delta
+        ),
+        (Some("Platinum II"), Some(10450), Some(128))
+    );
     Ok(())
 }

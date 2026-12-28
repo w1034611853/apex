@@ -199,6 +199,34 @@ impl RecorderStatus {
         };
     }
 }
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[derive(Default)]
+struct LobbyRpTracker {
+    last: Option<apex_vision::lobby::LobbyRank>,
+    pending_match: Option<String>,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+struct LobbyBackfill {
+    match_id: String,
+    rank: apex_vision::lobby::LobbyRank,
+    diff: i64,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+impl LobbyRpTracker {
+    fn observe(&mut self, rank: apex_vision::lobby::LobbyRank) -> Option<LobbyBackfill> {
+        let previous = self.last.replace(rank.clone());
+        let match_id = self.pending_match.take()?;
+        let diff = rank.rank_points - previous?.rank_points;
+        (-150..=800).contains(&diff).then_some(LobbyBackfill {
+            match_id,
+            rank,
+            diff,
+        })
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     status: RecorderStatus,
@@ -206,6 +234,8 @@ struct Inner {
     session_account_quality: u8,
     session_account_pid: Option<u32>,
     session_match_ids: Vec<String>,
+    lobby_rp: LobbyRpTracker,
+    lobby_save_in_progress: bool,
     stop: Option<bool>,
     start: Option<Instant>,
     marks: Vec<(u64, String)>,
@@ -303,6 +333,8 @@ impl RecorderController {
         i.session_account_quality = 0;
         i.session_account_pid = None;
         i.session_match_ids.clear();
+        i.lobby_rp = LobbyRpTracker::default();
+        i.lobby_save_in_progress = false;
         i.status.actual_fps = 0.;
         i.status.dropped_frames = 0;
         i.status.scene_kind = "other".into();
@@ -333,6 +365,8 @@ impl RecorderController {
             i.session_account_quality = 0;
             i.session_account_pid = None;
             i.session_match_ids.clear();
+            i.lobby_rp = LobbyRpTracker::default();
+            i.lobby_save_in_progress = false;
             i.status.state = "idle";
             i.status.actual_fps = 0.;
             i.status.match_state = "idle".into();
@@ -569,6 +603,8 @@ fn record(c: &RecorderConfig, s: &Shared) -> Result<()> {
         i.session_account_quality = 0;
         i.session_account_pid = None;
         i.session_match_ids.clear();
+        i.lobby_rp = LobbyRpTracker::default();
+        i.lobby_save_in_progress = false;
         i.status.live_player_name = None;
         i.status.actual_fps = 0.;
         i.status.match_state = "idle".into();
@@ -654,6 +690,12 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         Ok(())
     }));
     let (save_tx, save_worker) = start_save_worker(c, s);
+    sink.watch_lobby(lobby_worker(
+        c.db_path.clone(),
+        s.clone(),
+        apex_vision::summary_ocr::default_ocr_backend(),
+        c.aspect_mode,
+    ));
 
     let matcher = session.take_matcher();
     let aspect_mode = c.aspect_mode;
@@ -679,6 +721,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         Ok(())
     });
     let mut feed = |t, scene: apex_events::SceneFrame| -> Result<()> {
+        sink.lobby_scene(scene.kind == "lobby");
         let boundary = matches!(scene.kind, "lobby" | "pre_match" | "in_match_hud");
         if boundary {
             sink.stop_ranked();
@@ -686,6 +729,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         }
         if let Some(job) = session.feed(t, &scene, None)? {
             let id = format!("apex-{}", job.started_at);
+            s.lock().unwrap().lobby_save_in_progress = true;
             let (saved_tx, saved_rx) = std::sync::mpsc::sync_channel(1);
             save_tx
                 .send(SaveJob {
@@ -771,6 +815,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
     }
     drop(feed);
     if let Some(job) = session.finish(start.elapsed().as_millis() as u64)? {
+        s.lock().unwrap().lobby_save_in_progress = true;
         let (saved_tx, saved_rx) = std::sync::mpsc::sync_channel(1);
         save_tx
             .send(SaveJob {
@@ -888,12 +933,76 @@ fn ranked_worker(
 }
 
 #[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+fn lobby_worker(
+    db: PathBuf,
+    shared: Shared,
+    ocr: impl apex_vision::summary_ocr::OcrBackend + Send + 'static,
+    aspect_mode: apex_vision::geometry::AspectMode,
+) -> std::sync::mpsc::SyncSender<(i64, crate::live_analyzer::ReadFrame)> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(i64, crate::live_analyzer::ReadFrame)>(1);
+    thread::spawn(move || {
+        #[cfg(windows)]
+        let _runtime = apex_pipeline::decode::Runtime::start().ok();
+        let mut stabilizer = apex_vision::lobby::LobbyRankStabilizer::default();
+        for (t, read) in rx {
+            let Ok(img) = read() else { continue };
+            let geometry =
+                apex_vision::geometry::FrameGeometry::new(img.width(), img.height(), aspect_mode);
+            let reading = apex_vision::lobby::read_lobby_rank(&img, geometry, &ocr);
+            let Some(rank) = stabilizer.observe(t, reading) else {
+                continue;
+            };
+            let backfill = {
+                let mut guard = shared.lock().unwrap();
+                if guard.lobby_save_in_progress || guard.status.match_state != "idle" {
+                    continue;
+                }
+                guard.lobby_rp.observe(rank)
+            };
+            let Some(backfill) = backfill else {
+                continue;
+            };
+            let result = apex_store::Store::open(&db).and_then(|mut store| {
+                store.apply_lobby_differential(
+                    &backfill.match_id,
+                    &backfill.rank.rank_tier,
+                    backfill.rank.rank_points,
+                    backfill.diff,
+                )
+            });
+            let mut guard = shared.lock().unwrap();
+            let status = &mut guard.status;
+            match result {
+                Ok(true) => status.ranked_revision += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    status.last_live_error = Some(format!("大厅排位分校对失败: {error}"));
+                    continue;
+                }
+            }
+            if status.last_saved_match_id.as_ref() == Some(&backfill.match_id) {
+                status.live_rank_tier = Some(backfill.rank.rank_tier.clone());
+                status.rank_tier = Some(backfill.rank.rank_tier);
+                status.rank_points = Some(backfill.rank.rank_points);
+                status.live_rp_delta = Some(backfill.diff);
+                status.live_ranked_captured = true;
+                status.refresh_overlay_prompts();
+            }
+        }
+    });
+    tx
+}
+
+#[cfg(any(windows, test))]
 fn bind_session_pid(s: &Shared, pid: u32) {
     let mut guard = s.lock().unwrap();
     if guard.session_account_pid != Some(pid) {
         guard.session_account_name = None;
         guard.session_account_quality = 0;
         guard.session_match_ids.clear();
+        guard.lobby_rp = LobbyRpTracker::default();
+        guard.lobby_save_in_progress = false;
         guard.status.live_player_name = None;
     }
     guard.session_account_pid = Some(pid);
@@ -971,6 +1080,8 @@ fn persist(
                 guard.session_account_quality = account_quality;
             }
             guard.session_match_ids.push(review.game.id.clone());
+            guard.lobby_rp.pending_match = Some(review.game.id.clone());
+            guard.lobby_save_in_progress = false;
             if let Some(name) = snapshot.player_name {
                 status.live_player_name = Some(name);
             }
@@ -1030,6 +1141,7 @@ fn persist(
             status.last_saved_match_id.clone()
         }
         Err(e) => {
+            guard.lobby_save_in_progress = false;
             status.last_live_error = Some(format!("{e:#}"));
             status.analysis = "保存失败".into();
             status.toast("error", "复盘保存失败", e.to_string());
@@ -1798,5 +1910,78 @@ fn recorder_status_tracks_live_identity_prompts_and_resets_per_match_cleanly() -
         assert_eq!(s.live_kills, 0);
         assert_eq!(s.live_damage, 0);
     }
+    Ok(())
+}
+
+#[cfg(test)]
+fn lobby_rank(points: i64) -> apex_vision::lobby::LobbyRank {
+    apex_vision::lobby::LobbyRank {
+        rank_tier: "Platinum II".into(),
+        rank_points: points,
+    }
+}
+
+#[test]
+fn lobby_differential_backfills_missing_post_match_rp() -> Result<()> {
+    let mut store = apex_store::Store::open(":memory:")?;
+    store.save(&apex_store::Review {
+        game: apex_store::Match {
+            id: "match".into(),
+            status: "complete".into(),
+            ..Default::default()
+        },
+        stats: Some(apex_store::Stats::default()),
+        ..Default::default()
+    })?;
+    let mut tracker = LobbyRpTracker::default();
+    assert!(tracker.observe(lobby_rank(10000)).is_none());
+    tracker.pending_match = Some("match".into());
+    let backfill = tracker.observe(lobby_rank(10128)).unwrap();
+    assert_eq!((backfill.match_id.as_str(), backfill.diff), ("match", 128));
+    assert!(store.apply_lobby_differential(
+        &backfill.match_id,
+        &backfill.rank.rank_tier,
+        backfill.rank.rank_points,
+        backfill.diff,
+    )?);
+    let stats = store.stats("match")?.unwrap();
+    assert_eq!(stats.rank_points, Some(10128));
+    assert_eq!(stats.rp_delta, Some(128));
+    assert_eq!(stats.rank_tier.as_deref(), Some("Platinum II"));
+    Ok(())
+}
+
+#[test]
+fn implausible_lobby_jump_is_ignored_and_becomes_the_new_baseline() {
+    let mut tracker = LobbyRpTracker::default();
+    tracker.observe(lobby_rank(10000));
+    tracker.pending_match = Some("match".into());
+    assert!(tracker.observe(lobby_rank(11500)).is_none());
+    assert_eq!(tracker.last.as_ref().unwrap().rank_points, 11500);
+    assert_eq!(tracker.pending_match, None);
+    tracker.pending_match = Some("next".into());
+    let backfill = tracker.observe(lobby_rank(11450)).unwrap();
+    assert_eq!((backfill.match_id.as_str(), backfill.diff), ("next", -50));
+}
+
+#[test]
+fn lobby_differential_corrects_wildly_different_ocr_delta() -> Result<()> {
+    let mut store = apex_store::Store::open(":memory:")?;
+    store.save(&apex_store::Review {
+        game: apex_store::Match {
+            id: "match".into(),
+            ..Default::default()
+        },
+        stats: Some(apex_store::Stats {
+            rp_delta: Some(250),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })?;
+    assert!(store.apply_lobby_differential("match", "Platinum II", 10128, 128)?);
+    assert_eq!(store.stats("match")?.unwrap().rp_delta, Some(128));
+    let game = store.review("match")?.unwrap().game;
+    assert!(game.needs_review);
+    assert_eq!(game.review_note.as_deref(), Some("排位分待核对"));
     Ok(())
 }

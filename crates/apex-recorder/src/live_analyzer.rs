@@ -112,6 +112,7 @@ struct Snapshot {
     map_hits: u8,
     map_scans: u32,
     rings: Vec<apex_store::RingZone>,
+    review_snapshot: Option<RgbImage>,
 }
 impl Snapshot {
     fn merge_card(&mut self, mut full: SummaryStats, local: SummaryStats, shape: SummaryStats) {
@@ -457,6 +458,19 @@ fn recover_tail(counters: &mut HudCounterTracker, tail: &Mutex<HudTail>, state: 
     snapshot.live_assists = counters.assists();
     snapshot.live_participations = counters.participations();
     snapshot.live_damage = counters.damage();
+}
+
+fn scaled_review_snapshot(img: &RgbImage) -> RgbImage {
+    if img.width() > 1280 {
+        let height = (img.height() as u64 * 1280 / img.width() as u64).max(1) as u32;
+        imageops::resize(img, 1280, height, Triangle)
+    } else {
+        img.clone()
+    }
+}
+
+fn retain_review_snapshot(data: &Shared, img: &RgbImage) {
+    data.lock().unwrap().review_snapshot = Some(scaled_review_snapshot(img));
 }
 
 fn plausible_rp_delta(
@@ -855,7 +869,11 @@ impl Snapshot {
         for e in &mut combat_events {
             (e.map_x, e.map_y) = align::position(&track_points, e.timestamp_ms, 2000).unzip();
         }
-        Review {
+        let damage_mismatch = match (s.damage, self.live_damage) {
+            (Some(card), Some(live)) => (card - live).abs() > (live.abs() / 10).max(100),
+            _ => false,
+        };
+        let mut review = Review {
             game: Match {
                 id: format!("apex-{start}"),
                 started_at: start,
@@ -880,11 +898,15 @@ impl Snapshot {
                 video_path: Some(video.display().to_string()),
                 teammate_1_name: self.teammate_names[0].clone(),
                 teammate_2_name: self.teammate_names[1].clone(),
+                needs_review: false,
+                review_note: None,
+                review_snapshot_path: None,
             },
             stats: Some(Stats {
                 placement: s.placement,
                 kills: s.kills.or(Some(counts.kills)),
                 assists: s.assists.or(Some(counts.assists)),
+                knocks: s.knocks.or(Some(counts.knocks)),
                 damage: s.damage.or(self.live_damage),
                 participations: s.participations.or(self.live_participations),
                 survival_secs: s.survival_secs,
@@ -895,7 +917,32 @@ impl Snapshot {
             track_points,
             combat_events,
             ring_zones: self.rings,
+        };
+        let mut notes = Vec::new();
+        if review.game.map_name.trim().is_empty() || review.game.map_name == "未知地图" {
+            notes.push("未识别到地图");
         }
+        if review
+            .stats
+            .as_ref()
+            .is_none_or(|stats| stats.placement.is_none() || stats.damage.is_none())
+        {
+            notes.push("缺少结算排名或伤害");
+        }
+        if review.game.mode == "Ranked"
+            && review
+                .stats
+                .as_ref()
+                .is_some_and(|stats| stats.rp_delta.is_none() && stats.rank_points.is_none())
+        {
+            notes.push("排位分待核对");
+        }
+        if damage_mismatch {
+            notes.push("结算伤害与实时数据不一致");
+        }
+        review.game.needs_review = !notes.is_empty();
+        review.game.review_note = (!notes.is_empty()).then(|| notes.join("；"));
+        review
     }
 }
 
@@ -1346,6 +1393,7 @@ pub(crate) struct ReplaySnapshot {
     pub damage: Option<i64>,
     pub summary: SummaryStats,
     pub lines: Vec<String>,
+    pub review_image: Option<RgbImage>,
 }
 pub(crate) struct LiveMatchAnalyzer {
     workers: Vec<thread::JoinHandle<()>>,
@@ -1354,6 +1402,36 @@ pub(crate) struct LiveMatchAnalyzer {
     state: Shared,
     start: i64,
 }
+pub(crate) fn save_review_snapshot(
+    review: &mut Review,
+    snapshot: Option<&RgbImage>,
+    db: &Path,
+) -> Result<()> {
+    if review.game.needs_review
+        && let Some(image) = snapshot
+    {
+        let data_dir = db.parent().unwrap_or_else(|| Path::new("."));
+        let snapshots = data_dir.join("snapshots");
+        std::fs::create_dir_all(&snapshots)?;
+        let path = snapshots.join(format!("{}.jpg", review.game.id));
+        let file = std::fs::File::create(&path)?;
+        image::codecs::jpeg::JpegEncoder::new_with_quality(file, 75)
+            .encode_image(&scaled_review_snapshot(image))?;
+        review.game.review_snapshot_path = Some(path.display().to_string());
+    }
+    Ok(())
+}
+
+pub(crate) fn save_finalized_review(
+    review: &mut Review,
+    snapshot: Option<&RgbImage>,
+    db: &Path,
+) -> Result<()> {
+    save_review_snapshot(review, snapshot, db)?;
+    Store::open(db)?.save(review)?;
+    Ok(())
+}
+
 impl LiveMatchAnalyzer {
     #[cfg(windows)]
     pub fn new(start: i64, aspect_mode: AspectMode) -> Self {
@@ -1450,6 +1528,7 @@ impl LiveMatchAnalyzer {
             .or_else(|| s.player_name.clone());
         s.summary.legend = s.legend.map(str::to_owned);
         s.summary.rank_tier = s.summary.rank_tier.or(s.pre_rank.take());
+        let review_image = s.review_snapshot.take();
         let lines = std::mem::take(&mut s.lines);
         Ok(ReplaySnapshot {
             lines,
@@ -1460,6 +1539,7 @@ impl LiveMatchAnalyzer {
             elims: s.elims,
             damage: s.live_damage,
             summary: s.summary.clone(),
+            review_image,
             review: s.review(start, end, path),
         })
     }
@@ -1572,6 +1652,9 @@ impl LiveMatchAnalyzer {
                 // inexpensive color/shape evidence before throttling full OCR.
                 let shape = apex_vision::digit_template::player_card(img);
                 let post = post || shape.is_some();
+                if shape.is_some() {
+                    retain_review_snapshot(&data, img);
+                }
                 if post || spec || recap {
                     recover_tail(&mut counters, &ocr_tail, &data);
                 }
@@ -1646,6 +1729,9 @@ impl LiveMatchAnalyzer {
                     &kind,
                     summary_ocr::OcrScreenKind::Summary | summary_ocr::OcrScreenKind::Ranked
                 );
+                if recognized {
+                    retain_review_snapshot(&data, img);
+                }
                 if !recognized && shape.is_none() && !(replay && post) {
                     continue;
                 }
@@ -1902,7 +1988,7 @@ impl LiveMatchAnalyzer {
             snapshot.review.game.account_name.clear();
             snapshot.player_name = None;
         }
-        Store::open(db)?.save(&snapshot.review)?;
+        save_finalized_review(&mut snapshot.review, snapshot.review_image.as_ref(), db)?;
         Ok(snapshot)
     }
     #[cfg(test)]
@@ -2771,4 +2857,46 @@ fn real_nas_ranked_and_summary_frames() {
         let stats = summary_ocr::parse_spatial_summary(&boxes, Some("MisakaMikoto008"));
         assert_eq!((stats.rp_delta, stats.rank_points), (None, None), "{file}");
     }
+}
+
+#[test]
+fn missing_fields_and_live_mismatch_flag_review_with_a_jpeg_snapshot() -> Result<()> {
+    let mut state = Snapshot::default();
+    state.summary.placement = Some(4);
+    state.summary.damage = Some(500);
+    state.live_damage = Some(900);
+    let mut review = state.review(1000, 2000, Path::new("match.mp4"));
+    assert!(review.game.needs_review);
+    let note = review.game.review_note.as_deref().unwrap();
+    assert!(note.contains("未识别到地图"));
+    assert!(note.contains("结算伤害与实时数据不一致"));
+
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("review.sqlite");
+    let frame = RgbImage::new(1920, 1080);
+    save_finalized_review(&mut review, Some(&frame), &db)?;
+    let path = review.game.review_snapshot_path.as_ref().unwrap();
+    assert_eq!(image::image_dimensions(path)?, (1280, 720));
+    let saved = Store::open(&db)?.review(&review.game.id)?.unwrap();
+    assert!(saved.game.needs_review);
+    assert_eq!(
+        saved.game.review_snapshot_path,
+        review.game.review_snapshot_path
+    );
+    Ok(())
+}
+
+#[test]
+fn complete_settlement_does_not_need_review() {
+    let mut state = Snapshot::default();
+    state.map = Some(("风暴点".into(), "s2026-ranked/storm_point".into(), 80));
+    state.summary.placement = Some(1);
+    state.summary.damage = Some(900);
+    state.live_damage = Some(900);
+    state.summary.rank_tier = Some("Platinum II".into());
+    state.summary.rank_points = Some(10450);
+    state.summary.rp_delta = Some(128);
+    let review = state.review(1000, 2000, Path::new("match.mp4"));
+    assert!(!review.game.needs_review);
+    assert_eq!(review.game.review_note, None);
 }

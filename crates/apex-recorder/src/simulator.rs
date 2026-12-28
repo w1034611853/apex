@@ -169,7 +169,12 @@ impl Segment {
         // The workbench seeks in the original, untrimmed video.
         review.game.id = id.to_string();
         if let Some(store) = db {
-            store.save(&review)?
+            crate::live_analyzer::save_review_snapshot(
+                &mut review,
+                snapshot.review_image.as_ref(),
+                req.db_path.as_deref().unwrap(),
+            )?;
+            store.save(&review)?;
         }
         let mut counts = EventCounts::default();
         let mut events_total = 0;

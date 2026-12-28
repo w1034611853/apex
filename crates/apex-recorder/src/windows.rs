@@ -21,6 +21,12 @@ struct RankedTail {
     next: u64,
 }
 
+struct LobbyTail {
+    frames: SyncSender<(i64, ReadFrame)>,
+    active: bool,
+    next: u64,
+}
+
 #[derive(Default)]
 struct AnalysisSlot {
     active: Option<LiveMatchAnalyzer>,
@@ -37,6 +43,7 @@ pub struct NativeSink {
     pub epoch: i64,
     aspect_mode: AspectMode,
     analysis: Rc<RefCell<AnalysisSlot>>,
+    lobby: Rc<RefCell<Option<LobbyTail>>>,
     active: Rc<RefCell<Option<(PathBuf, Recording)>>>,
 }
 impl NativeSink {
@@ -55,6 +62,18 @@ impl NativeSink {
     }
     pub(crate) fn stop_ranked(&self) {
         self.analysis.borrow_mut().ranked = None;
+    }
+    pub(crate) fn watch_lobby(&self, frames: SyncSender<(i64, ReadFrame)>) {
+        *self.lobby.borrow_mut() = Some(LobbyTail {
+            frames,
+            active: false,
+            next: 0,
+        });
+    }
+    pub(crate) fn lobby_scene(&self, active: bool) {
+        if let Some(lobby) = self.lobby.borrow_mut().as_mut() {
+            lobby.active = active;
+        }
     }
     pub(crate) fn ranked_watching(&self) -> bool {
         self.analysis.borrow().ranked.is_some()
@@ -286,6 +305,22 @@ impl LiveCapture {
                             }),
                         ));
                     }
+                }
+                let mut lobby = self.sink.lobby.borrow_mut();
+                if let Some(tail) = lobby.as_mut()
+                    && tail.active
+                    && t >= tail.next
+                    && let Some(gpu) = frame.texture.clone()
+                {
+                    tail.next = t + 500;
+                    let (w, h) = (frame.width, frame.height);
+                    let _ = tail.frames.try_send((
+                        t as i64,
+                        Box::new(move || {
+                            let bgra = crate::mf_writer::readback(&gpu, (w, h))?;
+                            crate::live_analyzer::from_bgra(w, h, &bgra)
+                        }),
+                    ));
                 }
             }
         }

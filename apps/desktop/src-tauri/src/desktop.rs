@@ -9,6 +9,11 @@ pub struct Preferences {
     overlay_enabled: bool,
     #[serde(default)]
     aspect_mode: apex_vision::geometry::AspectMode,
+    #[serde(default = "default_minimize_to_tray")]
+    minimize_to_tray: bool,
+}
+fn default_minimize_to_tray() -> bool {
+    true
 }
 struct Settings {
     file: PathBuf,
@@ -39,6 +44,7 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
             auto_analyze: true,
             overlay_enabled: true,
             aspect_mode: Default::default(),
+            minimize_to_tray: true,
         });
     app.manage(Settings {
         file,
@@ -148,6 +154,44 @@ pub fn set_overlay_enabled(app: AppHandle, enabled: bool) -> Result<()> {
     app.state::<Settings>()
         .update(|p| p.overlay_enabled = enabled)
 }
+
+#[tauri::command]
+pub fn set_minimize_to_tray(app: AppHandle, enabled: bool) -> Result<()> {
+    app.state::<Settings>()
+        .update(|p| p.minimize_to_tray = enabled)
+}
+
+pub fn minimize_to_tray(app: &AppHandle) -> bool {
+    app.state::<Settings>()
+        .current
+        .lock()
+        .unwrap()
+        .minimize_to_tray
+}
+
+pub fn toggle_auto_watch(app: &AppHandle) -> Result<()> {
+    let recorder = app.state::<RecorderController>();
+    let status = recorder.status();
+    if status.state == "idle" {
+        let preferences = app.state::<Settings>().current.lock().unwrap().clone();
+        let settings = RecorderConfig {
+            output_dir: preferences.output_dir.into(),
+            auto_analyze: preferences.auto_analyze,
+            aspect_mode: preferences.aspect_mode,
+            ..Default::default()
+        };
+        recorder
+            .start_auto_watch(config(app, settings)?)
+            .map_err(|error| error.to_string())
+    } else if status.auto {
+        recorder
+            .stop_manual_recording(true)
+            .map_err(|error| error.to_string())
+    } else {
+        Ok(())
+    }
+}
+
 fn dialog(initial_dir: Option<String>) -> rfd::AsyncFileDialog {
     let d = rfd::AsyncFileDialog::new();
     if let Some(path) = initial_dir.filter(|p| std::path::Path::new(p).is_dir()) {

@@ -7,4 +7,5 @@ pub mod minimap;
 pub mod ring;
 pub mod summary_ocr;
 pub mod legend;
+pub mod lobby;
 pub mod spectator;

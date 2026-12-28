@@ -17,7 +17,9 @@ import {
   AspectMode,
   Preferences,
   persistAutoStartWatch,
+  persistMinimizeToTray,
   readAutoStartWatch,
+  readMinimizeToTray,
   setAutostartEnabled,
 } from "./settings";
 import { RELEASES_URL } from "./updater";
@@ -51,6 +53,14 @@ export default function SettingsPage({
   const [autostartLoaded, setAutostartLoaded] = useState(false);
   const [autostartBusy, setAutostartBusy] = useState(false);
   const [autoStartWatch, setAutoStartWatch] = useState(readAutoStartWatch);
+  const [minimizeToTray, setMinimizeToTray] = useState(readMinimizeToTray);
+
+  useEffect(() => {
+    if (desktop)
+      invoke("set_minimize_to_tray", { enabled: readMinimizeToTray() }).catch(
+        (error) => message.error(`同步托盘设置失败：${String(error)}`),
+      );
+  }, []);
 
   useEffect(() => {
     let live = true;
@@ -97,6 +107,18 @@ export default function SettingsPage({
     }
   }
 
+  function toggleMinimizeToTray(enabled: boolean) {
+    const apply = () => {
+      persistMinimizeToTray(enabled);
+      setMinimizeToTray(enabled);
+    };
+    if (desktop)
+      invoke("set_minimize_to_tray", { enabled })
+        .then(apply)
+        .catch((error) => message.error(`保存托盘设置失败：${String(error)}`));
+    else apply();
+  }
+
   function toggleOverlay(enabled: boolean) {
     const apply = () =>
       configure((current) => ({ ...current, overlay_enabled: enabled }));
@@ -138,6 +160,19 @@ export default function SettingsPage({
               aria-label="启动后自动开启游戏监控"
               checked={autoStartWatch}
               onChange={toggleAutoStartWatch}
+            />
+          </div>
+          <div className="settings-row">
+            <div>
+              <Typography.Text strong>关闭窗口时最小化到系统托盘</Typography.Text>
+              <Typography.Text type="secondary" className="settings-description">
+                保持 Apex 监控在后台运行；可从托盘菜单恢复窗口或彻底退出。
+              </Typography.Text>
+            </div>
+            <Switch
+              aria-label="关闭窗口时最小化到系统托盘"
+              checked={minimizeToTray}
+              onChange={toggleMinimizeToTray}
             />
           </div>
         </div>

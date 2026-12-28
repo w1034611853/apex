@@ -23,6 +23,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
 };
 
 export const AUTO_START_WATCH_KEY = "apex-replay.auto-start-watch";
+export const MINIMIZE_TO_TRAY_KEY = "apex-replay.minimize-to-tray";
 
 function browserStorage() {
   return typeof window === "undefined" ? undefined : window.localStorage;
@@ -44,4 +45,17 @@ export function persistAutoStartWatch(
   storage: Pick<Storage, "setItem"> | undefined = browserStorage(),
 ) {
   storage?.setItem(AUTO_START_WATCH_KEY, String(enabled));
+}
+
+export function readMinimizeToTray(
+  storage: Pick<Storage, "getItem"> | undefined = browserStorage(),
+) {
+  return storage?.getItem(MINIMIZE_TO_TRAY_KEY) !== "false";
+}
+
+export function persistMinimizeToTray(
+  enabled: boolean,
+  storage: Pick<Storage, "setItem"> | undefined = browserStorage(),
+) {
+  storage?.setItem(MINIMIZE_TO_TRAY_KEY, String(enabled));
 }
