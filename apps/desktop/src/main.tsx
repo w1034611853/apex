@@ -48,6 +48,7 @@ import {
   ChevronsUp,
   RefreshCw,
   Settings as SettingsIcon,
+  Share2,
 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
@@ -75,6 +76,8 @@ import {
 import BatchImportCard from "./BatchImportCard";
 import SettingsPage from "./SettingsPage";
 import UpdateModal from "./UpdateModal";
+import ShareCardModal from "./ShareCardModal";
+import HighlightClipper, { EventClipButton } from "./HighlightClipper";
 import { useUpdater } from "./updater";
 import {
   DEFAULT_PREFERENCES,
@@ -372,8 +375,9 @@ const colors: Record<string, string> = {
 const label: Record<string, string> = {
   knock: "击倒",
   elim: "淘汰",
-  kill: "淘汰",
+  kill: "击杀",
   squad_wipe: "团灭",
+  bookmark: "书签",
   self_downed: "倒地",
   assist: "助攻",
   assist_elim: "助攻淘汰",
@@ -575,22 +579,35 @@ function Replay({ r }: { r: Review }) {
             onChange={rate}
           />
         </Space>
+        <HighlightClipper
+          videoPath={path}
+          currentMs={t}
+          durationMs={duration}
+        />
         <h3>战斗事件</h3>
         <div className="events">
           {!r.combat_events.length && <Empty />}
           {r.combat_events.map((e) => (
-            <Button
-              block
-              key={e.id}
-              type={active === e.id ? "primary" : "text"}
-              onClick={() => hit(e)}
-            >
-              {clock(e.timestamp_ms)}{" "}
-              <Tag color={colors[e.kind] ?? "cyan"}>
-                {label[e.kind] ?? e.kind}
-              </Tag>
-              {e.map_x == null ? "未定位" : "↗"}
-            </Button>
+            <div className="event-row" key={e.id}>
+              <Button
+                block
+                className="event-seek"
+                type={active === e.id ? "primary" : "text"}
+                onClick={() => hit(e)}
+              >
+                {clock(e.timestamp_ms)}{" "}
+                <Tag color={colors[e.kind] ?? "cyan"}>
+                  {label[e.kind] ?? e.kind}
+                </Tag>
+                {e.map_x == null ? "未定位" : "↗"}
+              </Button>
+              <EventClipButton
+                videoPath={path}
+                timestampMs={e.timestamp_ms}
+                durationMs={duration}
+                label={label[e.kind] ?? e.kind}
+              />
+            </div>
           ))}
         </div>
       </Card>
@@ -1625,6 +1642,7 @@ function App() {
       () => localStorage.getItem(ACCOUNT_PREFERENCE) ?? ALL_ACCOUNTS,
     ),
     [managing, setManaging] = useState(false),
+    [shareOpen, setShareOpen] = useState(false),
     [updateOpen, setUpdateOpen] = useState(false),
     [recording, setRecording] = useState(false),
     [revision, setRevision] = useState(0),
@@ -1832,6 +1850,15 @@ function App() {
               刷新
             </Button>
             <Button onClick={() => setManaging(true)}>账号管理</Button>
+            {page === "1" && r && (
+              <Button
+                type="primary"
+                icon={<Share2 size={16} />}
+                onClick={() => setShareOpen(true)}
+              >
+                生成分享图
+              </Button>
+            )}
             <Tag color={desktop ? "cyan" : "orange"}>
               {desktop ? "本地数据库" : "浏览器演示"}
             </Tag>
@@ -1851,6 +1878,11 @@ function App() {
             if (selected !== account) selectAccount(selected);
             await refresh(undefined, false, undefined, selected);
           }}
+        />
+        <ShareCardModal
+          open={shareOpen && page === "1"}
+          review={r}
+          onClose={() => setShareOpen(false)}
         />
         <UpdateModal
           open={updateOpen}

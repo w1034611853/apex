@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod batch;
+mod clip_share;
 mod desktop;
 mod media;
 use apex_store::{AccountSummary, Filter, HeatPoint, Match, Review, Stats, Store};
@@ -343,6 +344,9 @@ fn main() {
             desktop::pick_folder,
             desktop::pick_video_file,
             desktop::open_folder,
+            clip_share::export_highlight_clip,
+            clip_share::reveal_file_in_explorer,
+            clip_share::save_share_png,
             desktop::analyze_match_auto,
             get_recorder_status,
             start_auto_watch,

@@ -1,5 +1,6 @@
 //! Run Session on the scene consumer, never on the WGC callback.
 //! All input times are milliseconds from a shared monotonic capture clock.
+pub mod clipper;
 pub mod config;
 pub mod session;
 pub mod state;

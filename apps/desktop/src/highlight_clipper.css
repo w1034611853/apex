@@ -1,0 +1,73 @@
+.highlight-clip-bar {
+  display: grid;
+  gap: 10px;
+  margin: 16px 0 20px;
+  padding: 12px;
+  border: 1px solid #293542;
+  border-left: 2px solid #da4247;
+  border-radius: 5px;
+  background: #111720;
+}
+.highlight-clip-heading {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: #c9d4e0;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+.highlight-clip-heading svg {
+  color: #ef6469;
+}
+.highlight-clip-bar .ant-segmented {
+  font-size: 12px;
+}
+.custom-clip-range .ant-input-number {
+  width: 156px;
+}
+.event-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px;
+}
+.events .ant-btn.event-clip {
+  width: 70px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 8px;
+  justify-content: center;
+  color: #aebdcc;
+  font-size: 12px;
+}
+.events .ant-btn.event-clip:hover:not(:disabled) {
+  color: #61d6e9;
+  border-color: #39798a;
+  background: #14252d;
+}
+.events .event-seek {
+  min-width: 0;
+}
+.clip-success-toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.clip-success-toast .ant-btn {
+  padding-inline: 4px;
+}
+@media (max-width: 520px) {
+  .highlight-clip-bar .ant-space {
+    align-items: flex-start;
+  }
+  .custom-clip-range .ant-input-number {
+    width: 142px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .highlight-clip-bar *,
+  .event-row * {
+    transition-duration: 0.01ms !important;
+  }
+}
