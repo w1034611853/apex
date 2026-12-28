@@ -13,6 +13,8 @@ pub struct Preferences {
     minimize_to_tray: bool,
     #[serde(default)]
     hwapex_unlocked: bool,
+    #[serde(default)]
+    onboarding_completed: bool,
 }
 fn default_minimize_to_tray() -> bool {
     true
@@ -48,6 +50,7 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
             aspect_mode: Default::default(),
             minimize_to_tray: true,
             hwapex_unlocked: false,
+            onboarding_completed: false,
         });
     app.manage(Settings {
         file,
@@ -182,6 +185,12 @@ pub fn set_minimize_to_tray(app: AppHandle, enabled: bool) -> Result<()> {
 }
 
 #[tauri::command]
+pub fn set_onboarding_completed(app: AppHandle, completed: bool) -> Result<()> {
+    app.state::<Settings>()
+        .update(|p| p.onboarding_completed = completed)
+}
+
+#[tauri::command]
 pub fn set_hwapex_unlocked(app: AppHandle, unlocked: bool) -> Result<()> {
     if !unlocked
         && app
@@ -196,6 +205,16 @@ pub fn set_hwapex_unlocked(app: AppHandle, unlocked: bool) -> Result<()> {
 pub(crate) fn set_hwapex_unlocked_setting(app: &AppHandle, unlocked: bool) -> Result<()> {
     app.state::<Settings>()
         .update(|p| p.hwapex_unlocked = unlocked)
+}
+
+#[test]
+fn legacy_preferences_leave_onboarding_incomplete() {
+    let preferences: Preferences = serde_json::from_str(
+        r#"{"output_dir":"recordings","auto_analyze":true,"overlay_enabled":true}"#,
+    )
+    .unwrap();
+    assert!(!preferences.onboarding_completed);
+    assert!(preferences.minimize_to_tray);
 }
 
 pub fn minimize_to_tray(app: &AppHandle) -> bool {

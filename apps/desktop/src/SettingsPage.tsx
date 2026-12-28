@@ -44,6 +44,7 @@ export default function SettingsPage({
   checkingUpdates,
   accounts = [],
   onVersionClick,
+  openOnboarding,
 }: {
   settings: Preferences;
   loaded: boolean;
@@ -54,6 +55,7 @@ export default function SettingsPage({
   checkingUpdates: boolean;
   accounts?: AccountSummary[];
   onVersionClick: () => void;
+  openOnboarding: () => void;
 }) {
   const [autostart, setAutostart] = useState(false);
   const [autostartLoaded, setAutostartLoaded] = useState(false);
@@ -330,6 +332,20 @@ export default function SettingsPage({
               GitHub Releases
             </Button>
           </Space>
+        </div>
+      </Card>
+
+      <Card size="small" className="settings-onboarding">
+        <div className="settings-row">
+          <div>
+            <Typography.Text strong>首次启动引导</Typography.Text>
+            <Typography.Text type="secondary" className="settings-description">
+              复查游戏内设置，或重新配置存档目录与后台行为。
+            </Typography.Text>
+          </div>
+          <Button type="text" onClick={openOnboarding}>
+            重新查看新手引导
+          </Button>
         </div>
       </Card>
     </div>

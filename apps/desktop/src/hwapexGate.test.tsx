@@ -46,10 +46,11 @@ function Harness({ checkUpdates }: { checkUpdates: () => void }) {
         loaded
         save={() => {}}
         configure={configure}
-        version="0.5.1"
+        version="0.5.2"
         checkUpdates={checkUpdates}
         checkingUpdates={false}
         onVersionClick={onVersionClick}
+        openOnboarding={() => {}}
       />
       <CommunityActivationModal
         open={activationOpen}
@@ -94,7 +95,7 @@ function button(text: string) {
 
 async function openActivation() {
   const version = Array.from(container.querySelectorAll(".ant-tag")).find(
-    (element) => element.textContent?.includes("当前版本 v0.5.1"),
+    (element) => element.textContent?.includes("当前版本 v0.5.2"),
   );
   expect(version).toBeDefined();
   for (let count = 0; count < 5; count += 1) await click(version!);

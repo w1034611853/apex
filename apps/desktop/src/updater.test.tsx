@@ -32,7 +32,7 @@ vi.mock("antd", async (importOriginal) => {
 
 afterEach(() => vi.clearAllMocks());
 
-function fakeUpdate(version = "0.5.1") {
+function fakeUpdate(version = "0.5.2") {
   return {
     version,
     date: "2026-12-27T08:00:00Z",
@@ -57,8 +57,8 @@ test("update checks distinguish available and up-to-date results", async () => {
 });
 
 test("version uses Tauri and falls back when app metadata is unavailable", async () => {
-  vi.mocked(getVersion).mockResolvedValueOnce("0.5.1");
-  await expect(getCurrentVersion()).resolves.toBe("0.5.1");
+  vi.mocked(getVersion).mockResolvedValueOnce("0.5.2");
+  await expect(getCurrentVersion()).resolves.toBe("0.5.2");
   vi.mocked(getVersion).mockRejectedValueOnce(
     new Error("not running in Tauri"),
   );
@@ -106,7 +106,7 @@ test("modal exposes release details and a manual-download error fallback", () =>
       restart={() => {}}
     />,
   );
-  expect(available).toContain("v0.5.1");
+  expect(available).toContain("v0.5.2");
   expect(available).toContain("v0.5.2");
   expect(available).toContain("改进录制稳定性");
   expect(available).toContain(RECORDING_WARNING);

@@ -437,6 +437,7 @@ fn main() {
             desktop::set_overlay_enabled,
             desktop::set_minimize_to_tray,
             desktop::set_hwapex_unlocked,
+            desktop::set_onboarding_completed,
             desktop::pick_folder,
             desktop::pick_video_file,
             desktop::open_folder,

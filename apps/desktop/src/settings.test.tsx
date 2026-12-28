@@ -83,14 +83,15 @@ test("settings page exposes version, recording preferences, and update actions",
       loaded
       save={() => {}}
       configure={() => {}}
-      version="0.5.1"
+      version="0.5.2"
       checkUpdates={() => {}}
       onVersionClick={() => {}}
+      openOnboarding={() => {}}
       checkingUpdates={false}
     />,
   );
 
-  expect(markup).toContain("v0.5.1");
+  expect(markup).toContain("v0.5.2");
   expect(markup).toContain("启动与后台行为");
   expect(markup).toContain("启动后自动开启游戏监控");
   expect(markup).toContain("关闭窗口时最小化到系统托盘");
@@ -98,5 +99,6 @@ test("settings page exposes version, recording preferences, and update actions",
   expect(markup).toContain("21:9");
   expect(markup).toContain("检查更新");
   expect(markup).toContain("GitHub Releases");
+  expect(markup).toContain("重新查看新手引导");
   expect(markup).not.toContain("HWAPEX");
 });

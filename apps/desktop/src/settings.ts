@@ -10,6 +10,7 @@ export type Preferences = {
   overlay_enabled: boolean;
   aspect_mode: AspectMode;
   hwapex_unlocked: boolean;
+  onboarding_completed: boolean;
 };
 
 export const DEFAULT_PREFERENCES: Preferences = {
@@ -18,10 +19,33 @@ export const DEFAULT_PREFERENCES: Preferences = {
   overlay_enabled: true,
   aspect_mode: "auto",
   hwapex_unlocked: false,
+  onboarding_completed: false,
 };
 
 export const AUTO_START_WATCH_KEY = "apex-replay.auto-start-watch";
 export const MINIMIZE_TO_TRAY_KEY = "apex-replay.minimize-to-tray";
+
+export function shouldAutoOpenOnboarding({
+  isDesktop,
+  preferencesLoaded,
+  matchesLoaded,
+  onboardingCompleted,
+  matchCount,
+}: {
+  isDesktop: boolean;
+  preferencesLoaded: boolean;
+  matchesLoaded: boolean;
+  onboardingCompleted: boolean;
+  matchCount: number;
+}) {
+  return (
+    isDesktop &&
+    preferencesLoaded &&
+    matchesLoaded &&
+    !onboardingCompleted &&
+    matchCount === 0
+  );
+}
 
 function browserStorage() {
   return typeof window === "undefined" ? undefined : window.localStorage;

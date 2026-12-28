@@ -73,6 +73,7 @@ import {
 } from "./data";
 import MatchEditModal from "./MatchEditModal";
 import SettingsPage from "./SettingsPage";
+import OnboardingModal from "./OnboardingModal";
 import UpdateModal from "./UpdateModal";
 import CommunityActivationModal from "./CommunityActivationModal";
 import ShareCardModal from "./ShareCardModal";
@@ -90,6 +91,7 @@ import {
   Preferences,
   readAutoStartWatch,
   readMinimizeToTray,
+  shouldAutoOpenOnboarding,
 } from "./settings";
 import { useVersionGesture } from "./versionGesture";
 import "./style.css";
@@ -1427,7 +1429,9 @@ function App() {
     [id, choose] = useState(""),
     [r, show] = useState<Review>(),
     [settings, configure] = useState<Preferences>(DEFAULT_PREFERENCES),
-    [preferencesLoaded, markPreferencesLoaded] = useState(!desktop);
+    [preferencesLoaded, markPreferencesLoaded] = useState(!desktop),
+    [matchesLoaded, setMatchesLoaded] = useState(false),
+    [onboardingOpen, setOnboardingOpen] = useState(false);
   const autoWatchAttempted = useRef(false);
   const updater = useUpdater(recording);
   const accountName = account === ALL_ACCOUNTS ? null : account;
@@ -1480,6 +1484,18 @@ function App() {
   }, []);
   useEffect(() => {
     if (
+      shouldAutoOpenOnboarding({
+        isDesktop: desktop,
+        preferencesLoaded,
+        matchesLoaded,
+        onboardingCompleted: settings.onboarding_completed,
+        matchCount: accounts.reduce((total, item) => total + item.match_count, 0),
+      })
+    )
+      setOnboardingOpen(true);
+  }, [preferencesLoaded, matchesLoaded, settings.onboarding_completed, accounts]);
+  useEffect(() => {
+    if (
       !desktop ||
       !preferencesLoaded ||
       autoWatchAttempted.current ||
@@ -1530,6 +1546,7 @@ function App() {
         nextAccount === ALL_ACCOUNTS ? null : nextAccount,
       );
       set(data);
+      setMatchesLoaded(true);
       setRevision((value) => value + 1);
       if (
         ready &&
@@ -1690,6 +1707,12 @@ function App() {
             go("3");
           }}
         />
+        <OnboardingModal
+          open={onboardingOpen}
+          settings={settings}
+          onSaved={configure}
+          onClose={() => setOnboardingOpen(false)}
+        />
         <UpdateModal
           open={updateOpen}
           close={() => setUpdateOpen(false)}
@@ -1732,6 +1755,7 @@ function App() {
             version={updater.state.currentVersion}
             checkUpdates={() => openUpdates(true)}
             onVersionClick={clickVersion}
+            openOnboarding={() => setOnboardingOpen(true)}
             checkingUpdates={updater.state.phase === "checking"}
             accounts={accounts}
           />

@@ -652,3 +652,219 @@ video {
     border-left: 0;
   }
 }
+
+.onboarding-modal .ant-modal-content {
+  padding: 26px 28px 20px;
+  background: #12161d;
+  border: 1px solid #303844;
+  box-shadow: 0 24px 80px #0009;
+}
+.onboarding-heading,
+.onboarding-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.onboarding-heading {
+  padding-right: 4px;
+}
+.onboarding-heading h3.ant-typography {
+  margin: 4px 0 0;
+  color: #f2f4f8;
+  font-size: 23px;
+  letter-spacing: 0.01em;
+}
+.onboarding-heading .ant-tag {
+  display: inline-flex;
+  align-items: center;
+  margin-inline-end: 0;
+  padding: 4px 9px;
+  border-color: #74343a;
+  background: #351d23;
+  color: #ff8b8b;
+  gap: 5px;
+}
+.onboarding-eyebrow {
+  color: #fa6061;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+}
+.onboarding-steps {
+  margin: 26px 0 24px;
+  padding: 16px 18px;
+  background: #0e1218;
+  border: 1px solid #252d38;
+  border-radius: 8px;
+}
+.onboarding-steps .ant-steps-item-title {
+  font-size: 13px;
+}
+.onboarding-content {
+  min-height: 390px;
+  max-height: calc(100vh - 310px);
+  padding: 1px 4px 1px 1px;
+  overflow-y: auto;
+}
+.onboarding-intro {
+  margin-bottom: 18px;
+  color: #a9b2c0;
+}
+.onboarding-checks {
+  display: grid;
+  gap: 10px;
+}
+.onboarding-check-card {
+  background: #191e26;
+  border-color: #303844;
+}
+.onboarding-check-card .ant-card-body {
+  display: flex;
+  align-items: center;
+  padding: 15px 16px;
+  gap: 14px;
+}
+.onboarding-check-icon {
+  display: grid;
+  flex: 0 0 38px;
+  width: 38px;
+  height: 38px;
+  place-items: center;
+  color: #ff6768;
+  background: #391e24;
+  border: 1px solid #603038;
+  border-radius: 7px;
+}
+.onboarding-check-copy {
+  min-width: 0;
+}
+.onboarding-check-copy > .ant-typography {
+  display: block;
+  margin-top: 5px;
+  line-height: 1.55;
+}
+.onboarding-check-copy .ant-tag {
+  margin-inline-end: 0;
+  color: #9faaba;
+  font-size: 11px;
+  line-height: 18px;
+}
+.onboarding-assurance {
+  display: flex;
+  align-items: flex-start;
+  margin-top: 16px;
+  padding: 12px 14px;
+  color: #6fc5b1;
+  background: #121d1d;
+  border: 1px solid #263d39;
+  border-radius: 7px;
+  gap: 10px;
+}
+.onboarding-assurance svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+.onboarding-assurance .ant-typography {
+  color: #9bb5af;
+  font-size: 12px;
+  line-height: 1.65;
+}
+.onboarding-directory > .ant-typography {
+  display: block;
+  margin-bottom: 9px;
+}
+.onboarding-directory .ant-input {
+  color: #d6dce6;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+}
+.onboarding-preferences {
+  margin-top: 18px;
+  border-top: 1px solid #2a323e;
+}
+.onboarding-preference {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 65px;
+  padding: 12px 2px;
+  border-bottom: 1px solid #2a323e;
+  gap: 24px;
+}
+.onboarding-preference > div > .ant-typography {
+  display: block;
+}
+.onboarding-preference > div > .ant-typography:last-child {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.onboarding-preference .ant-switch {
+  flex-shrink: 0;
+}
+.onboarding-content .ant-divider {
+  margin: 18px 0 0;
+  color: #7f8a9a;
+  font-size: 12px;
+}
+.onboarding-optional {
+  margin-top: 0;
+  border-top: 0;
+}
+.onboarding-summary .ant-descriptions-item-label {
+  width: 155px;
+  color: #aab4c3;
+}
+.onboarding-summary .ant-descriptions-item-content {
+  color: #e1e6ee;
+  word-break: break-all;
+}
+.onboarding-summary .ant-tag {
+  margin-inline-end: 0;
+}
+.onboarding-footer {
+  padding-top: 20px;
+  border-top: 1px solid #29313c;
+}
+.onboarding-footer > .ant-btn {
+  color: #8994a5;
+}
+@media (max-width: 640px) {
+  .onboarding-modal {
+    max-width: calc(100vw - 24px);
+  }
+  .onboarding-modal .ant-modal-content {
+    padding: 20px 18px 16px;
+  }
+  .onboarding-heading {
+    align-items: flex-start;
+  }
+  .onboarding-heading h3.ant-typography {
+    font-size: 20px;
+  }
+  .onboarding-heading > .ant-tag {
+    display: none;
+  }
+  .onboarding-steps {
+    padding-inline: 10px;
+  }
+  .onboarding-content {
+    max-height: calc(100vh - 280px);
+  }
+  .onboarding-footer {
+    align-items: flex-end;
+  }
+  .onboarding-footer .ant-space {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+}
+
+.settings-onboarding {
+  border-color: #252c36;
+  background: #12161d;
+}
+.settings-onboarding .ant-btn {
+  color: #aab3c1;
+}
