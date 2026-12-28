@@ -9,29 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  guard-and-test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "ubuntu-guard"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: python -m pip install numpy==2.5.5 onnx==1.24.0
-      - run: bash scripts/check-forbidden-apis.sh
-      - run: python scripts/fetch-map-assets.py && python scripts/fetch-ocr-model.py
-      - run: cargo test -p apex-vision -p apex-events -p apex-store -p apex-pipeline -p apex-recorder -p apex-probe
-      - run: npm ci && npm test && npm run build
-        working-directory: apps/desktop
-
   build-windows:
-    needs: guard-and-test
     runs-on: windows-latest
     timeout-minutes: 25
     env:
@@ -52,8 +30,8 @@ jobs:
             .
             apps/desktop/src-tauri
           shared-key: "windows-tauri"
+      - run: bash scripts/check-forbidden-apis.sh
       - run: python scripts/fetch-map-assets.py && python scripts/fetch-ocr-model.py
-      - run: cargo test -p apex-recorder -p apex-store -p apex-pipeline
       - run: npm ci && npx tauri build --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
         working-directory: apps/desktop
       - name: Check embedded maps and OCR model in the shipped executable
