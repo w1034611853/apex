@@ -325,3 +325,154 @@ video {
     animation: none;
   }
 }
+
+.hwapex-sync-card {
+  overflow: hidden;
+  border-color: #45303a;
+  background: linear-gradient(115deg, #1b171f 0%, #161a22 46%);
+}
+.hwapex-sync-card > .ant-card-head {
+  border-bottom-color: #45303a;
+}
+.hwapex-sync-card > .ant-card-head svg {
+  color: #ff6868;
+}
+.hwapex-login-panel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+}
+.hwapex-sync-overview {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1.25fr 0.65fr 1.1fr;
+  overflow: hidden;
+  border: 1px solid #34303b;
+  border-radius: 8px;
+  background: #0f1219;
+}
+.hwapex-sync-overview::before {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  height: 2px;
+  background: linear-gradient(
+    90deg,
+    #da292a 0 34%,
+    #71323a 34% 58%,
+    #2dd4bf 100%
+  );
+  content: "";
+}
+.hwapex-sync-overview > div {
+  display: flex;
+  min-width: 0;
+  padding: 20px;
+  flex-direction: column;
+  gap: 4px;
+}
+.hwapex-sync-overview > div + div {
+  border-left: 1px solid #34303b;
+}
+.hwapex-sync-overview small {
+  color: #8e96a8;
+  font-size: 11px;
+  letter-spacing: 1px;
+}
+.hwapex-sync-overview strong {
+  overflow: hidden;
+  color: #f5f6fa;
+  font-size: 17px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hwapex-sync-overview > div:nth-child(2) strong {
+  color: #65dfbc;
+  font-size: 25px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.hwapex-sync-overview span,
+.hwapex-account-identity span {
+  overflow: hidden;
+  color: #8e96a8;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hwapex-bindings {
+  border-top: 1px solid #34303b;
+  padding-top: 20px;
+}
+.hwapex-bindings-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  margin-bottom: 12px;
+  gap: 16px;
+}
+.hwapex-account-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 0.8fr) minmax(450px, 1.7fr);
+  align-items: center;
+  padding: 16px 0;
+  gap: 20px;
+}
+.hwapex-account-row + .hwapex-account-row {
+  border-top: 1px solid #282f3a;
+}
+.hwapex-account-identity {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 5px;
+}
+.hwapex-account-controls {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+}
+.hwapex-account-controls label {
+  display: inline-flex;
+  align-items: center;
+  color: #b6bdca;
+  font-size: 12px;
+  gap: 7px;
+  cursor: pointer;
+}
+.hwapex-bind-create {
+  justify-self: end;
+  width: min(100%, 520px);
+}
+.hwapex-bind-create .ant-select {
+  min-width: 210px;
+  flex: 1;
+}
+@media (max-width: 900px) {
+  .hwapex-login-panel {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .hwapex-account-row {
+    grid-template-columns: 1fr;
+  }
+  .hwapex-account-controls {
+    justify-content: flex-start;
+  }
+  .hwapex-bind-create {
+    justify-self: stretch;
+  }
+}
+@media (max-width: 620px) {
+  .hwapex-sync-overview {
+    grid-template-columns: 1fr;
+  }
+  .hwapex-sync-overview > div + div {
+    border-top: 1px solid #34303b;
+    border-left: 0;
+  }
+}

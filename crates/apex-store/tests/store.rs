@@ -238,7 +238,7 @@ fn account_migration_is_safe_for_fresh_and_v3_databases() -> rusqlite::Result<()
     let raw = rusqlite::Connection::open(&fresh)?;
     assert_eq!(
         raw.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-        6
+        7
     );
     assert_eq!(
         raw.query_row(
@@ -705,5 +705,91 @@ fn review_migration_and_manual_match_details_round_trip() -> rusqlite::Result<()
         ),
         (Some("Platinum II"), Some(10450), Some(128))
     );
+    Ok(())
+}
+
+fn hwapex_binding(account_name: &str) -> HwapexBinding {
+    HwapexBinding {
+        origin: "http://localhost:18080".into(),
+        user_id: "7".into(),
+        local_account_name: account_name.into(),
+        remote_account_id: "05c2de62-d548-42f6-9442-48d189a1a2b8".into(),
+        remote_account_name: account_name.into(),
+        sync_rank: true,
+        is_primary: false,
+        is_published: false,
+        updated_at: 0,
+    }
+}
+
+#[test]
+fn hwapex_outbox_is_idempotent_and_survives_match_replacement() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    db.upsert_hwapex_binding(&hwapex_binding("MisakaMikoto008"))?;
+    let mut review = sample("ranked-live", "Storm Point");
+    review.game.account_name = "MisakaMikoto008".into();
+    review.game.started_at = 1_700_000_000_000;
+    review.game.ended_at = Some(1_700_000_100_000);
+
+    db.save(&review)?;
+    let first = db
+        .next_hwapex_outbox_job("http://localhost:18080", "7", 0)?
+        .unwrap();
+    assert_eq!(first.revision, 1);
+    assert!(uuid::Uuid::parse_str(&first.client_match_uuid).is_ok());
+    let payload: serde_json::Value = serde_json::from_str(&first.payload_json).unwrap();
+    assert_eq!(payload["capture"], "live");
+    assert_eq!(payload["division"], 2);
+    assert_eq!(payload["started_at"], "2023-11-14T22:13:20Z");
+
+    db.save(&review)?;
+    let unchanged = db
+        .next_hwapex_outbox_job("http://localhost:18080", "7", 0)?
+        .unwrap();
+    assert_eq!(unchanged.revision, 1);
+    assert_eq!(unchanged.payload_digest, first.payload_digest);
+
+    review.stats.as_mut().unwrap().rank_points = Some(12518);
+    review.stats.as_mut().unwrap().rp_delta = Some(68);
+    db.save(&review)?;
+    let changed = db
+        .next_hwapex_outbox_job("http://localhost:18080", "7", 0)?
+        .unwrap();
+    assert_eq!(changed.revision, 2);
+    assert_eq!(changed.local_match_id, "ranked-live");
+    assert_ne!(changed.payload_digest, first.payload_digest);
+    Ok(())
+}
+
+#[test]
+fn hwapex_outbox_waits_for_binding_rank_and_live_eligibility() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let mut review = sample("ranked-late", "Olympus");
+    review.game.account_name = "MisakaMikoto6606".into();
+    review.stats = Some(Stats::default());
+    db.save(&review)?;
+    db.upsert_hwapex_binding(&hwapex_binding("MisakaMikoto6606"))?;
+    assert!(
+        db.next_hwapex_outbox_job("http://localhost:18080", "7", 0)?
+            .is_none()
+    );
+
+    assert!(db.update_match_ranked_stats(
+        "ranked-late",
+        Some("Diamond III"),
+        Some(12_000),
+        Some(86),
+    )?);
+    assert_eq!(
+        db.next_hwapex_outbox_job("http://localhost:18080", "7", 0)?
+            .unwrap()
+            .revision,
+        1
+    );
+
+    let mut demo = sample("demo-1", "Olympus");
+    demo.game.account_name = "MisakaMikoto6606".into();
+    db.save(&demo)?;
+    assert_eq!(db.hwapex_outbox_summary("http://localhost:18080", "7")?.pending_count, 1);
     Ok(())
 }

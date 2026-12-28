@@ -3,6 +3,8 @@
 use rusqlite::{Connection, OptionalExtension, Result, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+mod hwapex;
+pub use hwapex::*;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Match {
     pub id: String,
@@ -219,7 +221,7 @@ impl Store {
                 tx.execute_batch(include_str!("002.sql"))?
             }
             1 => tx.execute_batch(include_str!("002.sql"))?,
-            2 | 3 | 4 | 5 | 6 => (),
+            2 | 3 | 4 | 5 | 6 | 7 => (),
             v => {
                 return Err(rusqlite::Error::InvalidParameterName(format!(
                     "unsupported schema version {v}"
@@ -237,6 +239,9 @@ impl Store {
         }
         if version < 6 {
             tx.execute_batch(include_str!("006.sql"))?;
+        }
+        if version < 7 {
+            tx.execute_batch(include_str!("007.sql"))?;
         }
         tx.commit()?;
         Ok(Self(db))
@@ -359,7 +364,12 @@ impl Store {
             }
         }
 
-        tx.commit()
+        let enqueued = hwapex::enqueue_for_match(&tx, &m.id)?;
+        tx.commit()?;
+        if enqueued {
+            self.notify_hwapex_outbox();
+        }
+        Ok(())
     }
 
     pub fn update_match_ranked_stats(
@@ -411,7 +421,11 @@ impl Store {
         if changed {
             tx.execute("UPDATE matches SET mode='Ranked' WHERE id=?1", [id])?;
         }
+        let enqueued = changed && hwapex::enqueue_for_match(&tx, id)?;
         tx.commit()?;
+        if enqueued {
+            self.notify_hwapex_outbox();
+        }
         Ok(changed)
     }
 
@@ -510,20 +524,29 @@ impl Store {
         if changed || mismatch {
             tx.execute("UPDATE matches SET mode='Ranked' WHERE id=?1", [id])?;
         }
+        let enqueued = (changed || mismatch) && hwapex::enqueue_for_match(&tx, id)?;
         tx.commit()?;
+        if enqueued {
+            self.notify_hwapex_outbox();
+        }
         Ok(changed || mismatch)
     }
 
     pub fn backfill_session_account(&mut self, ids: &[String], account_name: &str) -> Result<u64> {
         let tx = self.0.transaction()?;
         let mut changed = 0;
+        let mut enqueued = false;
         for id in ids {
             changed += tx.execute(
                 "UPDATE matches SET account_name=?2 WHERE id=?1 AND account_name IS NOT ?2",
                 params![id, account_name.trim()],
             )?;
+            enqueued |= hwapex::enqueue_for_match(&tx, id)?;
         }
         tx.commit()?;
+        if enqueued {
+            self.notify_hwapex_outbox();
+        }
         Ok(changed as u64)
     }
 

@@ -2048,6 +2048,7 @@ function App() {
             version={updater.state.currentVersion}
             checkUpdates={() => openUpdates(true)}
             checkingUpdates={updater.state.phase === "checking"}
+            accounts={accounts}
           />
         ) : !rows.length ? (
           <Empty description="当前账号暂无对局">
