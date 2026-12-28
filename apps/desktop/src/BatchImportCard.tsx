@@ -8,26 +8,59 @@ import {
   Segmented,
   Space,
   Switch,
+  Tag,
+  Tooltip,
   Typography,
   message,
 } from "antd";
 import { invoke } from "@tauri-apps/api/core";
 import { desktop } from "./data";
+import type { BatchImportStatus } from "./data";
 import { AspectMode } from "./settings";
 
-type BatchImportStatus = {
-  running: boolean;
-  cancelled: boolean;
-  folder_path: string;
-  total_files: number;
-  processed_files: number;
-  imported_matches: number;
-  skipped_files: number;
-  failed_files: number;
-  current_file: string | null;
-  last_error: string | null;
-  finished: boolean;
-};
+export const GPU_ACCEL_STORAGE_KEY = "apex.batch.hardwareAccel";
+export const CONCURRENCY_STORAGE_KEY = "apex.batch.concurrency";
+
+export function buildBatchImportRequest({
+  folder,
+  account,
+  fps,
+  skipExisting,
+  aspectMode,
+  hardwareAccel,
+  concurrency,
+}: {
+  folder: string;
+  account: string;
+  fps: number;
+  skipExisting: boolean;
+  aspectMode: AspectMode;
+  hardwareAccel: boolean;
+  concurrency: number;
+}) {
+  return {
+    folderPath: folder.trim(),
+    accountOverride: account.trim() || null,
+    fps,
+    skipExisting,
+    aspectMode,
+    hardwareAccel,
+    concurrency,
+  };
+}
+
+function storedHardwareAccel() {
+  return (
+    typeof localStorage === "undefined" ||
+    localStorage.getItem(GPU_ACCEL_STORAGE_KEY) !== "false"
+  );
+}
+
+function storedConcurrency() {
+  if (typeof localStorage === "undefined") return 0;
+  const value = Number(localStorage.getItem(CONCURRENCY_STORAGE_KEY));
+  return [0, 1, 2, 4, 6].includes(value) ? value : 0;
+}
 
 const emptyStatus: BatchImportStatus = {
   running: false,
@@ -41,6 +74,9 @@ const emptyStatus: BatchImportStatus = {
   current_file: null,
   last_error: null,
   finished: false,
+  active_workers: 0,
+  hardware_accel: true,
+  effective_concurrency: 0,
 };
 
 const filename = (path: string | null) => path?.split(/[\\/]/).pop() || "—";
@@ -54,12 +90,21 @@ export default function BatchImportCard({
   const [account, setAccount] = useState("");
   const [fps, setFps] = useState(1);
   const [skipExisting, setSkipExisting] = useState(true);
+  const [hardwareAccel, setHardwareAccel] = useState(storedHardwareAccel);
+  const [concurrency, setConcurrency] = useState(storedConcurrency);
   const [status, setStatus] = useState<BatchImportStatus>(emptyStatus);
   const [busy, setBusy] = useState(false);
   const lastImported = useRef(0);
   const initialized = useRef(false);
   const refresh = useRef(refreshAll);
   refresh.current = refreshAll;
+
+  useEffect(() => {
+    localStorage.setItem(GPU_ACCEL_STORAGE_KEY, String(hardwareAccel));
+  }, [hardwareAccel]);
+  useEffect(() => {
+    localStorage.setItem(CONCURRENCY_STORAGE_KEY, String(concurrency));
+  }, [concurrency]);
 
   useEffect(() => {
     if (!desktop) return;
@@ -98,18 +143,22 @@ export default function BatchImportCard({
       lastImported.current = 0;
       initialized.current = true;
       await invoke("start_batch_folder_import", {
-        request: {
-          folderPath: folder.trim(),
-          accountOverride: account.trim() || null,
+        request: buildBatchImportRequest({
+          folder,
+          account,
           fps,
           skipExisting,
           aspectMode: preferences.aspect_mode,
-        },
+          hardwareAccel,
+          concurrency,
+        }),
       });
       setStatus({
         ...emptyStatus,
         running: true,
         folder_path: folder.trim(),
+        hardware_accel: hardwareAccel,
+        effective_concurrency: concurrency,
       });
     } catch (e) {
       message.error(String(e));
@@ -197,6 +246,31 @@ export default function BatchImportCard({
             />
             <Typography.Text>自动跳过已导入视频</Typography.Text>
           </Space>
+          <Space>
+            <Tooltip title="开启后调用显卡 DXVA/NVDEC 硬件解码，失败自动回退软解">
+              <Typography.Text>显卡硬件解码加速（GPU 硬解）</Typography.Text>
+            </Tooltip>
+            <Switch
+              disabled={locked}
+              checked={hardwareAccel}
+              onChange={setHardwareAccel}
+            />
+          </Space>
+          <Space>
+            <Typography.Text>并发处理数</Typography.Text>
+            <Segmented
+              disabled={locked}
+              value={concurrency}
+              onChange={(value) => setConcurrency(Number(value))}
+              options={[
+                { value: 0, label: "自动 (推荐)" },
+                { value: 1, label: "1 线程 (省资源)" },
+                { value: 2, label: "2 线程" },
+                { value: 4, label: "4 线程" },
+                { value: 6, label: "6 线程" },
+              ]}
+            />
+          </Space>
         </Space>
         <Button
           type={status.running ? "default" : "primary"}
@@ -228,6 +302,17 @@ export default function BatchImportCard({
                       : "active"
                 }
               />
+              <Space>
+                <Tag color={status.hardware_accel ? "green" : "default"}>
+                  {status.hardware_accel ? "GPU 硬解已启用" : "CPU 软解"}
+                </Tag>
+                <Tag>
+                  并发 {status.effective_concurrency || "自动"}
+                  {status.active_workers > 0
+                    ? ` · ${status.active_workers} 个处理中`
+                    : ""}
+                </Tag>
+              </Space>
               <Typography.Text>
                 当前文件：{filename(status.current_file)}
               </Typography.Text>

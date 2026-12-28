@@ -57,8 +57,8 @@ test("update checks distinguish available and up-to-date results", async () => {
 });
 
 test("version uses Tauri and falls back when app metadata is unavailable", async () => {
-  vi.mocked(getVersion).mockResolvedValueOnce("0.2.1");
-  await expect(getCurrentVersion()).resolves.toBe("0.2.1");
+  vi.mocked(getVersion).mockResolvedValueOnce("0.3.0");
+  await expect(getCurrentVersion()).resolves.toBe("0.3.0");
   vi.mocked(getVersion).mockRejectedValueOnce(
     new Error("not running in Tauri"),
   );
@@ -94,7 +94,7 @@ test("active recording blocks installation before any updater call", async () =>
 });
 
 test("modal exposes release details and a manual-download error fallback", () => {
-  const update = fakeUpdate();
+  const update = fakeUpdate("0.4.0");
   const available = renderToStaticMarkup(
     <UpdateModal
       open
@@ -106,8 +106,8 @@ test("modal exposes release details and a manual-download error fallback", () =>
       restart={() => {}}
     />,
   );
-  expect(available).toContain("v0.2.1");
   expect(available).toContain("v0.3.0");
+  expect(available).toContain("v0.4.0");
   expect(available).toContain("改进录制稳定性");
   expect(available).toContain(RECORDING_WARNING);
 

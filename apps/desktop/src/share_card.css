@@ -1,0 +1,60 @@
+.share-card-modal .ant-modal-content {
+  border: 1px solid #2b3948;
+  background: #10151e;
+}
+.share-card-options {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 16px;
+}
+.share-card-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: #d5deea;
+  cursor: pointer;
+}
+.share-card-toggle > svg {
+  color: #8fa4b8;
+}
+.share-card-stage {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 5 / 3;
+  min-height: 260px;
+  overflow: hidden;
+  border: 1px solid #2b3948;
+  border-radius: 6px;
+  background: #090d14;
+}
+.share-card-preview {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.share-card-loading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #91a1b2;
+}
+@media (max-width: 700px) {
+  .share-card-options {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .share-card-stage {
+    min-height: 180px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .share-card-modal *,
+  .share-card-modal *::before,
+  .share-card-modal *::after {
+    transition-duration: 0.01ms !important;
+  }
+}

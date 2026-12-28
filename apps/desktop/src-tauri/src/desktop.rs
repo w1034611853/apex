@@ -136,6 +136,23 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
 pub fn get_preferences(app: AppHandle) -> Preferences {
     app.state::<Settings>().current.lock().unwrap().clone()
 }
+pub(crate) fn output_dir(app: &AppHandle) -> PathBuf {
+    let configured = app
+        .state::<Settings>()
+        .current
+        .lock()
+        .unwrap()
+        .output_dir
+        .clone();
+    if configured.trim().is_empty() {
+        app.path()
+            .app_local_data_dir()
+            .map(|dir| dir.join("recordings"))
+            .unwrap_or_else(|_| PathBuf::from("recordings"))
+    } else {
+        PathBuf::from(configured)
+    }
+}
 #[tauri::command]
 pub fn save_recording_preferences(
     app: AppHandle,

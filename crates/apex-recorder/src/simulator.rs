@@ -9,7 +9,7 @@ use serde::Serialize;
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -24,7 +24,9 @@ pub struct SimulateRequest {
     pub local_player_hint: Option<String>,
     pub account_override: Option<String>,
     pub aspect_mode: AspectMode,
+    pub hardware_accel: bool,
     pub cancel: Option<Arc<AtomicBool>>,
+    pub db_write_lock: Option<Arc<Mutex<()>>>,
 }
 impl Default for SimulateRequest {
     fn default() -> Self {
@@ -36,7 +38,9 @@ impl Default for SimulateRequest {
             local_player_hint: None,
             account_override: None,
             aspect_mode: AspectMode::Auto,
+            hardware_accel: true,
             cancel: None,
+            db_write_lock: None,
         }
     }
 }
@@ -47,6 +51,7 @@ pub struct SimulationReport {
     pub video_duration_ms: i64,
     pub elapsed_ms: u64,
     pub speedup_factor: f64,
+    pub used_hardware_decode: bool,
     pub transitions: Vec<SimTransition>,
     pub matches: Vec<SimulatedMatchReport>,
 }
@@ -79,15 +84,29 @@ pub struct SimulatedMatchReport {
     pub ocr_samples: Vec<String>,
 }
 
-fn decode(path: &Path, fps: f64, mut feed: impl FnMut(RgbImage) -> Result<()>) -> Result<()> {
+fn decode(
+    path: &Path,
+    fps: f64,
+    hardware_accel: bool,
+    mut feed: impl FnMut(RgbImage) -> Result<()>,
+) -> Result<bool> {
+    #[cfg(not(windows))]
+    let _ = hardware_accel;
     if path.is_dir() {
         for file in apex_pipeline::frames(path, fps, path)? {
             feed(image::open(file)?.into_rgb8())?
         }
-        return Ok(());
+        return Ok(false);
     }
     #[cfg(windows)]
-    return apex_pipeline::decode::stream_frames(path, fps, || {}, |_, rgb| feed(rgb.clone()));
+    return apex_pipeline::decode::stream_frames_with_options(
+        path,
+        fps,
+        hardware_accel,
+        || {},
+        |_, rgb| feed(rgb.clone()),
+    )
+    .map(|report| report.used_hardware_decode);
     #[cfg(not(windows))]
     {
         use anyhow::Context;
@@ -137,7 +156,7 @@ fn decode(path: &Path, fps: f64, mut feed: impl FnMut(RgbImage) -> Result<()>) -
         let status = child.wait()?;
         result?;
         ensure!(status.success(), "ffmpeg failed: {status}");
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -169,6 +188,7 @@ impl Segment {
         // The workbench seeks in the original, untrimmed video.
         review.game.id = id.to_string();
         if let Some(store) = db {
+            let _write_guard = req.db_write_lock.as_ref().map(|lock| lock.lock().unwrap());
             crate::live_analyzer::save_review_snapshot(
                 &mut review,
                 snapshot.review_image.as_ref(),
@@ -218,6 +238,7 @@ fn simulate(req: SimulateRequest, packs: Vec<PathBuf>) -> Result<SimulationRepor
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let epoch = now.as_millis() as i64;
     let mut db = if req.persist_to_db {
+        let _write_guard = req.db_write_lock.as_ref().map(|lock| lock.lock().unwrap());
         Some(Store::open(
             req.db_path.as_deref().unwrap_or(Path::new("review.sqlite")),
         )?)
@@ -247,7 +268,7 @@ fn simulate(req: SimulateRequest, packs: Vec<PathBuf>) -> Result<SimulationRepor
         Ok(())
     };
     let stamp = |n: u64| (n as f64 * 1000. / fps).round() as i64;
-    decode(&req.input_path, fps, |img| {
+    report.used_hardware_decode = decode(&req.input_path, fps, req.hardware_accel, |img| {
         ensure!(
             !req.cancel
                 .as_ref()
