@@ -1879,6 +1879,26 @@ fn missing_live_analyzer_surfaces_a_save_error() -> Result<()> {
 }
 
 #[test]
+fn legend_select_rank_immediately_replaces_previous_live_rank() {
+    let shared = Shared::default();
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.status.live_rank_tier = Some("钻石 III".into());
+        guard.status.rank_tier = Some("钻石 III".into());
+    }
+    update_live_counts(
+        &shared,
+        crate::live_analyzer::Counts {
+            rank_tier: Some("钻石 IV".into()),
+            ..Default::default()
+        },
+    );
+    let status = &shared.lock().unwrap().status;
+    assert_eq!(status.live_rank_tier.as_deref(), Some("钻石 IV"));
+    assert_eq!(status.rank_tier.as_deref(), Some("钻石 IV"));
+}
+
+#[test]
 fn recorder_status_tracks_live_identity_prompts_and_resets_per_match_cleanly() -> Result<()> {
     let d = tempfile::tempdir()?;
     let config = RecorderConfig {

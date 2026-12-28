@@ -354,7 +354,6 @@ struct PlayerIdentity {
     hud_locked: bool,
     seen_hud: bool,
     last_name: Option<String>,
-    last_rank: Option<String>,
     last_pick: Option<&'static str>,
 }
 impl PlayerIdentity {
@@ -402,11 +401,7 @@ impl PlayerIdentity {
             }
         }
         if let Some(tier) = row.rank(img) {
-            if self.last_rank.as_ref() == Some(&tier) {
-                data.lock().unwrap().pre_rank = Some(tier);
-            } else {
-                self.last_rank = Some(tier);
-            }
+            data.lock().unwrap().pre_rank = Some(tier);
         }
         // A large name can be the teammate's pick. Only corroborate a
         // previously visible local face if it disappeared in the animation.
@@ -3135,6 +3130,24 @@ fn ranked_rois_accept_native_ultrawide_and_stretched_resolutions() {
             "{width}x{height} {mode:?}"
         );
     }
+}
+
+#[test]
+#[ignore = "requires APEX_LEGEND_RANK_JPEG"]
+fn first_real_legend_select_frame_replaces_stale_rank() {
+    let img = image::open(std::env::var("APEX_LEGEND_RANK_JPEG").unwrap())
+        .unwrap()
+        .to_rgb8();
+    let geometry = FrameGeometry::new(img.width(), img.height(), AspectMode::Auto);
+    let data = Shared::default();
+    data.lock().unwrap().pre_rank = Some("钻石 III".into());
+    let mut identity = PlayerIdentity::default();
+    let mut hint = Some("MisakaMikoto6606".into());
+    assert!(identity.observe(0, &img, geometry, &summary_ocr::Templates, &mut hint, &data,));
+    assert_eq!(
+        data.lock().unwrap().counts().rank_tier.as_deref(),
+        Some("钻石 IV")
+    );
 }
 
 #[test]

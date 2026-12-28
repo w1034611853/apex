@@ -183,6 +183,10 @@ fn amber([r, g, b]: [u8; 3]) -> bool {
     r > 160 && g > 100 && r.saturating_sub(g) > 30 && g.saturating_sub(b) > 65
 }
 
+fn local_name_ink([r, g, b]: [u8; 3]) -> bool {
+    r > 100 && g > 110 && r.min(g).saturating_sub(b) > 40 && r.max(g) - r.min(g) < 110
+}
+
 #[derive(Debug, Clone)]
 pub struct SelectRow {
     pub legend: Option<&'static str>,
@@ -246,7 +250,7 @@ impl SelectRow {
                 break;
             }
             for y in top..bottom {
-                if amber(img.get_pixel(x, y).0) {
+                if local_name_ink(img.get_pixel(x, y).0) {
                     first = first.min(x);
                     last = x;
                     count += 1;
@@ -257,7 +261,7 @@ impl SelectRow {
             && last > first
             && count >= 4
             && count as f32 > self.sx * self.sy * 0.003
-            // A solid amber backdrop behind the Q-key plate is not text.
+            // A solid colored backdrop behind the Q-key plate is not text.
             && count * 4 < (last-first+1)*(bottom-top)*3)
             .then_some((first, top, last, bottom))
     }
@@ -278,7 +282,7 @@ impl SelectRow {
             (left, top, right - left, bottom - top),
             self.stretch_factor,
         )?;
-        read_username(&crop, ocr, amber)
+        read_username(&crop, ocr, local_name_ink)
     }
     pub fn teammate_username(
         &self,
@@ -306,9 +310,97 @@ impl SelectRow {
             amber(pixel) || r.min(g).min(b) > 140 && r.max(g).max(b) - r.min(g).min(b) < 80
         })
     }
+    fn roman_runs(&self, img: &RgbImage, y: i32) -> Vec<(i32, i32)> {
+        let mut runs = Vec::new();
+        let mut start = None;
+        for x in -153..=-107 {
+            let ink = x != -107
+                && self
+                    .pixel(img, x as f32 / 150., y as f32 / 150.)
+                    .iter()
+                    .all(|&v| v > 155);
+            match (start, ink) {
+                (None, true) => start = Some(x),
+                (Some(first), false) => {
+                    if x - first >= 2 {
+                        runs.push((first, x - 1));
+                    }
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        runs
+    }
+
+    fn roman(&self, img: &RgbImage) -> Option<&'static str> {
+        let scans = (96..=122)
+            .map(|y| self.roman_runs(img, y))
+            .collect::<Vec<_>>();
+        let center = |run: &(i32, i32)| (run.0 + run.1) as f32 / 2.;
+        let aligned = |a: &(i32, i32), b: &(i32, i32)| (center(a) - center(b)).abs() <= 5.;
+        let narrow = |run: &(i32, i32)| run.1 - run.0 < 6;
+        let mut converging = false;
+        for (i, upper) in scans.iter().enumerate() {
+            let [a, b, c] = upper.as_slice() else {
+                continue;
+            };
+            if !upper.iter().all(narrow) {
+                continue;
+            }
+            for (j, middle) in scans.iter().enumerate().skip(i + 1).take(6) {
+                let [ma, mb, mc] = middle.as_slice() else {
+                    continue;
+                };
+                if !middle.iter().all(narrow) {
+                    continue;
+                }
+                let separation = |b: &(i32, i32), c: &(i32, i32)| center(c) - center(b);
+                if !aligned(a, ma)
+                    || !aligned(b, mb)
+                    || !aligned(c, mc)
+                    || separation(b, c) - separation(mb, mc) <= 1.
+                {
+                    continue;
+                }
+                converging = true;
+                for lower in scans.iter().skip(j + 1).take(8) {
+                    let [la, lv] = lower.as_slice() else { continue };
+                    if aligned(a, la) && (center(lv) - (center(mb) + center(mc)) / 2.).abs() <= 7. {
+                        return Some("IV");
+                    }
+                }
+            }
+        }
+        if converging {
+            return None;
+        }
+        let streak = |count: usize| {
+            let mut best = 0;
+            for start in 0..scans.len() {
+                let first = &scans[start];
+                if first.len() != count {
+                    continue;
+                }
+                let length = scans[start..]
+                    .iter()
+                    .take_while(|current| {
+                        current.len() == count
+                            && current.iter().zip(first).all(|(a, b)| aligned(a, b))
+                    })
+                    .count();
+                best = best.max(length);
+            }
+            best
+        };
+        let divisions = [streak(1), streak(2), streak(3)];
+        let (index, &support) = divisions.iter().enumerate().max_by_key(|(_, v)| *v)?;
+        (support >= 4).then_some(["I", "II", "III"][index])
+    }
+
     pub fn rank(&self, img: &RgbImage) -> Option<String> {
         // Only return tiers with a distinct badge palette and visible division.
-        if self.sy < 70. {
+        if self.sy < 36. {
             return None;
         }
         let mut colors = [0; 3];
@@ -328,35 +420,11 @@ impl SelectRow {
         if count < 210 {
             return None;
         }
-        let white = |x: i32, y: i32| {
-            self.pixel(img, x as f32 / 150., y as f32 / 150.)
-                .iter()
-                .all(|&v| v > 155)
-        };
-        // IV has two converging diagonals. III has three parallel stems.
-        let strokes = |y| {
-            let mut starts = Vec::new();
-            let mut prev = false;
-            for x in -153..-116 {
-                let ink = white(x, y);
-                if ink && !prev {
-                    starts.push(x)
-                }
-                prev = ink;
-            }
-            starts
-        };
-        let upper = strokes(107);
-        let lower = strokes(114);
-        let roman = match (&upper[..], &lower[..]) {
-            ([a, b, c], [_, d, e]) if b - a > 5 && c - b >= 9 && e - d <= c - b - 3 => "IV",
-            ([a, b, c], [_, _]) if b - a > 5 && c - b >= 9 => "IV",
-            ([_], [_]) => "I",
-            ([_, _], [_, _]) => "II",
-            ([_, _, _], [_, _, _]) => "III",
-            _ => return None,
-        };
-        Some(format!("{} {roman}", ["钻石", "白金", "黄金"][i]))
+        Some(format!(
+            "{} {}",
+            ["钻石", "白金", "黄金"][i],
+            self.roman(img)?
+        ))
     }
 }
 
@@ -673,6 +741,109 @@ mod tests {
             .as_deref(),
             Some("MisakaMikoto008")
         );
+    }
+
+    #[test]
+    fn roman_divisions_distinguish_v_from_parallel_stems_at_every_geometry() {
+        for scale in [2. / 3., 1., 4. / 3.] {
+            for stretch in [1., 10. / 9., 4. / 3.] {
+                for offset in [-4, 0, 4] {
+                    let sy = 80. * scale;
+                    let row = SelectRow {
+                        legend: None,
+                        local: true,
+                        x: 250.,
+                        y: 40.,
+                        sx: sy * stretch,
+                        sy,
+                        stretch_factor: stretch,
+                    };
+                    for (expected, stems, v) in [
+                        ("I", &[-137.][..], false),
+                        ("II", &[-137., -122.][..], false),
+                        ("III", &[-137., -125., -113.][..], false),
+                        ("IV", &[-140.][..], true),
+                    ] {
+                        let img = RgbImage::from_fn(500, 260, |px, py| {
+                            let x = (px as f32 - row.x) * 150. / row.sx;
+                            let y = (py as f32 - row.y) * 150. / row.sy - offset as f32;
+                            let stem = stems.iter().any(|center| {
+                                ((102.0..=113.).contains(&y) && (x - center).abs() <= 2.0)
+                                    || ((100.0..=101.).contains(&y) || (114.0..=115.).contains(&y))
+                                        && (x - center).abs() <= 5.
+                            });
+                            let arm = |top: f32, bottom: f32| {
+                                let t = ((y - 102.) / 12.).clamp(0., 1.);
+                                (102.0..=114.).contains(&y)
+                                    && (x - (top + (bottom - top) * t)).abs() <= 2.0
+                            };
+                            if stem || v && (arm(-130., -124.) || arm(-118., -124.)) {
+                                Rgb([255; 3])
+                            } else {
+                                Rgb([0; 3])
+                            }
+                        });
+                        assert_eq!(
+                            row.roman(&img),
+                            Some(expected),
+                            "{expected} scale={scale} stretch={stretch} offset={offset}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn local_name_palette_accepts_green_and_amber_but_not_white() {
+        assert!(local_name_ink([139, 168, 78]));
+        assert!(local_name_ink([248, 168, 45]));
+        assert!(!local_name_ink([220, 220, 220]));
+    }
+
+    #[test]
+    #[ignore = "requires APEX_LEGEND_RANK_JPEG"]
+    fn real_squad_rank_badges_read_all_three_divisions() {
+        fn assert_ranks(img: &RgbImage) {
+            let g = FrameGeometry::new(img.width(), img.height(), AspectMode::Auto);
+            let rows = select_rows(img, g);
+            assert_eq!(rows.len(), 3, "{}x{}", img.width(), img.height());
+            assert_eq!(
+                rows.iter().map(|row| row.rank(img)).collect::<Vec<_>>(),
+                [
+                    Some("白金 II".into()),
+                    Some("白金 IV".into()),
+                    Some("钻石 IV".into())
+                ],
+                "{}x{}",
+                img.width(),
+                img.height()
+            );
+            assert!(rows[2].local, "{}x{}", img.width(), img.height());
+        }
+
+        let img = image::open(std::env::var("APEX_LEGEND_RANK_JPEG").unwrap())
+            .unwrap()
+            .to_rgb8();
+        assert_ranks(&img);
+        let g = FrameGeometry::new(img.width(), img.height(), AspectMode::Auto);
+        let rows = select_rows(&img, g);
+        let ocr = crate::summary_ocr::default_ocr_backend();
+        assert_eq!(
+            [
+                rows[0].teammate_username(&img, g, &ocr),
+                rows[1].teammate_username(&img, g, &ocr),
+                rows[2].username(&img, g, &ocr),
+            ],
+            [
+                Some("prism_2719".into()),
+                Some("秀！胖次！".into()),
+                Some("MisakaMikoto6606".into())
+            ]
+        );
+        for (width, height) in [(1280, 720), (1920, 1080), (2560, 1440)] {
+            assert_ranks(&imageops::resize(&img, width, height, imageops::Triangle));
+        }
     }
 
     #[test]
