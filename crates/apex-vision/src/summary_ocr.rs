@@ -1,8 +1,17 @@
-use crate::layout::{Pack, crop};
-use image::{GrayImage, ImageFormat, RgbImage, imageops};
+#[cfg(test)]
+use crate::geometry::AspectMode;
+use crate::{
+    geometry::FrameGeometry,
+    layout::{self, Pack},
+    ppocr::{self, OcrLayout, PpOcrBackend},
+};
+#[cfg(any(test, feature = "tesseract"))]
+use image::ImageFormat;
+use image::{GrayImage, RgbImage, imageops};
+use std::{collections::BTreeMap, io};
+#[cfg(any(test, feature = "tesseract"))]
 use std::{
-    collections::BTreeMap,
-    io::{self, Cursor, Write},
+    io::{Cursor, Write},
     process::{Command, Stdio},
 };
 mod spatial;
@@ -15,6 +24,9 @@ pub trait OcrBackend {
         self.recognize_text(img)
     }
     fn recognize_boxes(&self, img: &RgbImage) -> io::Result<Vec<OcrBox>> {
+        self.recognize_layout(img, OcrLayout::Screen)
+    }
+    fn recognize_layout(&self, img: &RgbImage, _layout: OcrLayout) -> io::Result<Vec<OcrBox>> {
         Ok(vec![OcrBox {
             text: self.recognize_text(img)?,
             x: 0.,
@@ -28,7 +40,9 @@ pub trait OcrBackend {
         self.read(img)
     }
 }
+#[cfg(any(test, feature = "tesseract"))]
 pub struct Tesseract;
+#[cfg(any(test, feature = "tesseract"))]
 impl OcrBackend for Tesseract {
     fn recognize_username(&self, img: &RgbImage) -> io::Result<String> {
         run_tesseract(
@@ -70,9 +84,11 @@ impl OcrBackend for Tesseract {
         tesseract(img, &["--psm", "6", "-l", "eng+chi_sim+chi_tra"])
     }
 }
+#[cfg(any(test, feature = "tesseract"))]
 fn tesseract(img: &GrayImage, args: &[&str]) -> io::Result<String> {
     run_tesseract(&image::DynamicImage::ImageLuma8(img.clone()), args)
 }
+#[cfg(any(test, feature = "tesseract"))]
 fn run_tesseract(img: &image::DynamicImage, args: &[&str]) -> io::Result<String> {
     let mut buf = Cursor::new(vec![]);
     img.write_to(&mut buf, ImageFormat::Png)
@@ -261,7 +277,50 @@ fn ranked_badge_reads_current_left_slot() {
             img.put_pixel(x, y, image::Rgb([220; 3]));
         }
     }
-    assert_eq!(current_rank_badge(&img).as_deref(), Some("白金 I"));
+    assert_eq!(
+        current_rank_badge(
+            &img,
+            FrameGeometry::new(img.width(), img.height(), AspectMode::Native)
+        )
+        .as_deref(),
+        Some("白金 I")
+    );
+}
+
+#[test]
+fn ranked_badge_tracks_centered_non_native_geometry() {
+    for (width, height, mode) in [
+        (2560, 1080, AspectMode::Native21x9),
+        (2560, 1440, AspectMode::Native),
+        (1920, 1080, AspectMode::Stretch4x3),
+        (2560, 1440, AspectMode::Stretch16x10),
+    ] {
+        let geometry = FrameGeometry::new(width, height, mode);
+        let mut img = RgbImage::new(width, height);
+        let mut put = |x: u32, y: u32, color: image::Rgb<u8>| {
+            let horizontal = height as f32 / 1080.0 * geometry.horizontal_stretch_factor;
+            let px = (width as f32 / 2.0 + (x as f32 - 960.0) * horizontal).round() as u32;
+            let py = (y as f32 * height as f32 / 1080.0).round() as u32;
+            if px < width && py < height {
+                img.put_pixel(px, py, color);
+            }
+        };
+        for y in 220..290 {
+            for x in 710..825 {
+                put(x, y, image::Rgb([30, 160, 150]));
+            }
+        }
+        for y in 305..313 {
+            for x in 768..772 {
+                put(x, y, image::Rgb([220; 3]));
+            }
+        }
+        assert_eq!(
+            current_rank_badge(&img, geometry).as_deref(),
+            Some("白金 I"),
+            "{width}x{height} {mode:?}"
+        );
+    }
 }
 
 #[test]
@@ -284,13 +343,14 @@ fn localized_fields() {
 pub fn parse(
     img: &GrayImage,
     pack: &Pack,
+    geometry: FrameGeometry,
     backend: &dyn OcrBackend,
 ) -> io::Result<BTreeMap<String, Option<i64>>> {
     pack.summary
         .iter()
         .map(|(name, &roi)| {
-            let field =
-                crop(img, roi).ok_or_else(|| io::Error::other(format!("invalid ROI {name}")))?;
+            let field = layout::crop_geometry(img, roi, geometry)
+                .ok_or_else(|| io::Error::other(format!("invalid ROI {name}")))?;
             let value = backend
                 .read(&field)
                 .ok()
@@ -298,6 +358,41 @@ pub fn parse(
             Ok((name.clone(), value))
         })
         .collect()
+}
+
+#[test]
+fn summary_rois_accept_non_native_aspect_ratios() {
+    struct Numbers;
+    impl OcrBackend for Numbers {
+        fn read(&self, _: &GrayImage) -> io::Result<String> {
+            Ok("1".into())
+        }
+    }
+    let pack = Pack::default();
+    for (width, height, mode) in [
+        (1280, 720, AspectMode::Native),
+        (1728, 1080, AspectMode::Native),
+        (2520, 1080, AspectMode::Native21x9),
+        (3840, 2160, AspectMode::Native),
+        (1920, 1080, AspectMode::Stretch4x3),
+        (2560, 1440, AspectMode::Stretch16x10),
+    ] {
+        let image = GrayImage::new(width, height);
+        let fields = parse(
+            &image,
+            &pack,
+            FrameGeometry::new(width, height, mode),
+            &Numbers,
+        )
+        .unwrap();
+        assert_eq!(
+            fields.get("placement").copied().flatten(),
+            Some(1),
+            "{width}x{height} {mode:?}"
+        );
+        assert_eq!(fields.get("kills").copied().flatten(), Some(1));
+        assert_eq!(fields.get("damage").copied().flatten(), Some(1));
+    }
 }
 
 pub fn absolute_rank_points(tier: Option<&str>, points: Option<i64>) -> Option<i64> {
@@ -353,42 +448,67 @@ pub fn default_ocr_backend() -> AutoOcrBackend {
 }
 
 impl OcrBackend for AutoOcrBackend {
-    fn recognize_username(&self, img: &RgbImage) -> io::Result<String> {
-        #[cfg(windows)]
-        if let Ok(text) = WindowsOcrBackend.recognize_username(img)
-            && !text.trim().is_empty()
-        {
-            return Ok(text);
+    fn recognize_text(&self, img: &RgbImage) -> io::Result<String> {
+        if ppocr::available() {
+            return PpOcrBackend.recognize_text(img);
         }
-        Tesseract.recognize_username(img)
+        #[cfg(windows)]
+        return WindowsOcrBackend.recognize_text(img);
+        #[cfg(all(not(windows), any(test, feature = "tesseract")))]
+        return Tesseract.recognize_text(img);
+        #[allow(unreachable_code)]
+        Err(io::Error::other("embedded PP-OCRv5 model is absent"))
     }
-    fn recognize_boxes(&self, img: &RgbImage) -> io::Result<Vec<OcrBox>> {
-        #[cfg(windows)]
-        if let Ok(b) = WindowsOcrBackend.recognize_boxes(img) {
-            return Ok(b);
+    fn recognize_username(&self, img: &RgbImage) -> io::Result<String> {
+        if ppocr::available() {
+            return PpOcrBackend.recognize_username(img);
         }
-        Tesseract.recognize_boxes(img)
+        #[cfg(windows)]
+        return WindowsOcrBackend.recognize_username(img);
+        #[cfg(all(not(windows), any(test, feature = "tesseract")))]
+        return Tesseract.recognize_username(img);
+        #[allow(unreachable_code)]
+        Err(io::Error::other("embedded PP-OCRv5 model is absent"))
+    }
+    fn recognize_layout(&self, img: &RgbImage, layout: OcrLayout) -> io::Result<Vec<OcrBox>> {
+        if ppocr::available() {
+            return PpOcrBackend.recognize_layout(img, layout);
+        }
+        #[cfg(windows)]
+        return WindowsOcrBackend.recognize_layout(img, layout);
+        #[cfg(all(not(windows), any(test, feature = "tesseract")))]
+        return Tesseract.recognize_layout(img, layout);
+        #[allow(unreachable_code)]
+        Err(io::Error::other("embedded PP-OCRv5 model is absent"))
     }
     fn full_frame(&self, img: &GrayImage) -> io::Result<String> {
-        #[cfg(windows)]
-        if let Ok(text) = WindowsOcrBackend.read(img)
-            && !text.trim().is_empty()
-        {
-            return Ok(text);
+        if ppocr::available() {
+            return PpOcrBackend.full_frame(img);
         }
-        Tesseract.full_frame(img)
+        #[cfg(windows)]
+        return WindowsOcrBackend.read(img);
+        #[cfg(all(not(windows), any(test, feature = "tesseract")))]
+        return Tesseract.full_frame(img);
+        #[allow(unreachable_code)]
+        Err(io::Error::other("embedded PP-OCRv5 model is absent"))
     }
     fn read(&self, img: &GrayImage) -> io::Result<String> {
-        #[cfg(windows)]
-        if let Ok(text) = WindowsOcrBackend.read(img) {
-            if !text.is_empty() {
-                return Ok(text);
-            }
+        if ppocr::available() {
+            return match PpOcrBackend.read(img) {
+                Ok(text) if !text.is_empty() => Ok(text),
+                Ok(_) => Templates.read(img),
+                Err(error) => Err(error),
+            };
         }
-        match Tesseract.read(img) {
+        #[cfg(windows)]
+        return WindowsOcrBackend.read(img).or_else(|_| Templates.read(img));
+        #[cfg(all(not(windows), any(test, feature = "tesseract")))]
+        return match Tesseract.read(img) {
             Ok(text) if !text.is_empty() => Ok(text),
             _ => Templates.read(img),
-        }
+        };
+        #[allow(unreachable_code)]
+        Templates.read(img)
     }
 }
 
@@ -510,13 +630,20 @@ pub fn player_card_image(img: &RgbImage) -> Option<RgbImage> {
     }))
 }
 
-pub fn current_rank_badge(img: &RgbImage) -> Option<String> {
-    if img.height() < 720 || img.width() * 9 != img.height() * 16 {
+pub fn current_rank_badge(img: &RgbImage, geometry: FrameGeometry) -> Option<String> {
+    if img.height() < 720 {
         return None;
     }
+    let scale = img.height() as f32 / 1080.0;
+    let horizontal = scale * geometry.horizontal_stretch_factor;
     let pixel = |x: u32, y: u32| {
-        img.get_pixel(x * img.width() / 1920, y * img.height() / 1080)
-            .0
+        let x = (img.width() as f32 / 2.0 + (x as f32 - 960.0) * horizontal).round();
+        let y = (y as f32 * scale).round();
+        if x < 0.0 || y < 0.0 {
+            return [0; 3];
+        }
+        img.get_pixel_checked(x as u32, y as u32)
+            .map_or([0; 3], |pixel| pixel.0)
     };
     let (mut cyan, mut blue, mut gold) = (0, 0, 0);
     for y in (220..290).step_by(2) {

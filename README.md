@@ -1,4 +1,4 @@
-# Apex Replay v0.4.1
+# Apex Replay v0.5.0
 
 **Apex Legends 本地录制、战术复盘与高光分享工具。**<br>
 **Local recording, tactical review, and highlight sharing for Apex Legends.**
@@ -18,6 +18,7 @@ Apex Replay 在 Windows 上直接捕获游戏画面并原生录制，在对局�
 - **高清战术复盘**：内置高清地图、移动轨迹、战斗事件与毒圈同步，多局热力图，以及观战状态下的双队友独立轨迹。
 - **实时悬浮 HUD**：零注入、鼠标穿透的桌面提示，显示录制状态、地图、击杀、助攻、伤害与排位分识别进度。
 - **多账号管理**：按游戏进程与识别到的玩家名隔离对局，支持账号筛选、改名、合并与删除。
+- **内置轻量 OCR**：4.51 MB 的 PP-OCRv5 Mobile 模型直接嵌入桌面程序，使用纯 Rust `tract-onnx` 离线推理；支持 720p 至 2160p、16:9 / 16:10 / 21:9 与拉伸分辨率，无需安装 Tesseract 或下载运行时模型。
 - **排位分校对**：大厅总 RP 差值自动补全漏掉的结算变化，并与 OCR 结果交叉核对；低置信度对局显示「待确认」，可查看结算快照并手动修正。
 - **分享与高光**：一键生成 PNG 战术分享图，使用 Windows 原生媒体能力裁剪指定时间范围或战斗事件高光。
 - **桌面常驻**：系统托盘菜单、关闭窗口最小化到托盘、开机自启动、启动后自动监控，以及签名 GitHub Releases 自动更新。
@@ -43,18 +44,20 @@ Apex Replay 是非官方社区项目，**与 Electronic Arts、Respawn Entertain
 
 ## English Overview
 
-Apex Replay v0.4.1 combines 60 FPS zero-copy WGC/D3D11 capture and native Windows Media Foundation recording with an interactive, offline tactical workbench. It includes HD embedded maps, synchronized rings and combat events, multi-match heatmaps, separate dual-teammate spectator tracks, a real-time click-through overlay, and multi-account management.
+Apex Replay v0.5.0 combines 60 FPS zero-copy WGC/D3D11 capture and native Windows Media Foundation recording with an interactive, offline tactical workbench. It includes HD embedded maps, synchronized rings and combat events, multi-match heatmaps, separate dual-teammate spectator tracks, a real-time click-through overlay, and multi-account management.
 
-Lobby RP differentials backfill missing ranked results and cross-check OCR. Low-confidence matches are flagged **待确认 / Needs Review**, retain a settlement snapshot, and can be corrected in a manual edit dialog. Players can export PNG tactical share cards and create native highlight clips. The desktop app also provides a system tray, auto-start options, and signed GitHub Releases auto-updates.
+A packed 4.51 MB PP-OCRv5 Mobile model runs offline through pure-Rust `tract-onnx`, with resolution- and stretch-aware geometry from 720p through 2160p. Lobby RP differentials backfill missing ranked results and cross-check OCR. Low-confidence matches are flagged **待确认 / Needs Review**, retain a settlement snapshot, and can be corrected in a manual edit dialog. Players can export PNG tactical share cards and create native highlight clips. The desktop app also provides a system tray, auto-start options, and signed GitHub Releases auto-updates.
 
 Match processing and stored data remain local. Apex Replay contains no telemetry or ads and performs no game injection, memory access, hooks, or input simulation. Public GitHub Actions workflows enforce both source-level and strict PE import audits, with zero forbidden imports required for release binaries.
 
 ## 开发者构建与 CLI / Developer Build & CLI
 
-桌面端开发需要 Windows、支持 Rust 2024 edition 的稳定工具链、Node.js 与 Python 3。地图资源下载后会校验并嵌入构建。
+桌面端开发需要 Windows、支持 Rust 2024 edition 的稳定工具链、Node.js 与 Python 3.12。地图和 OCR 模型下载后会校验 SHA-256 并嵌入构建；首次打包模型需要 pinned NumPy 与 ONNX Python 包，之后使用本地缓存。
 
 ```sh
+python3 -m pip install numpy==2.5.5 onnx==1.24.0
 python3 scripts/fetch-map-assets.py
+python3 scripts/fetch-ocr-model.py
 cd apps/desktop
 npm ci
 npm run tauri dev

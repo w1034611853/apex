@@ -9,6 +9,11 @@ regex="1"
 image.workspace=true
 serde.workspace=true
 serde_json.workspace=true
+sha2 = "0.10"
+tract-onnx = { version = "=0.23.12", default-features = false }
+
+[features]
+tesseract = []
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Media_Ocr", "Graphics_Imaging", "Storage_Streams", "Globalization", "Foundation", "Security_Cryptography"] }

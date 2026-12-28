@@ -21,7 +21,13 @@ the Apex frame processing and match tracker, adapts template paths and omits
 video decoding, capture, desktop integration and other games. Rights in the
 underlying Apex Legends imagery remain with their respective owners.
 
-Cargo.lock pins dependencies. FFmpeg and Tesseract are separately installed programs.
+Cargo.lock pins dependencies. FFmpeg and the optional CLI/test-only Tesseract integration use separately installed programs.
+
+## Built-in PP-OCRv5 OCR
+
+The built-in recognizer uses [PaddlePaddle PP-OCRv5_mobile_rec](https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec), licensed under [Apache-2.0](licenses/LICENSE-APACHE). The ONNX conversion is distributed by [RapidAI/RapidOCR](https://github.com/RapidAI/RapidOCR) and pinned to the `ch_PP-OCRv5_rec_mobile.onnx` asset in RapidOCR v3.10.0. The embedded model and its character dictionary retain the original metadata and notices.
+
+`scripts/fetch-ocr-model.py` verifies the pinned source SHA-256, then applies a local per-output-channel signed-int8 weight packing transform with FP32 scales. The original large FP32 initializers are restored once during initialization; inference remains FP32. The 4,509,351-byte packed model is embedded in the executable by `apex-vision`. Inference uses [tract-onnx 0.23.12](https://crates.io/crates/tract-onnx/0.23.12), licensed MIT OR Apache-2.0. No runtime model download or external OCR process is used by the desktop application.
 
 ## Legend recognition
 

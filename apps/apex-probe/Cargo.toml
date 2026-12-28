@@ -7,7 +7,7 @@ license.workspace=true
 [dependencies]
 image.workspace=true
 serde_json.workspace=true
-apex-vision={path="../../crates/apex-vision"}
+apex-vision={path="../../crates/apex-vision",features=["tesseract"]}
 clap={version="4",features=["derive"]}
 tempfile="3"
 anyhow="1"

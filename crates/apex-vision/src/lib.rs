@@ -1,11 +1,12 @@
-pub mod digit_template;
 pub mod death;
+pub mod digit_template;
 pub mod geometry;
 pub mod hud_counter;
 pub mod layout;
-pub mod minimap;
-pub mod ring;
-pub mod summary_ocr;
 pub mod legend;
 pub mod lobby;
+pub mod minimap;
+pub mod ppocr;
+pub mod ring;
 pub mod spectator;
+pub mod summary_ocr;

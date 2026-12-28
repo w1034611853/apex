@@ -295,7 +295,14 @@ fn analyze_candidates(
         if let Some(text) = summary
             .as_ref()
             .and_then(|p| image::open(p).ok())
-            .and_then(|img| layout::crop(&img.to_luma8(), *pack.summary.get("legend")?))
+            .and_then(|img| {
+                let gray = img.to_luma8();
+                layout::crop_with_geometry(
+                    &gray,
+                    *pack.summary.get("legend")?,
+                    apex_vision::geometry::AspectMode::Auto,
+                )
+            })
             .and_then(|roi| opts.ocr.read(&roi).ok())
             .filter(|s| s.chars().any(char::is_alphabetic))
         {

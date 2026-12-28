@@ -10,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 use apex_events::{cv::Image, derive::derive, detect::Detector, events::EventTracker};
 use apex_store::{CombatEvent, Match, Review, RingZone, Stats, Store, TrackPoint};
 use apex_vision::{
+    geometry::{AspectMode, FrameGeometry},
     layout::{self, Pack},
     minimap, ring, summary_ocr,
 };
@@ -109,7 +110,14 @@ fn hud_crop(
     Image::new(w as usize, h as usize, 3, rgb.into_raw())
 }
 fn stats(path: &Path, opts: &Analysis, partial: bool) -> Result<Stats> {
-    let fields = summary_ocr::parse(&image::open(path)?.to_luma8(), opts.pack, opts.ocr)?;
+    let image = image::open(path)?.to_luma8();
+    let geometry = FrameGeometry::from_frame(
+        image.as_raw(),
+        image.width(),
+        image.height(),
+        AspectMode::Auto,
+    );
+    let fields = summary_ocr::parse(&image, opts.pack, geometry, opts.ocr)?;
     let get = |key: &str| fields.get(key).copied().flatten();
     ensure!(
         fields.iter().any(|(k, v)| k != "legend" && v.is_some()),

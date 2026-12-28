@@ -869,9 +869,15 @@ fn ranked_worker(
                     Some(guard.status.live_assists),
                 )
             };
-            let Some(stats) =
-                observer.observe_for_match(t, &img, &ocr, post_match, placement, kills, assists)
-            else {
+            let geometry = apex_vision::geometry::FrameGeometry::from_frame(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                apex_vision::geometry::AspectMode::Auto,
+            );
+            let Some(stats) = observer.observe_for_match(
+                t, &img, geometry, &ocr, post_match, placement, kills, assists,
+            ) else {
                 continue;
             };
             let mut next = saved.clone();

@@ -1,4 +1,10 @@
-use apex_vision::{layout::*, minimap::*, ring, summary_ocr::*};
+use apex_vision::{
+    geometry::{AspectMode, FrameGeometry},
+    layout::*,
+    minimap::*,
+    ring,
+    summary_ocr::*,
+};
 use image::{GenericImageView, GrayImage, Luma, Rgb, RgbImage};
 #[test]
 fn viewport() {
@@ -93,7 +99,13 @@ fn summary() {
             }
         }
     }
-    let stats = parse(&img, &pack, &Templates).unwrap();
+    let stats = parse(
+        &img,
+        &pack,
+        FrameGeometry::new(1600, 900, AspectMode::Native),
+        &Templates,
+    )
+    .unwrap();
     for (name, _, v) in cases {
         assert_eq!(stats[name], Some(v), "{name}")
     }

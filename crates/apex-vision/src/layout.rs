@@ -123,6 +123,10 @@ pub fn crop(i: &GrayImage, r: Roi) -> Option<GrayImage> {
 
 pub fn crop_with_geometry(i: &GrayImage, r: Roi, aspect_mode: AspectMode) -> Option<GrayImage> {
     let geometry = FrameGeometry::from_frame(i.as_raw(), i.width(), i.height(), aspect_mode);
+    crop_geometry(i, r, geometry)
+}
+
+pub fn crop_geometry(i: &GrayImage, r: Roi, geometry: FrameGeometry) -> Option<GrayImage> {
     let (x, y, w, h) = bounds_with_geometry(geometry, r)?;
     let (pixels, width, height) = unstretch_gray(
         i.as_raw(),

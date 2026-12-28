@@ -368,7 +368,7 @@ impl PlayerIdentity {
             return false;
         }
         if hint.is_none()
-            && let Some(name) = row.username(img, ocr)
+            && let Some(name) = row.username(img, g, ocr)
         {
             if self.last_name.as_ref() == Some(&name) {
                 *hint = Some(name.clone());
@@ -399,7 +399,7 @@ impl PlayerIdentity {
         let teammates = rows
             .iter()
             .filter(|row| !row.local)
-            .filter_map(|row| row.teammate_username(img, ocr))
+            .filter_map(|row| row.teammate_username(img, g, ocr))
             .collect::<Vec<_>>();
         data.lock().unwrap().capture_roster(teammates);
         true
@@ -513,31 +513,79 @@ impl RpPlateau {
     }
 }
 
-fn summary_tabs(img: &RgbImage) -> bool {
-    let tab = |x: u32| {
-        let [r, g, b] = img
-            .get_pixel(x * img.width() / 1920, 45 * img.height() / 1080)
-            .0;
-        g > r.saturating_add(25) && g > b && b > r && (65..130).contains(&g)
+fn reference_pixel(
+    img: &RgbImage,
+    geometry: FrameGeometry,
+    x: u32,
+    y: u32,
+    anchor: layout::Anchor,
+) -> Option<image::Rgb<u8>> {
+    let scale = img.height() as f32 / 1080.0;
+    let horizontal = scale * geometry.horizontal_stretch_factor;
+    let x = match anchor {
+        layout::Anchor::TopLeft => x as f32 * horizontal,
+        layout::Anchor::Center => img.width() as f32 / 2.0 + (x as f32 - 960.0) * horizontal,
+        layout::Anchor::TopRight => img.width() as f32 - (1920 - x) as f32 * horizontal,
     };
-    img.width() >= 640
-        && img.height() >= 360
-        && (tab(30) && tab(1070) || tab(30) && tab(1200) || tab(1070) && tab(1200))
+    img.get_pixel_checked(x.round().max(0.0) as u32, (y as f32 * scale).round() as u32)
+        .copied()
 }
 
-fn rp_delta(img: &RgbImage, ocr: &dyn summary_ocr::OcrBackend) -> Option<i64> {
-    if img.width() * 9 != img.height() * 16 {
-        return None;
-    }
-    let amount = imageops::crop_imm(
+fn summary_tab(img: &RgbImage, geometry: FrameGeometry, x: u32, anchor: layout::Anchor) -> bool {
+    reference_pixel(img, geometry, x, 45, anchor).is_some_and(|pixel| {
+        let [r, g, b] = pixel.0;
+        g > r.saturating_add(25) && g > b && b > r && (65..130).contains(&g)
+    })
+}
+
+fn summary_tabs(img: &RgbImage, geometry: FrameGeometry) -> bool {
+    let left = summary_tab(img, geometry, 30, layout::Anchor::TopLeft);
+    let middle = summary_tab(img, geometry, 1070, layout::Anchor::Center);
+    let right = summary_tab(img, geometry, 1200, layout::Anchor::Center);
+    img.width() >= 640
+        && img.height() >= 360
+        && (left && middle || left && right || middle && right)
+}
+
+fn logical_rgb_roi(
+    img: &RgbImage,
+    geometry: FrameGeometry,
+    roi: layout::Roi,
+    anchor: layout::Anchor,
+) -> Option<RgbImage> {
+    let rect = layout::bounds_anchored(
+        img.width(),
+        img.height(),
+        roi,
+        anchor,
+        geometry.horizontal_stretch_factor,
+    )?;
+    let (pixels, width, height) = unstretch_roi_rgb(
+        img.as_raw(),
+        img.width(),
+        rect,
+        geometry.horizontal_stretch_factor,
+    );
+    RgbImage::from_raw(width, height, pixels)
+}
+
+fn rp_delta(
+    img: &RgbImage,
+    geometry: FrameGeometry,
+    ocr: &dyn summary_ocr::OcrBackend,
+) -> Option<i64> {
+    let amount = logical_rgb_roi(
         img,
-        842 * img.width() / 1920,
-        210 * img.height() / 1080,
-        108 * img.width() / 1920,
-        34 * img.height() / 1080,
-    )
-    .to_image();
-    let digits = imageops::grayscale(&imageops::resize(&amount, 324, 102, imageops::CatmullRom));
+        geometry,
+        [
+            842.0 / 1920.0,
+            210.0 / 1080.0,
+            108.0 / 1920.0,
+            34.0 / 1080.0,
+        ],
+        layout::Anchor::Center,
+    )?;
+    let digits = imageops::grayscale(&amount);
     let read = |threshold| {
         let mut mask = digits.clone();
         for pixel in mask.pixels_mut() {
@@ -558,19 +606,26 @@ fn rp_delta(img: &RgbImage, ocr: &dyn summary_ocr::OcrBackend) -> Option<i64> {
 
 // The current balance is the small white number directly below the
 // progress bar on the left. Its grey RP suffix may be joined by WinRT.
-fn current_points(img: &RgbImage, ocr: &dyn summary_ocr::OcrBackend) -> Option<i64> {
-    if img.height() < 720 || img.width() * 9 != img.height() * 16 {
+fn current_points(
+    img: &RgbImage,
+    geometry: FrameGeometry,
+    ocr: &dyn summary_ocr::OcrBackend,
+) -> Option<i64> {
+    if img.height() < 720 {
         return None;
     }
-    let crop = imageops::crop_imm(
+    let crop = logical_rgb_roi(
         img,
-        845 * img.width() / 1920,
-        294 * img.height() / 1080,
-        100 * img.width() / 1920,
-        23 * img.height() / 1080,
-    )
-    .to_image();
-    let digits = imageops::grayscale(&imageops::resize(&crop, 400, 92, imageops::CatmullRom));
+        geometry,
+        [
+            845.0 / 1920.0,
+            294.0 / 1080.0,
+            100.0 / 1920.0,
+            23.0 / 1080.0,
+        ],
+        layout::Anchor::Center,
+    )?;
+    let digits = imageops::grayscale(&crop);
     let text = ocr
         .read(&digits)
         .ok()?
@@ -582,11 +637,16 @@ fn current_points(img: &RgbImage, ocr: &dyn summary_ocr::OcrBackend) -> Option<i
         .flatten()
 }
 
-fn enrich_ranked(stats: &mut SummaryStats, img: &RgbImage, ocr: &dyn summary_ocr::OcrBackend) {
-    stats.rank_tier = summary_ocr::current_rank_badge(img).or(stats.rank_tier.take());
+fn enrich_ranked(
+    stats: &mut SummaryStats,
+    img: &RgbImage,
+    geometry: FrameGeometry,
+    ocr: &dyn summary_ocr::OcrBackend,
+) {
+    stats.rank_tier = summary_ocr::current_rank_badge(img, geometry).or(stats.rank_tier.take());
     stats.rank_points = summary_ocr::absolute_rank_points(
         stats.rank_tier.as_deref(),
-        current_points(img, ocr).or(stats.rank_points),
+        current_points(img, geometry, ocr).or(stats.rank_points),
     );
 }
 
@@ -604,26 +664,37 @@ impl RankedObserver {
         img: &RgbImage,
         ocr: &dyn summary_ocr::OcrBackend,
     ) -> Option<SummaryStats> {
-        self.observe_inner(t, img, ocr, true, None, None, None)
+        self.observe_inner(
+            t,
+            img,
+            FrameGeometry::new(img.width(), img.height(), AspectMode::Native),
+            ocr,
+            true,
+            None,
+            None,
+            None,
+        )
     }
 
     pub(crate) fn observe_for_match(
         &mut self,
         t: i64,
         img: &RgbImage,
+        geometry: FrameGeometry,
         ocr: &dyn summary_ocr::OcrBackend,
         post_match: bool,
         placement: Option<i64>,
         kills: Option<i64>,
         assists: Option<i64>,
     ) -> Option<SummaryStats> {
-        self.observe_inner(t, img, ocr, post_match, placement, kills, assists)
+        self.observe_inner(t, img, geometry, ocr, post_match, placement, kills, assists)
     }
 
     fn observe_inner(
         &mut self,
         t: i64,
         img: &RgbImage,
+        geometry: FrameGeometry,
         ocr: &dyn summary_ocr::OcrBackend,
         post_match: bool,
         placement: Option<i64>,
@@ -641,8 +712,8 @@ impl RankedObserver {
         }
         let mut stats = summary_ocr::parse_spatial_summary(&boxes, None);
         if summary_ocr::ranked_progress(&boxes) {
-            enrich_ranked(&mut stats, img, ocr);
-            stats.rp_delta = rp_delta(img, ocr).or(stats.rp_delta);
+            enrich_ranked(&mut stats, img, geometry, ocr);
+            stats.rp_delta = rp_delta(img, geometry, ocr).or(stats.rp_delta);
         } else if stats.rp_delta.is_none() && stats.rank_points.is_none() {
             // A requeue banner plus a name such as "Master" is not a tier.
             self.previous = None;
@@ -1630,17 +1701,11 @@ impl LiveMatchAnalyzer {
                 }
                 // Green 2026 summary tab stays visible across recap, stats and RP.
                 // These pages can each last less than the normal four-second interval.
-                let tab = |x: u32| {
-                    let [r, g, b] = img
-                        .get_pixel(x * img.width() / 1920, 45 * img.height() / 1080)
-                        .0;
-                    g > r.saturating_add(25) && g > b && b > r && (65..130).contains(&g)
-                };
-                let post = post || summary_tabs(img);
+                let post = post || summary_tabs(&source, geometry);
                 // The elimination banner precedes the animated squad ribbon.
                 // Detect the three large white glyphs of 排名第 before reading digits.
-                let recap =
-                    source.width() * 9 == source.height() * 16 && source.height() >= 720 && tab(30);
+                let recap = source.height() >= 720
+                    && summary_tab(&source, geometry, 30, layout::Anchor::TopLeft);
                 if !post
                     && !spec
                     && !recap
@@ -1648,7 +1713,7 @@ impl LiveMatchAnalyzer {
                 {
                     continue;
                 }
-                if recap && let Some(place) = elimination_place(img, &ocr) {
+                if recap && let Some(place) = elimination_place(&source, geometry, &ocr) {
                     data.lock().unwrap().summary.placement = Some(place);
                 }
                 // A very short card can fall between scene transitions. Check
@@ -1661,7 +1726,7 @@ impl LiveMatchAnalyzer {
                 if post || spec || recap {
                     recover_tail(&mut counters, &ocr_tail, &data);
                 }
-                let reading = post.then(|| rp_delta(img, &ocr)).flatten();
+                let reading = post.then(|| rp_delta(&source, geometry, &ocr)).flatten();
                 let (placement, kills, assists) = {
                     let snap = data.lock().unwrap();
                     (
@@ -1785,11 +1850,8 @@ impl LiveMatchAnalyzer {
                     local.damage = row(0.55, 0.66).and_then(summary_ocr::card_damage);
                     local.survival_secs = row(0.74, 0.88).and_then(summary_ocr::card_time);
                 }
-                if post
-                    && let Some(stats) = &mut parsed
-                    && source.width() * 9 == source.height() * 16
-                {
-                    stats.placement = gold_placement(img, &ocr).or(stats.placement);
+                if post && let Some(stats) = &mut parsed {
+                    stats.placement = gold_placement(&source, geometry, &ocr).or(stats.placement);
                 }
                 if let Some(mut stats) = parsed {
                     // A gameplay badge or a spectator's RP is not a final balance.
@@ -1800,7 +1862,7 @@ impl LiveMatchAnalyzer {
                         stats.rp_delta = None;
                     }
                     if post && summary_ocr::ranked_progress(&boxes) {
-                        enrich_ranked(&mut stats, img, &ocr);
+                        enrich_ranked(&mut stats, &source, geometry, &ocr);
                         stats.rp_delta = rp.confirmed.or(stats.rp_delta);
                     }
                     let mut snap = data.lock().unwrap();
@@ -1863,9 +1925,9 @@ impl LiveMatchAnalyzer {
             for (t, read, post) in rx {
                 let Ok(img) = read() else { continue };
                 let img = Arc::new(img);
-                let post = post || summary_tabs(&img);
                 let mut tail_geometry = FrameGeometry::new(img.width(), img.height(), aspect_mode);
                 tail_geometry.horizontal_stretch_factor = votes.confirmed().unwrap_or(1.);
+                let post = post || summary_tabs(&img, tail_geometry);
                 if replay {
                     event_tail
                         .lock()
@@ -2593,15 +2655,18 @@ fn hud_banner_overlap() {
 
 // The gold 第 glyph precedes the placement on the red squad ribbon.
 // Its left edge moves when the number grows to two digits.
-fn gold_placement(img: &RgbImage, ocr: &dyn summary_ocr::OcrBackend) -> Option<i64> {
+fn gold_placement(
+    img: &RgbImage,
+    geometry: FrameGeometry,
+    ocr: &dyn summary_ocr::OcrBackend,
+) -> Option<i64> {
     let gold = |x, y| {
-        let [r, g, b] = img
-            .get_pixel(
-                (1420u32 + x) * img.width() / 1920,
-                (148u32 + y) * img.height() / 1080,
-            )
-            .0;
-        r > 180 && g > 110 && b < 100
+        reference_pixel(img, geometry, 1420 + x, 148 + y, layout::Anchor::Center).is_some_and(
+            |pixel| {
+                let [r, g, b] = pixel.0;
+                r > 180 && g > 110 && b < 100
+            },
+        )
     };
     let start = (0u32..65).find(|&x| (0u32..59).filter(|&y| gold(x, y)).count() >= 3)?;
     if (start..start + 60)
@@ -2627,12 +2692,14 @@ fn gold_placement(img: &RgbImage, ocr: &dyn summary_ocr::OcrBackend) -> Option<i
         .filter(|n| (1..=20).contains(n))
 }
 
-fn elimination_place(img: &RgbImage, ocr: &dyn summary_ocr::OcrBackend) -> Option<i64> {
+fn elimination_place(
+    img: &RgbImage,
+    geometry: FrameGeometry,
+    ocr: &dyn summary_ocr::OcrBackend,
+) -> Option<i64> {
     let white = |x: u32, y: u32| {
-        img.get_pixel(x * img.width() / 1920, y * img.height() / 1080)
-            .0
-            .iter()
-            .all(|v| *v > 180)
+        reference_pixel(img, geometry, x, y, layout::Anchor::Center)
+            .is_some_and(|pixel| pixel.0.iter().all(|value| *value > 180))
     };
     for x in [770, 862, 958] {
         let count = (455..534)
@@ -2784,8 +2851,8 @@ fn ranked_panel_prefers_enlarged_digits_over_repeated_full_frame_errors() {
     impl summary_ocr::OcrBackend for Panel {
         fn read(&self, img: &GrayImage) -> std::io::Result<String> {
             Ok(match img.dimensions() {
-                (324, 102) => "+207",
-                (400, 92) => "683 RP",
+                (108, 34) => "+207",
+                (100, 23) => "683 RP",
                 _ => "白金 III 赢得的排位点数 +209 RP 总RP685",
             }
             .into())
@@ -2795,7 +2862,16 @@ fn ranked_panel_prefers_enlarged_digits_over_repeated_full_frame_errors() {
     let frame = RgbImage::new(1920, 1080);
     assert!(
         observer
-            .observe_for_match(0, &frame, &Panel, false, None, None, None)
+            .observe_for_match(
+                0,
+                &frame,
+                FrameGeometry::new(1920, 1080, AspectMode::Native),
+                &Panel,
+                false,
+                None,
+                None,
+                None,
+            )
             .is_none()
     );
     assert!(observer.observe(0, &frame, &Panel).is_none());
@@ -2808,6 +2884,44 @@ fn ranked_panel_prefers_enlarged_digits_over_repeated_full_frame_errors() {
         ),
         (Some("白金 III"), None, Some(207))
     );
+}
+
+#[test]
+fn ranked_rois_accept_native_ultrawide_and_stretched_resolutions() {
+    struct Panel;
+    impl summary_ocr::OcrBackend for Panel {
+        fn read(&self, img: &GrayImage) -> std::io::Result<String> {
+            assert!(img.width() > 0 && img.height() > 0);
+            Ok(if img.width() < img.height() * 4 {
+                "+207".into()
+            } else {
+                "683 RP".into()
+            })
+        }
+    }
+    for (width, height, mode) in [
+        (1280, 720, AspectMode::Native),
+        (1728, 1080, AspectMode::Native),
+        (2520, 1080, AspectMode::Native21x9),
+        (2560, 1440, AspectMode::Native),
+        (3840, 2160, AspectMode::Native),
+        (1440, 1080, AspectMode::Stretch4x3),
+        (1920, 1080, AspectMode::Stretch4x3),
+        (2560, 1440, AspectMode::Stretch16x10),
+    ] {
+        let image = RgbImage::new(width, height);
+        let geometry = FrameGeometry::new(width, height, mode);
+        assert_eq!(
+            rp_delta(&image, geometry, &Panel),
+            Some(207),
+            "{width}x{height} {mode:?}"
+        );
+        assert_eq!(
+            current_points(&image, geometry, &Panel),
+            Some(683),
+            "{width}x{height} {mode:?}"
+        );
+    }
 }
 
 #[test]
@@ -2864,8 +2978,10 @@ fn real_nas_ranked_and_summary_frames() {
         let boxes = ocr.recognize_boxes(&img).unwrap();
         assert!(summary_ocr::ranked_progress(&boxes), "{file}: {boxes:?}");
         let mut stats = summary_ocr::parse_spatial_summary(&boxes, None);
-        enrich_ranked(&mut stats, &img, &ocr);
-        stats.rp_delta = rp_delta(&img, &ocr).or(stats.rp_delta);
+        let geometry =
+            FrameGeometry::from_frame(img.as_raw(), img.width(), img.height(), AspectMode::Auto);
+        enrich_ranked(&mut stats, &img, geometry, &ocr);
+        stats.rp_delta = rp_delta(&img, geometry, &ocr).or(stats.rp_delta);
         assert_eq!(stats.rp_delta, Some(delta), "{file}");
         assert_eq!(stats.rank_tier.as_deref(), Some(tier), "{file}");
         assert_eq!(stats.rank_points, points, "{file}");
@@ -2873,13 +2989,33 @@ fn real_nas_ranked_and_summary_frames() {
 
     for (file, wrong) in [("20125519-1056.png", 152), ("20125519-1057.png", 506)] {
         let img = image::open(dir.join(file)).unwrap().to_rgb8();
-        assert_ne!(rp_delta(&img, &ocr), Some(wrong), "{file}");
+        assert_ne!(
+            rp_delta(
+                &img,
+                FrameGeometry::from_frame(
+                    img.as_raw(),
+                    img.width(),
+                    img.height(),
+                    AspectMode::Auto
+                ),
+                &ocr,
+            ),
+            Some(wrong),
+            "{file}"
+        );
     }
     let img = image::open(dir.join("20125519-1057.2.png"))
         .unwrap()
         .to_rgb8();
     let mut plateau = RpPlateau::default();
-    plateau.update(0, rp_delta(&img, &ocr));
+    plateau.update(
+        0,
+        rp_delta(
+            &img,
+            FrameGeometry::from_frame(img.as_raw(), img.width(), img.height(), AspectMode::Auto),
+            &ocr,
+        ),
+    );
     assert_eq!(plateau.confirmed, None);
 
     for file in ["20114734-478.png", "20125519-1057.3.png"] {

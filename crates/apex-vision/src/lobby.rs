@@ -1,9 +1,10 @@
 use crate::{
-    geometry::FrameGeometry,
+    geometry::{FrameGeometry, unstretch_roi_rgb},
     layout::{self, Roi},
+    ppocr::OcrLayout,
     summary_ocr::{self, OcrBackend},
 };
-use image::{RgbImage, imageops};
+use image::RgbImage;
 
 const RANK_PANEL: Roi = [0.015, 0.70, 0.36, 0.27];
 
@@ -95,18 +96,20 @@ pub fn read_lobby_rank(
         layout::Anchor::TopLeft,
         geometry.horizontal_stretch_factor,
     )?;
-    let panel = imageops::crop_imm(img, x, y, width, height).to_image();
-    let scale = (900.0 / panel.width().max(1) as f32).ceil().max(1.0) as u32;
-    let logical_width = (panel.width() as f32 / geometry.horizontal_stretch_factor)
-        .round()
-        .max(1.0) as u32;
-    let panel = imageops::resize(
-        &panel,
-        logical_width * scale,
-        panel.height() * scale,
-        imageops::CatmullRom,
+    let (pixels, width, height) = unstretch_roi_rgb(
+        img.as_raw(),
+        img.width(),
+        (x, y, width, height),
+        geometry.horizontal_stretch_factor,
     );
-    let text = ocr.full_frame(&imageops::grayscale(&panel)).ok()?;
+    let panel = RgbImage::from_raw(width, height, pixels)?;
+    let mut boxes = ocr.recognize_layout(&panel, OcrLayout::LobbyPanel).ok()?;
+    boxes.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
+    let text = boxes
+        .into_iter()
+        .map(|item| item.text)
+        .collect::<Vec<_>>()
+        .join("\n");
     parse_lobby_rank_text(&text)
 }
 
@@ -168,7 +171,7 @@ mod tests {
             Ok(String::new())
         }
         fn full_frame(&self, img: &GrayImage) -> io::Result<String> {
-            assert!(img.width() >= 600 && img.height() >= 90);
+            assert!(img.width() >= 450 && img.height() >= 90);
             Ok("Platinum II Total RP 10,450".into())
         }
     }

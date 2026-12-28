@@ -1,6 +1,11 @@
 //! Legend Select and local gameplay HUD. No player data or artwork is embedded.
-use crate::{geometry::FrameGeometry, summary_ocr::OcrBackend};
-use image::{Rgb, RgbImage, imageops};
+use crate::{
+    geometry::{FrameGeometry, unstretch_roi_rgb},
+    summary_ocr::OcrBackend,
+};
+#[cfg(test)]
+use image::imageops;
+use image::{Rgb, RgbImage};
 
 struct Reference {
     en: &'static str,
@@ -186,7 +191,36 @@ pub struct SelectRow {
     y: f32,
     sx: f32,
     sy: f32,
+    stretch_factor: f32,
 }
+fn clean_username(raw: String) -> Option<String> {
+    let text = raw.split_whitespace().collect::<String>();
+    (!text.is_empty() && text.chars().count() <= 40).then_some(text)
+}
+
+fn logical_crop(img: &RgbImage, rect: (u32, u32, u32, u32), stretch: f32) -> Option<RgbImage> {
+    let (pixels, width, height) = unstretch_roi_rgb(img.as_raw(), img.width(), rect, stretch);
+    RgbImage::from_raw(width, height, pixels)
+}
+
+fn read_username(
+    crop: &RgbImage,
+    ocr: &dyn OcrBackend,
+    ink: impl Fn([u8; 3]) -> bool,
+) -> Option<String> {
+    if let Some(name) = ocr.recognize_username(crop).ok().and_then(clean_username) {
+        return Some(name);
+    }
+    let mask = RgbImage::from_fn(crop.width(), crop.height(), |x, y| {
+        if ink(crop.get_pixel(x, y).0) {
+            Rgb([0; 3])
+        } else {
+            Rgb([255; 3])
+        }
+    });
+    ocr.recognize_username(&mask).ok().and_then(clean_username)
+}
+
 impl SelectRow {
     // Coordinates relative to the top rail, in units of its width.
     fn pixel(&self, img: &RgbImage, x: f32, y: f32) -> [u8; 3] {
@@ -223,66 +257,50 @@ impl SelectRow {
             && count * 4 < (last-first+1)*(bottom-top)*3)
             .then_some((first, top, last, bottom))
     }
-    pub fn username(&self, img: &RgbImage, ocr: &dyn OcrBackend) -> Option<String> {
+    pub fn username(
+        &self,
+        img: &RgbImage,
+        geometry: FrameGeometry,
+        ocr: &dyn OcrBackend,
+    ) -> Option<String> {
         let (x, y, end, bottom) = self.ink(img)?;
-        let left = x.saturating_sub(4);
-        let top = y.saturating_sub(4);
-        let right = (end + 5).min(img.width());
-        let bottom = (bottom + 4).min(img.height());
-        let crop = imageops::crop_imm(img, left, top, right - left, bottom - top).to_image();
-        let scale = if bottom - top < 45 { 3 } else { 2 };
-        let crop = imageops::resize(
-            &crop,
-            crop.width() * scale,
-            crop.height() * scale,
-            imageops::CatmullRom,
-        );
-        let mask = RgbImage::from_fn(crop.width(), crop.height(), |x, y| {
-            if amber(crop.get_pixel(x, y).0) {
-                Rgb([0; 3])
-            } else {
-                Rgb([255; 3])
-            }
-        });
-        let text = ocr
-            .recognize_username(&mask)
-            .ok()?
-            .split_whitespace()
-            .collect::<String>();
-        (!text.is_empty() && text.chars().count() <= 40).then_some(text)
+        let margin = (geometry.frame_height as f32 / 270.0).round().max(1.0) as u32;
+        let left = x.saturating_sub(margin);
+        let top = y.saturating_sub(margin);
+        let right = (end + margin + 1).min(img.width());
+        let bottom = (bottom + margin).min(img.height());
+        let crop = logical_crop(
+            img,
+            (left, top, right - left, bottom - top),
+            self.stretch_factor,
+        )?;
+        read_username(&crop, ocr, amber)
     }
-    pub fn teammate_username(&self, img: &RgbImage, ocr: &dyn OcrBackend) -> Option<String> {
+    pub fn teammate_username(
+        &self,
+        img: &RgbImage,
+        geometry: FrameGeometry,
+        ocr: &dyn OcrBackend,
+    ) -> Option<String> {
         let left = (self.x + 1.15 * self.sx).max(0.) as u32;
         let right = img.width().min((self.x + 4.9 * self.sx).max(0.) as u32);
-        let top = (self.y - 4.).max(0.) as u32;
+        let margin = (geometry.frame_height as f32 / 270.0).round().max(1.0) as u32;
+        let top = (self.y - margin as f32).max(0.) as u32;
         let bottom = img
             .height()
-            .min((self.y + 0.30 * self.sy + 4.).max(0.) as u32);
+            .min((self.y + 0.30 * self.sy + margin as f32).max(0.) as u32);
         if left >= right || top >= bottom {
             return None;
         }
-        let crop = imageops::crop_imm(img, left, top, right - left, bottom - top).to_image();
-        let scale = if bottom - top < 45 { 3 } else { 2 };
-        let crop = imageops::resize(
-            &crop,
-            crop.width() * scale,
-            crop.height() * scale,
-            imageops::CatmullRom,
-        );
-        let mask = RgbImage::from_fn(crop.width(), crop.height(), |x, y| {
-            let [r, g, b] = crop.get_pixel(x, y).0;
-            if amber([r, g, b]) || r.min(g).min(b) > 140 && r.max(g).max(b) - r.min(g).min(b) < 80 {
-                Rgb([0; 3])
-            } else {
-                Rgb([255; 3])
-            }
-        });
-        let text = ocr
-            .recognize_username(&mask)
-            .ok()?
-            .split_whitespace()
-            .collect::<String>();
-        (!text.is_empty() && text.chars().count() <= 40).then_some(text)
+        let crop = logical_crop(
+            img,
+            (left, top, right - left, bottom - top),
+            self.stretch_factor,
+        )?;
+        read_username(&crop, ocr, |pixel| {
+            let [r, g, b] = pixel;
+            amber(pixel) || r.min(g).min(b) > 140 && r.max(g).max(b) - r.min(g).min(b) < 80
+        })
     }
     pub fn rank(&self, img: &RgbImage) -> Option<String> {
         // Only return tiers with a distinct badge palette and visible division.
@@ -392,6 +410,7 @@ pub fn select_rows(img: &RgbImage, g: FrameGeometry) -> Vec<SelectRow> {
                     y: y as f32,
                     sx,
                     sy: sx / factor,
+                    stretch_factor: *factor,
                     local: false,
                     legend: None,
                 };
@@ -621,8 +640,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            row.username(&img, &crate::summary_ocr::Tesseract)
-                .as_deref(),
+            row.username(
+                &img,
+                FrameGeometry::new(img.width(), img.height(), AspectMode::Auto),
+                &crate::summary_ocr::Tesseract
+            )
+            .as_deref(),
             Some("MisakaMikoto008")
         );
     }

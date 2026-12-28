@@ -4,7 +4,7 @@ use apex_store::{Filter, Match, Store};
 use apex_vision::{
     layout::{self, Pack},
     minimap, ring,
-    summary_ocr::{self, Templates, Tesseract},
+    summary_ocr::{self, Tesseract},
 };
 use clap::{Parser, Subcommand};
 use std::{fs, path::PathBuf};
@@ -220,6 +220,8 @@ fn main() -> Result<()> {
                 mode,
                 ..Default::default()
             };
+            let auto = summary_ocr::default_ocr_backend();
+            let backend: &dyn summary_ocr::OcrBackend = if tesseract { &Tesseract } else { &auto };
             let review = analyze(
                 &mut Store::open(db)?,
                 game,
@@ -230,7 +232,7 @@ fn main() -> Result<()> {
                     fps,
                     window_ms,
                     summary: summary.as_deref(),
-                    ocr: if tesseract { &Tesseract } else { &Templates },
+                    ocr: backend,
                     rings,
                     deaths_ms: death_ms,
                     out: &out,
@@ -261,14 +263,23 @@ fn main() -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&ring::detect(&image::open(input)?.to_rgb8()))?
         ),
-        Cmd::Summary { input, tesseract } => println!(
-            "{}",
-            serde_json::to_string_pretty(&summary_ocr::parse(
-                &image::open(input)?.to_luma8(),
-                &pack,
-                if tesseract { &Tesseract } else { &Templates }
-            )?)?
-        ),
+        Cmd::Summary { input, tesseract } => {
+            let image = image::open(input)?.to_luma8();
+            let geometry = apex_vision::geometry::FrameGeometry::from_frame(
+                image.as_raw(),
+                image.width(),
+                image.height(),
+                apex_vision::geometry::AspectMode::Auto,
+            );
+            let auto = summary_ocr::default_ocr_backend();
+            let backend: &dyn summary_ocr::OcrBackend = if tesseract { &Tesseract } else { &auto };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&summary_ocr::parse(
+                    &image, &pack, geometry, backend
+                )?)?
+            )
+        }
         Cmd::Track {
             map,
             input,

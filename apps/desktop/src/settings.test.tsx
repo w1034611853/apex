@@ -77,13 +77,13 @@ test("settings page exposes version, recording preferences, and update actions",
       loaded
       save={() => {}}
       configure={() => {}}
-      version="0.4.1"
+      version="0.5.0"
       checkUpdates={() => {}}
       checkingUpdates={false}
     />,
   );
 
-  expect(markup).toContain("v0.4.1");
+  expect(markup).toContain("v0.5.0");
   expect(markup).toContain("启动与后台行为");
   expect(markup).toContain("启动后自动开启游戏监控");
   expect(markup).toContain("关闭窗口时最小化到系统托盘");

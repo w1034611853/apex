@@ -8,7 +8,7 @@ pub struct OcrBox {
     pub h: f32,
 }
 impl OcrBox {
-    pub(super) fn normalized(
+    pub(crate) fn normalized(
         text: String,
         [x, y, w, h]: [f32; 4],
         (width, height): (u32, u32),
@@ -72,6 +72,7 @@ fn rejoin_split_words(boxes: &[OcrBox]) -> Vec<OcrBox> {
     }
     out
 }
+#[cfg(any(test, feature = "tesseract"))]
 pub(super) fn tsv(raw: &str, size: (u32, u32)) -> Vec<OcrBox> {
     let mut rows = std::collections::BTreeMap::new();
     for row in raw.lines() {

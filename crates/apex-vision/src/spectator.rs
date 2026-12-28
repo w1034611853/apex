@@ -3,35 +3,19 @@ use crate::{
     layout,
     summary_ocr::OcrBackend,
 };
-use image::{Rgb, RgbImage, imageops};
+use image::{Rgb, RgbImage};
 
 const NAMEPLATE_ROI: layout::Roi = [0.34, 0.88, 0.32, 0.075];
 
 pub fn nameplate(img: &RgbImage, geometry: FrameGeometry) -> Option<RgbImage> {
     let rect = layout::bounds_with_geometry(geometry, NAMEPLATE_ROI)?;
-    let crop = if geometry.horizontal_stretch_factor == 1.0 {
-        let (x, y, w, h) = rect;
-        imageops::crop_imm(img, x, y, w, h).to_image()
-    } else {
-        let (pixels, width, height) = unstretch_roi_rgb(
-            img.as_raw(),
-            img.width(),
-            rect,
-            geometry.horizontal_stretch_factor,
-        );
-        RgbImage::from_raw(width, height, pixels)?
-    };
-    let crop = imageops::resize(
-        &crop,
-        crop.width().max(1) * 3,
-        crop.height().max(1) * 3,
-        imageops::CatmullRom,
+    let (pixels, width, height) = unstretch_roi_rgb(
+        img.as_raw(),
+        img.width(),
+        rect,
+        geometry.horizontal_stretch_factor,
     );
-    Some(RgbImage::from_fn(crop.width(), crop.height(), |x, y| {
-        let [r, g, b] = crop.get_pixel(x, y).0;
-        let bright = r.min(g).min(b) > 135 && r.max(g).max(b) - r.min(g).min(b) < 100;
-        Rgb(if bright { [0; 3] } else { [255; 3] })
-    }))
+    RgbImage::from_raw(width, height, pixels)
 }
 
 pub fn read_nameplate(
@@ -40,7 +24,19 @@ pub fn read_nameplate(
     ocr: &dyn OcrBackend,
 ) -> Option<String> {
     let plate = nameplate(img, geometry)?;
-    clean_name(&ocr.recognize_username(&plate).ok()?)
+    if let Some(name) = ocr
+        .recognize_username(&plate)
+        .ok()
+        .and_then(|text| clean_name(&text))
+    {
+        return Some(name);
+    }
+    let mask = RgbImage::from_fn(plate.width(), plate.height(), |x, y| {
+        let [r, g, b] = plate.get_pixel(x, y).0;
+        let bright = r.min(g).min(b) > 135 && r.max(g).max(b) - r.min(g).min(b) < 100;
+        Rgb(if bright { [0; 3] } else { [255; 3] })
+    });
+    clean_name(&ocr.recognize_username(&mask).ok()?)
 }
 
 pub fn clean_name(raw: &str) -> Option<String> {
@@ -131,7 +127,7 @@ mod tests {
         ] {
             let img = RgbImage::new(width, height);
             let plate = nameplate(&img, FrameGeometry::new(width, height, mode)).unwrap();
-            assert!(plate.width() > 500 && plate.height() > 100);
+            assert!(plate.width() > 400 && plate.height() > 60);
         }
     }
 }
