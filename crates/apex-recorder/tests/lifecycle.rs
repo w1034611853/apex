@@ -68,6 +68,9 @@ fn lifecycle() -> Result<()> {
 fn split_and_defer() -> Result<()> {
     let (_d, mut s, rx) = fixture()?;
     s.feed(0, &SceneFrame::new("in_match_hud"), None)?;
+    let mut summary = SceneFrame::new("summary");
+    summary.match_context = true;
+    s.feed(11000, &summary, None)?;
     let first = s.feed(12000, &SceneFrame::legend_select(), None)?.unwrap();
     assert_eq!(rx.recv()?, Status::Queued);
     s.feed(13000, &SceneFrame::new("in_match_hud"), None)?;

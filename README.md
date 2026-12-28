@@ -1,4 +1,4 @@
-# Apex Replay v0.3.0
+# Apex Replay v0.4.0
 
 **Apex Legends 本地录制、战术复盘与高光分享工具。**<br>
 **Local recording, tactical review, and highlight sharing for Apex Legends.**
@@ -44,7 +44,7 @@ Apex Replay 是非官方社区项目，**与 Electronic Arts、Respawn Entertain
 
 ## English Overview
 
-Apex Replay v0.3.0 combines 60 FPS zero-copy WGC/D3D11 capture and native Windows Media Foundation recording with an interactive, offline tactical workbench. It includes HD embedded maps, synchronized rings and combat events, multi-match heatmaps, separate dual-teammate spectator tracks, a real-time click-through overlay, and multi-account management.
+Apex Replay v0.4.0 combines 60 FPS zero-copy WGC/D3D11 capture and native Windows Media Foundation recording with an interactive, offline tactical workbench. It includes HD embedded maps, synchronized rings and combat events, multi-match heatmaps, separate dual-teammate spectator tracks, a real-time click-through overlay, and multi-account management.
 
 Lobby RP differentials backfill missing ranked results and cross-check OCR. Low-confidence matches are flagged **待确认 / Needs Review**, retain a settlement snapshot, and can be corrected in a manual edit dialog. Players can export PNG tactical share cards, create native highlight clips, and rebuild historical folders with GPU-accelerated, multithreaded batch analysis. The desktop app also provides a system tray, auto-start options, and signed GitHub Releases auto-updates.
 

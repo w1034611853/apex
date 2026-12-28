@@ -1489,6 +1489,7 @@ fn three_consecutive_matches_requeue_inherit_account_and_save_immediately() -> R
 
     session.feed(0, &select, None)?;
     session.feed(1000, &hud, None)?;
+    session.feed(10000, &summary, None)?;
     let first = session
         .feed(11000, &select, None)?
         .expect("new Legend Select finalizes the first match");

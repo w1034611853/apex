@@ -28,6 +28,7 @@ pub struct MatchTracker {
     end_pending: Option<f64>,
     recover_initial: bool,
     hud_resume_allowed: bool,
+    post_match: bool,
     backdate_openings: bool,
     opening_hint: Option<f64>,
     finished: bool,
@@ -55,6 +56,7 @@ impl MatchTracker {
             end_pending: None,
             recover_initial: true,
             hud_resume_allowed: true,
+            post_match: false,
             backdate_openings: false,
             opening_hint: None,
             finished: false,
@@ -84,6 +86,7 @@ impl MatchTracker {
         self.recover_initial = false;
         self.hud_first = None;
         self.opening_hint = None;
+        self.post_match = false;
         self.event("match_start", t, reason);
     }
     fn end(&mut self, t: f64, reason: &str) {
@@ -150,7 +153,11 @@ impl MatchTracker {
         match scene.kind {
             "pre_match" => {
                 let select = scene.scores.get("legend_select") == Some(&1.);
-                if select && self.selecting && self.active.is_some() {
+                if select
+                    && self.active.is_some()
+                    && (self.selecting || !self.post_match)
+                {
+                    // Repeated picks and false squad rails during live gameplay stay in this match.
                     self.pre_last = Some(t);
                 } else if select {
                     self.pre_last = Some(t);
@@ -192,9 +199,13 @@ impl MatchTracker {
                     self.end_pending = Some(first);
                 }
             }
+            _ if scene.match_context && self.active.is_some() => {
+                self.post_match = true;
+            }
             "in_match_hud" => {
                 self.selecting = false;
                 self.end_pending = None;
+                self.post_match = false;
                 if let Some(start) = self.pending.take() {
                     self.start(start, "opening_confirmed");
                 } else if self.active.is_none() && self.recover_initial {
@@ -282,6 +293,26 @@ fn respawn_dropship_never_splits_an_active_match() {
     tracker.feed(9., &SceneFrame::new("in_match_hud")).unwrap();
     assert!(tracker.matches.is_empty());
     assert_eq!(tracker.events.len(), 1);
+}
+
+#[test]
+fn isolated_select_false_positive_during_live_hud_does_not_split() {
+    let mut tracker = MatchTracker::new(1.).unwrap().confirm_next_opening();
+    let hud = SceneFrame::new("in_match_hud");
+    tracker.feed(0., &hud).unwrap();
+    for t in 1..=5 {
+        tracker.feed(t as f64, &hud).unwrap();
+    }
+    let events = tracker.feed(6., &SceneFrame::legend_select()).unwrap();
+    assert!(events.is_empty());
+    tracker.feed(7., &hud).unwrap();
+    let mut summary = SceneFrame::new("summary");
+    summary.match_context = true;
+    tracker.feed(8., &summary).unwrap();
+    tracker.feed(9., &SceneFrame::legend_select()).unwrap();
+    tracker.feed(10., &hud).unwrap();
+    tracker.feed(11., &SceneFrame::legend_select()).unwrap();
+    assert_eq!(tracker.matches, [Match { start: 0., end: 9. }]);
 }
 
 #[test]

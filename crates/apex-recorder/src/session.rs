@@ -263,6 +263,30 @@ impl<S> Drop for Session<S> {
 }
 
 #[test]
+#[ignore = "requires APEX_SCENE_JPEG"]
+fn real_gameplay_false_select_does_not_split_match() -> Result<()> {
+    let mut rgb = image::open(std::env::var("APEX_SCENE_JPEG")?)?.to_rgb8();
+    for pixel in rgb.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    let (width, height) = rgb.dimensions();
+    let frame = Image::new(width as usize, height as usize, 3, rgb.into_raw())?;
+    let scene = classify(
+        &bundled_matcher()?,
+        frame,
+        apex_vision::geometry::AspectMode::Auto,
+    )?;
+    let mut tracker = MatchTracker::new(1.)?.confirm_next_opening();
+    tracker.feed(0., &SceneFrame::new("in_match_hud"))?;
+    let events = tracker.feed(1., &scene)?;
+    assert!(
+        events.iter().all(|event| event.r#type != "match_end"),
+        "{scene:?} {events:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn live_select_rollover_isolates_recordings_and_markers() -> Result<()> {
     let mut s = Session::build(FileSink(["a".into(), "b".into()].into()), 100000, None)?;
     let select = SceneFrame::legend_select();
