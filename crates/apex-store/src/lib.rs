@@ -87,9 +87,9 @@ pub struct Stats {
     pub rank_tier: Option<String>,
     pub rank_points: Option<i64>,
 }
-fn minimum_rank_points(tier: Option<&str>) -> i64 {
-    let tier = tier.unwrap_or_default().to_ascii_lowercase();
-    if ["菜鸟", "菜鳥", "rookie"].iter().any(|v| tier.contains(v)) {
+fn rank_floor(tier: &str) -> Option<i64> {
+    let tier = tier.to_ascii_lowercase();
+    let floor = if ["菜鸟", "菜鳥", "rookie"].iter().any(|v| tier.contains(v)) {
         0
     } else if ["青铜", "青銅", "bronze"].iter().any(|v| tier.contains(v)) {
         1000
@@ -110,7 +110,48 @@ fn minimum_rank_points(tier: Option<&str>) -> i64 {
     {
         15000
     } else {
-        1000
+        return None;
+    };
+    Some(floor)
+}
+
+fn division(rank_tier: &str) -> Option<i64> {
+    match rank_tier.chars().last()? {
+        'Ⅰ' => return Some(1),
+        'Ⅱ' => return Some(2),
+        'Ⅲ' => return Some(3),
+        'Ⅳ' => return Some(4),
+        _ => {}
+    }
+    match rank_tier
+        .split_whitespace()
+        .last()?
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "I" | "1" => Some(1),
+        "II" | "2" => Some(2),
+        "III" | "3" => Some(3),
+        "IV" | "4" => Some(4),
+        _ => None,
+    }
+}
+
+fn minimum_rank_points(tier: Option<&str>) -> i64 {
+    tier.and_then(rank_floor).unwrap_or(1000)
+}
+
+// Same division ranges as apex_vision::lobby. Never attach a new balance
+// to a pre-match badge when the post-match pair cannot be verified.
+fn valid_lobby_rank(tier: &str, points: i64) -> bool {
+    match rank_floor(tier) {
+        Some(0) => (0..1000).contains(&points),
+        Some(15000) => (15000..=999_999).contains(&points),
+        Some(base) => division(tier).is_some_and(|d| {
+            let lower = base + (4 - d) * 1000;
+            (lower..lower + 1000).contains(&points)
+        }),
+        None => false,
     }
 }
 
@@ -565,19 +606,20 @@ impl Store {
         {
             return Ok(false);
         }
-        let tier = current.rank_tier.is_none().then_some(rank_tier);
-        let points = (current.rank_points != Some(rank_points)).then_some(rank_points);
+        let tier = rank_tier.trim();
+        let trusted = valid_lobby_rank(tier, rank_points);
         let mismatch = current
             .rp_delta
             .is_some_and(|ocr_delta| (ocr_delta - diff).abs() > 5);
-        let delta = (current.rp_delta.is_none() || mismatch).then_some(diff);
-        let changed = tx.execute(
-            "UPDATE match_stats SET
-                rank_tier=COALESCE(?2,rank_tier),
-                rank_points=COALESCE(?3,rank_points),
-                rp_delta=COALESCE(?4,rp_delta)
-             WHERE match_id=?1 AND (?2 IS NOT NULL OR ?3 IS NOT NULL OR ?4 IS NOT NULL)",
-            params![id, tier, points, delta],
+        let delta = if mismatch {
+            diff
+        } else {
+            current.rp_delta.unwrap_or(diff)
+        };
+        let changed = trusted && tx.execute(
+            "UPDATE match_stats SET rank_tier=?2,rank_points=?3,rp_delta=?4
+             WHERE match_id=?1 AND (rank_tier IS NOT ?2 OR rank_points IS NOT ?3 OR rp_delta IS NOT ?4)",
+            params![id, tier, rank_points, delta],
         )? > 0;
         let prior: Option<String> = tx
             .query_row("SELECT review_note FROM matches WHERE id=?", [id], |r| {
@@ -592,7 +634,7 @@ impl Store {
             .split('；')
             .filter(|s| !s.is_empty() && *s != rp_note)
             .collect();
-        if mismatch {
+        if !trusted || mismatch {
             notes.push(rp_note);
         }
         let note = (!notes.is_empty()).then(|| notes.join("；"));
@@ -601,15 +643,15 @@ impl Store {
             params![id,note.is_some(),note],
         )?>0;
         let changed = changed || note_changed;
-        if changed || mismatch {
+        if trusted && changed {
             tx.execute("UPDATE matches SET mode='Ranked' WHERE id=?1", [id])?;
         }
-        let enqueued = (changed || mismatch) && hwapex::enqueue_for_match(&tx, id)?;
+        let enqueued = (changed || !trusted || mismatch) && hwapex::enqueue_for_match(&tx, id)?;
         tx.commit()?;
         if enqueued {
             self.notify_hwapex_outbox();
         }
-        Ok(changed || mismatch)
+        Ok(changed)
     }
 
     pub fn backfill_session_account(&mut self, ids: &[String], account_name: &str) -> Result<u64> {

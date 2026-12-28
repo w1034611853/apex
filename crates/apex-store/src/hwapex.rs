@@ -99,28 +99,13 @@ fn timestamp(ms: i64) -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
 }
 
-fn division(rank_tier: &str) -> Option<i64> {
-    match rank_tier
-        .split_whitespace()
-        .last()?
-        .to_ascii_uppercase()
-        .as_str()
-    {
-        "I" | "1" => Some(1),
-        "II" | "2" => Some(2),
-        "III" | "3" => Some(3),
-        "IV" | "4" => Some(4),
-        _ => None,
-    }
-}
-
 fn payload(game: &Match, stats: &Stats, revision: i64) -> (String, String) {
     let rank_tier = stats.rank_tier.as_deref().unwrap_or_default().trim();
     let mut value = serde_json::to_value(RankPayload {
         started_at: timestamp(game.started_at),
         observed_at: timestamp(game.ended_at.unwrap_or(game.started_at)),
         rank_tier,
-        division: division(rank_tier),
+        division: super::division(rank_tier),
         rank_points: stats.rank_points,
         rp_delta: stats.rp_delta,
         revision,

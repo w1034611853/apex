@@ -252,6 +252,7 @@ test.each(["save_recording_preferences", "set_onboarding_completed"])(
   async (failure) => {
     vi.mocked(invoke).mockImplementation(async (command) => {
       if (command === failure) throw new Error("disk");
+      if (command === "get_preferences") return DEFAULT_PREFERENCES;
     });
     const { onSaved } = await renderWizard();
     await click(button("下一步"));
@@ -274,4 +275,135 @@ test("unknown autostart is left untouched", async () => {
   expect(onSaved).toHaveBeenCalledOnce();
   expect(enable).not.toHaveBeenCalled();
   expect(disable).not.toHaveBeenCalled();
+});
+
+test("skipping after autostart fails publishes the recording settings actually saved", async () => {
+  let persisted = { ...DEFAULT_PREFERENCES, microphone: false };
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === "save_recording_preferences")
+      persisted = {
+        ...persisted,
+        microphone: (args as { microphone: boolean }).microphone,
+      };
+    if (command === "get_preferences") return { ...persisted };
+    if (command === "set_onboarding_completed")
+      persisted.onboarding_completed = true;
+  });
+  vi.mocked(disable).mockRejectedValueOnce(new Error("autostart failed"));
+  const onSaved = vi.fn(),
+    onClose = vi.fn(),
+    onReload = vi.fn();
+  await render(
+    <OnboardingModal
+      open
+      settings={persisted}
+      onSaved={onSaved}
+      onReload={onReload}
+      onClose={onClose}
+    />,
+  );
+  await click(button("下一步"));
+  await click(document.querySelector('[aria-label="录制麦克风"]')!);
+  await click(button("下一步"));
+  await click(button("仅保存配置"));
+  expect(persisted.microphone).toBe(true);
+  expect(onSaved).not.toHaveBeenCalled();
+  expect(onReload).toHaveBeenCalledWith(
+    expect.objectContaining({ microphone: true }),
+  );
+  expect(onClose).not.toHaveBeenCalled();
+  await click(button("跳过引导"));
+  expect(onSaved).toHaveBeenCalledWith({
+    ...persisted,
+    onboarding_completed: true,
+  });
+  expect(onClose).toHaveBeenCalledOnce();
+  expect(invoke).not.toHaveBeenCalledWith(
+    "start_auto_watch",
+    expect.anything(),
+  );
+});
+
+test("failed recording preference write restores the saved microphone value", async () => {
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command === "save_recording_preferences") throw new Error("disk");
+    if (command === "get_preferences")
+      return { ...DEFAULT_PREFERENCES, microphone: true };
+  });
+  await renderWizard();
+  await click(button("下一步"));
+  const mic = () => document.querySelector('[aria-label="录制麦克风"]')!;
+  await click(mic());
+  expect(mic().getAttribute("aria-checked")).toBe("false");
+  await click(button("下一步"));
+  await click(button("仅保存配置"));
+  await click(button("上一步"));
+  expect(mic().getAttribute("aria-checked")).toBe("true");
+});
+
+test("running monitor locks recording preferences on settings page", async () => {
+  const save = vi.fn();
+  await render(
+    <SettingsPage
+      settings={{ ...DEFAULT_PREFERENCES, microphone: true }}
+      loaded
+      recorderActive
+      save={save}
+      configure={() => {}}
+      version="0.5.2"
+      checkUpdates={() => {}}
+      checkingUpdates={false}
+      onVersionClick={() => {}}
+      openOnboarding={() => {}}
+    />,
+  );
+  expect(document.body.textContent).toContain("请先停止监控再修改");
+  expect(document.body.textContent).toContain("保存为默认设置");
+  const mic = document.querySelector<HTMLButtonElement>(
+    '[aria-label="设置混入麦克风"]',
+  )!;
+  expect(mic.disabled).toBe(true);
+  expect(mic.getAttribute("aria-checked")).toBe("true");
+  expect(
+    document.querySelector<HTMLInputElement>('[aria-label="录像输出目录"]')!
+      .disabled,
+  ).toBe(true);
+  expect(
+    document.querySelector(".settings-aspect.ant-select-disabled"),
+  ).not.toBeNull();
+  expect(save).not.toHaveBeenCalled();
+});
+
+test("starting monitoring from tray while onboarding is open locks and discards changed recording draft", async () => {
+  const settings = { ...DEFAULT_PREFERENCES, microphone: true };
+  const onSaved = vi.fn();
+  const wizard = (active: boolean) => (
+    <OnboardingModal
+      open
+      settings={settings}
+      onSaved={onSaved}
+      onClose={() => {}}
+      recorderActive={active}
+    />
+  );
+  await render(wizard(false));
+  await click(button("下一步"));
+  const mic = () =>
+    document.querySelector<HTMLButtonElement>('[aria-label="录制麦克风"]')!;
+  await click(mic());
+  expect(mic().getAttribute("aria-checked")).toBe("false");
+  await act(async () => root.render(wizard(true)));
+  expect(mic().disabled).toBe(true);
+  expect(mic().getAttribute("aria-checked")).toBe("true");
+  expect(document.body.textContent).toContain("请先停止监控再修改");
+  expect(button("选择目录").disabled).toBe(true);
+  await click(button("下一步"));
+  await click(button("仅保存配置"));
+  expect(invoke).not.toHaveBeenCalledWith(
+    "save_recording_preferences",
+    expect.anything(),
+  );
+  expect(onSaved).toHaveBeenCalledWith(
+    expect.objectContaining({ microphone: true }),
+  );
 });

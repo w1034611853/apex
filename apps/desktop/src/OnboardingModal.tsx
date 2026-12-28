@@ -26,6 +26,8 @@ import {
 import { desktop } from "./data";
 import {
   Preferences,
+  RECORDING_LOCK_MESSAGE,
+  saveRecordingPreferences,
   AUTO_START_WATCH_KEY,
   MINIMIZE_TO_TRAY_KEY,
   persistAutoStartWatch,
@@ -40,21 +42,23 @@ export type OnboardingConfiguration = {
   autoStartWatch: boolean;
   minimizeToTray: boolean;
   autostart: boolean | null;
+  recorderActive: boolean;
 };
 
 async function saveConfiguration(configuration: OnboardingConfiguration) {
-  const next = { ...configuration.settings, onboarding_completed: true };
+  const next = {
+    ...configuration.settings,
+    minimize_to_tray: configuration.minimizeToTray,
+    onboarding_completed: true,
+  };
   const operations: [string, () => Promise<unknown>][] = desktop
     ? [
         [
           "保存录像与识别设置",
-          () =>
-            invoke("save_recording_preferences", {
-              outputDir: next.output_dir,
-              autoAnalyze: next.auto_analyze,
-              microphone: next.microphone ?? false,
-              aspectMode: next.aspect_mode,
-            }),
+          async () => {
+            if (!configuration.recorderActive)
+              await saveRecordingPreferences(next);
+          },
         ],
         [
           "保存局内悬浮窗设置",
@@ -156,13 +160,17 @@ const gameChecks = [
 
 export default function OnboardingModal({
   open,
+  recorderActive = false,
   settings,
   onSaved,
+  onReload,
   onClose,
 }: {
   open: boolean;
+  recorderActive?: boolean;
   settings: Preferences;
   onSaved: (settings: Preferences) => void;
+  onReload?: (settings: Preferences) => void;
   onClose: () => void;
 }) {
   const [step, setStep] = useState(0);
@@ -173,10 +181,12 @@ export default function OnboardingModal({
   const [autostartLoaded, setAutostartLoaded] = useState(!desktop);
   const [busy, setBusy] = useState(false);
   const [picking, setPicking] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
 
   useEffect(() => {
     if (!open) return;
     setStep(0);
+    setSaveFailed(false);
     setDraft({ ...settings });
     setAutoStartWatch(
       !settings.onboarding_completed &&
@@ -204,6 +214,16 @@ export default function OnboardingModal({
     };
   }, [open]);
 
+  // Monitoring can also start from the tray while the wizard is open.
+  useEffect(() => {
+    if (open && recorderActive)
+      setDraft((current) => ({
+        ...current,
+        microphone: settings.microphone,
+        output_dir: settings.output_dir,
+      }));
+  }, [open, recorderActive, settings.microphone, settings.output_dir]);
+
   async function pickDirectory() {
     setPicking(true);
     try {
@@ -222,7 +242,10 @@ export default function OnboardingModal({
     setBusy(true);
     try {
       const next = await saveConfiguration({
-        settings: draft,
+        recorderActive,
+        settings: recorderActive
+          ? { ...settings, overlay_enabled: draft.overlay_enabled }
+          : draft,
         autoStartWatch,
         minimizeToTray,
         autostart,
@@ -248,7 +271,21 @@ export default function OnboardingModal({
       );
       onClose();
     } catch (error) {
+      setSaveFailed(true);
       message.error(String(error));
+      if (desktop) {
+        setAutostart(await isEnabled().catch(() => null));
+        try {
+          const saved = await invoke<Preferences>("get_preferences");
+          if (!saved) throw new Error("未读取到已保存的偏好");
+          setDraft(saved);
+          onReload?.(saved);
+          setAutoStartWatch(readAutoStartWatch());
+          setMinimizeToTray(saved.minimize_to_tray ?? readMinimizeToTray());
+        } catch {
+          message.error("无法读取已保存的偏好，跳过时将重新读取。");
+        }
+      }
     } finally {
       setBusy(false);
     }
@@ -256,11 +293,19 @@ export default function OnboardingModal({
 
   async function skip() {
     setBusy(true);
-    const next = { ...settings, onboarding_completed: true };
     try {
-      if (desktop)
+      // A previous attempt can have committed recording preferences before
+      // another operation failed. Never publish the initial props over them.
+      const saved =
+        desktop && saveFailed
+          ? await invoke<Preferences>("get_preferences")
+          : settings;
+      if (desktop) {
+        if (saveFailed && saved.minimize_to_tray != null)
+          persistMinimizeToTray(saved.minimize_to_tray);
         await invoke("set_onboarding_completed", { completed: true });
-      onSaved(next);
+      }
+      onSaved({ ...saved, onboarding_completed: true });
       onClose();
     } catch (error) {
       message.error(`跳过引导失败：${String(error)}`);
@@ -321,7 +366,7 @@ export default function OnboardingModal({
                 <Button
                   type="primary"
                   loading={busy}
-                  disabled={!autostartLoaded}
+                  disabled={!autostartLoaded || recorderActive}
                   onClick={() => void finish(true)}
                 >
                   完成并立即开启监控
@@ -343,6 +388,16 @@ export default function OnboardingModal({
         ]}
       />
       <div className="onboarding-content">
+        {recorderActive && step > 0 && (
+          <Typography.Paragraph type="warning">
+            {RECORDING_LOCK_MESSAGE}
+          </Typography.Paragraph>
+        )}
+        {saveFailed && (
+          <Typography.Paragraph type="warning">
+            部分设置可能已保存，跳过时会按实际保存结果更新。
+          </Typography.Paragraph>
+        )}
         {step === 0 && (
           <>
             <Typography.Paragraph className="onboarding-intro">
@@ -392,7 +447,7 @@ export default function OnboardingModal({
                 />
                 <Button
                   loading={picking}
-                  disabled={!desktop}
+                  disabled={!desktop || recorderActive}
                   onClick={() => void pickDirectory()}
                 >
                   选择目录
@@ -433,7 +488,8 @@ export default function OnboardingModal({
               />
               <PreferenceToggle
                 label="录制麦克风"
-                description="将麦克风与游戏声音混入同一条音轨。"
+                description="保存为默认设置，重启后仍生效。开启后将麦克风与游戏声音混音。"
+                disabled={recorderActive}
                 checked={draft.microphone ?? false}
                 onChange={(microphone) =>
                   setDraft((current) => ({ ...current, microphone }))

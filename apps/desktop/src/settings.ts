@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { disable, enable } from "@tauri-apps/plugin-autostart";
 
 export type AspectMode =
@@ -5,6 +6,7 @@ export type AspectMode =
 
 export type Preferences = {
   microphone?: boolean;
+  minimize_to_tray?: boolean;
   output_dir: string;
   auto_analyze: boolean;
   overlay_enabled: boolean;
@@ -22,6 +24,17 @@ export const DEFAULT_PREFERENCES: Preferences = {
   hwapex_unlocked: false,
   onboarding_completed: false,
 };
+
+export const RECORDING_LOCK_MESSAGE = "录制配置已锁定，请先停止监控再修改。";
+
+export async function saveRecordingPreferences(next: Preferences) {
+  await invoke("save_recording_preferences", {
+    outputDir: next.output_dir,
+    autoAnalyze: next.auto_analyze,
+    microphone: next.microphone ?? false,
+    aspectMode: next.aspect_mode,
+  });
+}
 
 export const AUTO_START_WATCH_KEY = "apex-replay.auto-start-watch";
 export const MINIMIZE_TO_TRAY_KEY = "apex-replay.minimize-to-tray";

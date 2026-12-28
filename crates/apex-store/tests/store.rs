@@ -948,3 +948,52 @@ fn new_principal_is_the_only_destination_for_local_account() -> rusqlite::Result
     );
     Ok(())
 }
+
+#[test]
+fn lobby_replaces_pre_match_badge_and_balance_together() -> rusqlite::Result<()> {
+    for (before, start, after, end, division) in [
+        ("白金 II", 10990, "Diamond IV", 11020, 4),
+        ("钻石 IV", 11010, "Platinum II", 10980, 2),
+        ("钻石 IV", 11990, "Diamond III", 12020, 3),
+    ] {
+        let mut db = Store::open(":memory:")?;
+        let binding = hwapex_binding("A");
+        db.upsert_hwapex_binding(&binding)?;
+        let mut r = sample("ranked", "map");
+        r.game.account_name = "A".into();
+        r.game.needs_review = true;
+        r.game.review_note = Some("排位分待核对".into());
+        r.stats = Some(Stats {
+            rank_tier: Some(before.into()),
+            ..Default::default()
+        });
+        db.save(&r)?;
+        let next = |db: &Store| db.next_hwapex_outbox_job(&binding.origin, &binding.user_id, 0);
+        assert!(next(&db)?.is_none());
+        assert!(db.apply_lobby_differential("ranked", after, end, end - start)?);
+        let row = db.review("ranked")?.unwrap();
+        assert!(!row.game.needs_review && row.game.review_note.is_none());
+        let stats = row.stats.unwrap();
+        assert_eq!(stats.rank_tier.as_deref(), Some(after));
+        assert_eq!(
+            (stats.rank_points, stats.rp_delta),
+            (Some(end), Some(end - start))
+        );
+        let job = next(&db)?.unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&job.payload_json).unwrap();
+        assert_eq!(payload["rank_tier"], after);
+        assert_eq!(payload["rank_points"], end);
+        assert_eq!(payload["division"], division);
+        assert_eq!(payload["rp_delta"], end - start);
+        assert_eq!(payload["needs_review"], false);
+        for uncertain in ["", "未知", "Diamond", "Diamond II"] {
+            db.apply_lobby_differential("ranked", uncertain, end, end - start)?;
+            let row = db.review("ranked")?.unwrap();
+            assert!(row.game.needs_review);
+            assert_eq!(row.game.review_note.as_deref(), Some("排位分待核对"));
+            assert_eq!(row.stats.unwrap().rank_tier.as_deref(), Some(after));
+            assert!(next(&db)?.is_none());
+        }
+    }
+    Ok(())
+}

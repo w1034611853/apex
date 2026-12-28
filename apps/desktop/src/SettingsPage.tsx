@@ -15,6 +15,7 @@ import { isEnabled } from "@tauri-apps/plugin-autostart";
 import { desktop } from "./data";
 import {
   AspectMode,
+  RECORDING_LOCK_MESSAGE,
   Preferences,
   persistAutoStartWatch,
   persistMinimizeToTray,
@@ -37,6 +38,7 @@ const aspectOptions: { value: AspectMode; label: string }[] = [
 export default function SettingsPage({
   settings,
   loaded,
+  recorderActive = false,
   save,
   configure,
   version,
@@ -48,6 +50,7 @@ export default function SettingsPage({
 }: {
   settings: Preferences;
   loaded: boolean;
+  recorderActive?: boolean;
   save: (next: Preferences) => void;
   configure: Dispatch<SetStateAction<Preferences>>;
   version: string;
@@ -206,12 +209,17 @@ export default function SettingsPage({
 
       <Card title="录制与画面设置">
         <Space direction="vertical" size="large" className="settings-section">
+          {recorderActive && (
+            <Typography.Text type="warning">
+              {RECORDING_LOCK_MESSAGE}
+            </Typography.Text>
+          )}
           <div>
             <Typography.Text strong>录像输出目录</Typography.Text>
             <Space.Compact block className="settings-directory">
               <Input
                 aria-label="录像输出目录"
-                disabled={!loaded}
+                disabled={!loaded || recorderActive}
                 placeholder="默认应用录制目录"
                 value={settings.output_dir}
                 onChange={(event) =>
@@ -225,7 +233,7 @@ export default function SettingsPage({
                 }
               />
               <Button
-                disabled={!desktop || !loaded}
+                disabled={!desktop || !loaded || recorderActive}
                 onClick={() =>
                   invoke<string | null>("pick_folder", {
                     initialDir: settings.output_dir,
@@ -263,7 +271,7 @@ export default function SettingsPage({
             <Select
               aria-label="设置画面比例 / 拉伸屏模式"
               className="settings-aspect"
-              disabled={!loaded}
+              disabled={!loaded || recorderActive}
               value={settings.aspect_mode}
               onChange={(aspect_mode) => save({ ...settings, aspect_mode })}
               options={aspectOptions}
@@ -276,12 +284,12 @@ export default function SettingsPage({
                 type="secondary"
                 className="settings-description"
               >
-                录制时将麦克风与游戏声音混入同一条音轨。
+                保存为默认设置，重启后仍生效。开启后，麦克风与游戏声音会混入同一条音轨。
               </Typography.Text>
             </div>
             <Switch
               aria-label="设置混入麦克风"
-              disabled={!loaded}
+              disabled={!loaded || recorderActive}
               checked={settings.microphone ?? false}
               onChange={(microphone) => save({ ...settings, microphone })}
             />
