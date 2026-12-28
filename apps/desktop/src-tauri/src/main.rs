@@ -296,6 +296,14 @@ fn get_recorder_status(recorder: Recorder<'_>, passive: Option<bool>) -> Recorde
         recorder.status()
     }
 }
+#[tauri::command]
+async fn probe_hardware_encoders(recorder: Recorder<'_>) -> Result<RecorderStatus> {
+    let recorder = recorder.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || recorder.probe_hardware_encoders())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
 fn config(app: &AppHandle, mut config: RecorderConfig) -> Result<RecorderConfig> {
     let dir = app.path().app_local_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -466,6 +474,7 @@ fn main() {
             clip_share::save_share_png,
             desktop::analyze_match_auto,
             get_recorder_status,
+            probe_hardware_encoders,
             start_auto_watch,
             start_manual_recording,
             stop_recording,

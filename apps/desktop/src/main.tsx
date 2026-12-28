@@ -954,6 +954,7 @@ type LiveStatus = {
   os: string;
   apex_running: boolean;
   detected_encoders: string[];
+  hardware_encoders_probed?: boolean;
   native_media_foundation?: boolean;
   ffmpeg_available: boolean;
   zero_copy_supported: boolean;
@@ -999,7 +1000,19 @@ function RecorderPanel({
     analysis: "",
   });
   const [label, edit] = useState(""),
-    [busy, lock] = useState(false);
+    [busy, lock] = useState(false),
+    [probingHardware, setProbingHardware] = useState(false);
+  async function probeHardware() {
+    if (!desktop || probingHardware) return;
+    setProbingHardware(true);
+    try {
+      set(await invoke<LiveStatus>("probe_hardware_encoders"));
+    } catch (e) {
+      fail(e);
+    } finally {
+      setProbingHardware(false);
+    }
+  }
   const active = s.state !== "idle",
     recording = s.state === "recording",
     pending =
@@ -1011,6 +1024,9 @@ function RecorderPanel({
     onRecordingChange(recording);
     onActiveChange(active);
   }, [recording, active, onActiveChange, onRecordingChange]);
+  useEffect(() => {
+    if (visible) void probeHardware();
+  }, [visible]);
   useEffect(() => {
     if (!desktop) return;
     let live = true;
@@ -1132,8 +1148,18 @@ function RecorderPanel({
             Apex · {s.apex_running ? "已检测" : "未检测"}
           </Tag>
           <Tag color={s.zero_copy_supported ? "cyan" : "default"}>
-            硬件编码 · {s.detected_encoders.join(" / ") || "未检测"}
+            硬件编码 ·{" "}
+            {!s.hardware_encoders_probed
+              ? "按需检测"
+              : s.detected_encoders.join(" / ") || "未检测到"}
           </Tag>
+          <Button
+            size="small"
+            loading={probingHardware}
+            onClick={() => void probeHardware()}
+          >
+            刷新硬件诊断
+          </Button>
           <Tag
             color={
               s.native_media_foundation || s.ffmpeg_available

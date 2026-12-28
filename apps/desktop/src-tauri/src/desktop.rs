@@ -110,6 +110,16 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
                     .lock()
                     .unwrap()
                     .overlay_enabled;
+                if !enabled {
+                    until = std::time::Instant::now();
+                    if visible {
+                        if hud.hide().is_err() {
+                            break;
+                        }
+                        visible = false;
+                    }
+                    continue;
+                }
                 let s = handle.state::<RecorderController>().status_snapshot();
                 if let Some(event) = &s.last_event
                     && event.seq != seq
@@ -138,9 +148,6 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
                     && (toast
                         || matches!(s.state, "recording" | "watching" | "starting")
                         || s.live_ranked_watching);
-                if !enabled {
-                    until = std::time::Instant::now();
-                }
                 if show || visible {
                     let _ = hud.emit_to("overlay", "hud", (&s, toast));
                 }

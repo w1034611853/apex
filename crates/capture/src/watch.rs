@@ -139,6 +139,31 @@ impl StallWatch {
     }
 }
 
+pub(crate) const RESIZE_DEBOUNCE: Duration = Duration::from_millis(300);
+
+#[derive(Default)]
+pub(crate) struct ResizeDebounce {
+    pending: Option<((u32, u32), Instant)>,
+}
+
+impl ResizeDebounce {
+    pub(crate) fn observe(&mut self, size: (u32, u32), now: Instant) {
+        if self.pending.map(|(pending, _)| pending) != Some(size) {
+            self.pending = Some((size, now));
+        }
+    }
+
+    pub(crate) fn ready(&self, now: Instant) -> Option<(u32, u32)> {
+        self.pending.and_then(|(size, since)| {
+            (now.saturating_duration_since(since) >= RESIZE_DEBOUNCE).then_some(size)
+        })
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.pending = None;
+    }
+}
+
 /// What a recovery loop does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RetryStep {
@@ -394,6 +419,28 @@ mod tests {
             budget.poll(start + Duration::from_millis(1000)),
             RetryStep::GiveUp
         );
+    }
+
+    #[test]
+    fn resize_pool_rebuild_waits_for_a_stable_size() {
+        let start = Instant::now();
+        let mut debounce = ResizeDebounce::default();
+        debounce.observe((2560, 1440), start);
+        assert_eq!(debounce.ready(start), None);
+        assert_eq!(debounce.ready(start + Duration::from_millis(299)), None);
+        debounce.observe((2560, 1440), start + Duration::from_millis(100));
+        assert_eq!(
+            debounce.ready(start + Duration::from_millis(300)),
+            Some((2560, 1440))
+        );
+        debounce.observe((1920, 1080), start + Duration::from_millis(300));
+        assert_eq!(debounce.ready(start + Duration::from_millis(599)), None);
+        assert_eq!(
+            debounce.ready(start + Duration::from_millis(600)),
+            Some((1920, 1080))
+        );
+        debounce.clear();
+        assert_eq!(debounce.ready(start + Duration::from_secs(1)), None);
     }
 
     #[test]

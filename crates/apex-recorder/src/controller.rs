@@ -17,6 +17,8 @@ pub struct Diagnostics {
     pub zero_copy_supported: bool,
     pub apex_running: bool,
     pub detected_encoders: Vec<String>,
+    #[serde(default)]
+    pub hardware_encoders_probed: bool,
     pub ffmpeg_available: bool,
     pub native_media_foundation: bool,
 }
@@ -35,6 +37,7 @@ pub fn probe_capabilities() -> Result<Diagnostics> {
             os: "windows".into(),
             zero_copy_supported: !detected_encoders.is_empty(),
             detected_encoders,
+            hardware_encoders_probed: true,
             apex_running: replayed_capture::wgc::apex_window()?.is_some(),
             ffmpeg_available: false,
             native_media_foundation: true,
@@ -43,6 +46,7 @@ pub fn probe_capabilities() -> Result<Diagnostics> {
     #[cfg(not(windows))]
     Ok(Diagnostics {
         os: std::env::consts::OS.into(),
+        hardware_encoders_probed: true,
         ffmpeg_available: replayed_media::binaries::ffmpeg_command().is_ok_and(|mut cmd| {
             cmd.arg("-version")
                 .output()
@@ -310,6 +314,7 @@ struct Inner {
     detected_pid: Option<u32>,
 }
 type Shared = Arc<Mutex<Inner>>;
+#[derive(Clone)]
 pub struct RecorderController(Shared);
 impl Default for RecorderController {
     fn default() -> Self {
@@ -322,6 +327,13 @@ impl Default for RecorderController {
         }
         let weak = Arc::downgrade(&shared);
         thread::spawn(move || {
+            #[cfg(windows)]
+            let result: Result<Diagnostics> = Ok(Diagnostics {
+                os: "windows".into(),
+                native_media_foundation: true,
+                ..Default::default()
+            });
+            #[cfg(not(windows))]
             let result = probe_capabilities();
             let maps = apex_pipeline::embedded_maps().count();
             let loaded = crate::session::bundled_matcher().is_ok();
@@ -351,7 +363,7 @@ impl Default for RecorderController {
                 }
                 if let Ok(target) = replayed_capture::wgc::apex_window() {
                     let mut i = s.lock().unwrap();
-                    i.detected_pid = target.map(|(_, pid)| pid);
+                    i.detected_pid = target.map(|window| window.pid);
                     i.status.capabilities.apex_running = i.detected_pid.is_some()
                 }
             }
@@ -361,7 +373,9 @@ impl Default for RecorderController {
 }
 impl Drop for RecorderController {
     fn drop(&mut self) {
-        let _ = self.stop_manual_recording(false);
+        if Arc::strong_count(&self.0) == 1 {
+            let _ = self.stop_manual_recording(false);
+        }
     }
 }
 impl RecorderController {
@@ -382,6 +396,19 @@ impl RecorderController {
         s.refresh_overlay_prompts();
         s
     }
+    pub fn probe_hardware_encoders(&self) -> Result<RecorderStatus> {
+        self.probe_hardware_with(probe_capabilities)
+    }
+
+    fn probe_hardware_with(
+        &self,
+        probe: impl FnOnce() -> Result<Diagnostics>,
+    ) -> Result<RecorderStatus> {
+        let diagnostics = probe()?;
+        self.0.lock().unwrap().status.capabilities = diagnostics;
+        Ok(self.status_snapshot())
+    }
+
     pub fn start_manual_recording(&self, mut c: RecorderConfig) -> Result<()> {
         c.mode = RecordingMode::FullSession;
         self.start(c)
@@ -698,11 +725,22 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
     use apex_events::cv::Image;
     use replayed_capture::wgc::{apex_window, scene_bgr};
     let auto = c.mode == RecordingMode::PerMatch;
+    let mut stability = replayed_capture::target::ApexTargetStability::default();
     let (target, pid) = loop {
         if s.lock().unwrap().stop.is_some() {
             return Ok(());
         }
-        if let Some((target, pid)) = apex_window()? {
+        let candidate = apex_window()?;
+        let detected = if auto {
+            stability.observe(candidate)
+        } else {
+            candidate
+        };
+        if let Some(window) = detected {
+            let pid = window.pid;
+            let mut target =
+                replayed_capture::target::CaptureTarget::from_config(0, "Apex Legends");
+            target.window_id = Some(window.hwnd);
             bind_session_pid(s, pid);
             let mut i = s.lock().unwrap();
             i.status
@@ -773,8 +811,6 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         c.db_path.clone(),
         s.clone(),
         apex_vision::summary_ocr::default_ocr_backend(),
-        c.aspect_mode,
-        sink.geometry.clone(),
         ts,
         pid,
     ));
@@ -783,6 +819,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
     let aspect_mode = c.aspect_mode;
     let (tx, rx) = std::sync::mpsc::channel();
     let consumer = thread::spawn(move || -> Result<()> {
+        replayed_capture::platform::lower_analysis_priority();
         loop {
             match samples.sample() {
                 Ok(Some((t, img))) => {
@@ -1041,8 +1078,6 @@ fn lobby_worker(
     db: PathBuf,
     shared: Shared,
     ocr: impl apex_vision::summary_ocr::OcrBackend + Send + 'static,
-    aspect_mode: apex_vision::geometry::AspectMode,
-    session: crate::live_analyzer::SessionGeometry,
     epoch: i64,
     pid: Option<u32>,
 ) -> std::sync::mpsc::SyncSender<(i64, crate::live_analyzer::ReadFrame)> {
@@ -1050,6 +1085,8 @@ fn lobby_worker(
     thread::spawn(move || {
         #[cfg(windows)]
         let _runtime = apex_pipeline::decode::Runtime::start().ok();
+        #[cfg(windows)]
+        replayed_capture::platform::lower_analysis_priority();
         let mut stabilizer = apex_vision::lobby::LobbyRankStabilizer::default();
         loop {
             let (t, read) = match rx.recv_timeout(Duration::from_secs(5)) {
@@ -1061,8 +1098,7 @@ fn lobby_worker(
                 }
             };
             let Ok(img) = read() else { continue };
-            let geometry = session.get(img.width(), img.height(), aspect_mode);
-            let reading = apex_vision::lobby::read_lobby_rank(&img, geometry, &ocr);
+            let reading = apex_vision::lobby::read_lobby_rank_panel(&img, &ocr);
             let (next, backfill, image) = {
                 let mut guard = shared.lock().unwrap();
                 guard.lobby_rp.expire_image();
@@ -2263,15 +2299,7 @@ fn lobby_worker_retries_database_failure_then_attaches_candidate() -> Result<()>
             Some(image::RgbImage::new(16, 16)),
         );
     }
-    let tx = lobby_worker(
-        db.clone(),
-        shared.clone(),
-        Panel,
-        Default::default(),
-        Default::default(),
-        0,
-        Some(7),
-    );
+    let tx = lobby_worker(db.clone(), shared.clone(), Panel, 0, Some(7));
     let send = |t| {
         tx.send((t, Box::new(|| Ok(image::RgbImage::new(640, 360)))))
             .unwrap()
@@ -2348,4 +2376,44 @@ fn ring_hint_is_once_per_hud_round_and_never_while_spectating() {
     status.live_player_alive = false;
     status.refresh_overlay_prompts();
     assert_eq!(status.overlay_hint, None);
+}
+
+#[test]
+fn diagnostic_controller_clone_does_not_stop_recording_when_dropped() {
+    let controller = RecorderController(Shared::default());
+    controller.0.lock().unwrap().status.state = "recording";
+    drop(controller.clone());
+    assert_eq!(controller.status_snapshot().state, "recording");
+    controller.0.lock().unwrap().status.state = "idle";
+}
+
+#[test]
+fn hardware_encoder_probe_runs_only_on_explicit_request() {
+    use std::cell::Cell;
+
+    let controller = RecorderController(Shared::default());
+    let calls = Cell::new(0);
+    assert_eq!(calls.get(), 0);
+    assert!(
+        !controller
+            .status_snapshot()
+            .capabilities
+            .hardware_encoders_probed
+    );
+
+    let status = controller
+        .probe_hardware_with(|| {
+            calls.set(calls.get() + 1);
+            Ok(Diagnostics {
+                detected_encoders: vec!["nvenc".into()],
+                hardware_encoders_probed: true,
+                zero_copy_supported: true,
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    assert_eq!(calls.get(), 1);
+    assert!(status.capabilities.hardware_encoders_probed);
+    assert_eq!(status.capabilities.detected_encoders, ["nvenc"]);
+    assert_eq!(calls.get(), 1);
 }

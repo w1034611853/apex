@@ -432,11 +432,12 @@ impl WindowFlags {
 
         let mut flags = SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
 
-        // We generally don't want style changes here to affect window
-        // focus, but for fullscreen windows they must be activated
-        // (i.e. focused) so that they appear on top of the taskbar
-        if !new.contains(WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN)
-          && !new.contains(WindowFlags::MARKER_BORDERLESS_FULLSCREEN)
+        // Style changes must not activate ordinary windows. Focusable fullscreen windows are the
+        // exception because activation puts them above the taskbar; non-focusable windows always
+        // keep SWP_NOACTIVATE.
+        if !new.contains(WindowFlags::FOCUSABLE)
+          || !new.contains(WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN)
+            && !new.contains(WindowFlags::MARKER_BORDERLESS_FULLSCREEN)
         {
           flags |= SWP_NOACTIVATE;
         }
@@ -458,7 +459,9 @@ impl WindowFlags {
       unsafe {
         let _ = ShowWindow(
           window,
-          if old.contains(WindowFlags::MARKER_DONT_FOCUS) {
+          if old.contains(WindowFlags::MARKER_DONT_FOCUS)
+            || !new.contains(WindowFlags::FOCUSABLE)
+          {
             SW_SHOWNOACTIVATE
           } else {
             SW_SHOW
