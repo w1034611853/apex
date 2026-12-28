@@ -30,6 +30,7 @@ jobs:
   release-windows:
     needs: guard-and-test
     runs-on: windows-latest
+    timeout-minutes: 15
     env:
       RELEASE_DIR: apps/desktop/src-tauri/target/release
       GH_TOKEN: ${{ github.token }}
