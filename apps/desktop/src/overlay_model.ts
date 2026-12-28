@@ -26,6 +26,12 @@ export type OverlayStatus = {
   live_map_name?: string | null;
   live_map?: string | null;
   live_rings_count?: number;
+  live_ring_round?: number;
+  live_ring_source?: string;
+  live_ring_confidence?: number;
+  live_hud_ring_round?: number;
+  live_spectating?: boolean;
+  live_player_alive?: boolean;
   live_match_elapsed_secs?: number;
   live_summary_captured?: boolean;
   live_ranked_captured?: boolean;
@@ -65,6 +71,8 @@ export type OverlayTracker = {
   lastSavedMatchesCount: number;
   lastRankedRevision: number;
   ringConfirmedUntil: number;
+  ringHintedRound: number;
+  ringHintUntil: number;
   summaryConfirmedUntil: number;
   rankedConfirmedUntil: number;
 };
@@ -85,6 +93,8 @@ export function createOverlayTracker(): OverlayTracker {
     lastSavedMatchesCount: 0,
     lastRankedRevision: 0,
     ringConfirmedUntil: 0,
+    ringHintedRound: 0,
+    ringHintUntil: 0,
     summaryConfirmedUntil: 0,
     rankedConfirmedUntil: 0,
   };
@@ -133,6 +143,10 @@ export function deriveOverlayView(
   const eventSeq = s.last_event?.seq ?? 0;
   const isNewMatchEvent =
     s.last_event?.kind === "match_started" && eventSeq !== tracker.lastEventSeq;
+  if (isNewMatchEvent) {
+    tracker.ringHintedRound = 0;
+    tracker.ringHintUntil = 0;
+  }
 
   if (
     isNewMatchEvent ||
@@ -200,6 +214,25 @@ export function deriveOverlayView(
   const isRecording = s.state === "recording" || s.state === "starting";
   const isWatching = s.state === "watching";
   const mapName = cleanText(s.live_map_name) ?? cleanText(s.live_map);
+  const ringRound = s.live_ring_round ?? rings;
+  const calibrated =
+    ringRound > 0 &&
+    (s.live_ring_source === "full_map" ||
+      (s.live_ring_confidence ?? 0) >= 0.25);
+  const hudRound = s.live_hud_ring_round || Math.max(1, ringRound);
+  const canHint =
+    isRecording &&
+    (s.scene_kind === "in_match" || s.scene_kind === "in_match_hud") &&
+    elapsed >= RING_HINT_AFTER_SECS &&
+    s.live_player_alive !== false &&
+    !s.live_spectating &&
+    (hudRound > ringRound || !calibrated);
+  if (calibrated && hudRound <= ringRound) tracker.ringHintUntil = 0;
+  if (canHint && tracker.ringHintedRound < hudRound) {
+    tracker.ringHintedRound = hudRound;
+    tracker.ringHintUntil = nowMs + 5000;
+  }
+  const showRingHint = canHint && nowMs < tracker.ringHintUntil;
   const rankTier = cleanText(s.live_rank_tier) ?? cleanText(s.rank_tier);
   const playerName = cleanText(s.live_player_name);
   const legendName = cleanText(s.live_legend);
@@ -235,12 +268,7 @@ export function deriveOverlayView(
       text: `✓ 已记录第 ${rings} 轮毒圈`,
     };
     activeExpiry = tracker.ringConfirmedUntil;
-  } else if (
-    isRecording &&
-    (s.scene_kind === "in_match" || s.scene_kind === "in_match_hud") &&
-    elapsed >= RING_HINT_AFTER_SECS &&
-    rings === 0
-  ) {
+  } else if (showRingHint) {
     promptLine = {
       tone: "hint",
       text: mapName

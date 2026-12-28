@@ -1,3 +1,8 @@
+use crate::{
+    geometry::{FrameGeometry, unstretch_roi_rgb},
+    layout,
+    summary_ocr::OcrBackend,
+};
 use image::{RgbImage, imageops};
 use serde::Serialize;
 
@@ -384,6 +389,38 @@ fn cyan_safe_zone_is_detected_on_a_realistic_map_background() {
     assert!((ring.cx - 157.4).abs() < 0.2, "{ring:?}");
     assert!((ring.cy - 119.6).abs() < 0.2, "{ring:?}");
     assert!((ring.radius - 82.2).abs() < 0.2, "{ring:?}");
+}
+
+fn parse_hud_round(text: &str) -> Option<u32> {
+    let normalized = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase();
+    (1..=6).find(|round| {
+        normalized.contains(&format!("第{round}回合"))
+            || normalized.contains(&format!("round{round}"))
+    })
+}
+
+pub fn hud_round(img: &RgbImage, geometry: FrameGeometry, ocr: &dyn OcrBackend) -> Option<u32> {
+    let rect = layout::bounds_with_geometry(geometry, [0.018, 0.245, 0.24, 0.07])?;
+    let (pixels, width, height) = unstretch_roi_rgb(
+        img.as_raw(),
+        img.width(),
+        rect,
+        geometry.horizontal_stretch_factor,
+    );
+    let crop = RgbImage::from_raw(width, height, pixels)?;
+    parse_hud_round(&ocr.recognize_text(&crop).ok()?)
+}
+
+#[test]
+fn hud_round_parser_requires_a_round_label() {
+    assert_eq!(parse_hud_round("第 1 回合 - 即将结束 1:23"), Some(1));
+    assert_eq!(parse_hud_round("ROUND 6 closing"), Some(6));
+    assert_eq!(parse_hud_round("剩余小队 3 · 01:23"), None);
+    assert_eq!(parse_hud_round("1:23"), None);
 }
 
 /// Require a square viewport with a sustained contrast step on both sides.

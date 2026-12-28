@@ -115,6 +115,7 @@ struct Snapshot {
     map_hits: u8,
     map_scans: u32,
     rings: Vec<apex_store::RingZone>,
+    hud_ring_round: Option<u32>,
     ring_calibrator: RingCalibrator,
     ring_pack: Option<String>,
     review_snapshot: Option<RgbImage>,
@@ -800,13 +801,19 @@ pub(crate) fn tail_sample_due(ms: i64, next: &mut i64) -> bool {
     true
 }
 
-#[derive(Default, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Counts {
     pub player_name: Option<String>,
     pub legend: Option<String>,
     pub map_scans: u32,
     pub map: Option<String>,
     pub rings_count: u32,
+    pub ring_round: u32,
+    pub ring_source: String,
+    pub ring_confidence: f64,
+    pub hud_ring_round: u32,
+    pub spectating: bool,
+    pub player_alive: bool,
     pub kills: i64,
     pub knocks: i64,
     pub assists: i64,
@@ -820,6 +827,36 @@ pub(crate) struct Counts {
     pub rp_delta: Option<i64>,
     pub rank_tier: Option<String>,
     pub rank_points: Option<i64>,
+}
+impl Default for Counts {
+    fn default() -> Self {
+        Self {
+            player_name: None,
+            legend: None,
+            map_scans: 0,
+            map: None,
+            rings_count: 0,
+            ring_round: 0,
+            ring_source: String::new(),
+            ring_confidence: 0.,
+            hud_ring_round: 0,
+            spectating: false,
+            player_alive: true,
+            kills: 0,
+            knocks: 0,
+            assists: 0,
+            participations: 0,
+            damage: 0,
+            deaths: 0,
+            summary: false,
+            summary_captured: false,
+            ranked_captured: false,
+            placement: None,
+            rp_delta: None,
+            rank_tier: None,
+            rank_points: None,
+        }
+    }
 }
 impl Snapshot {
     // Reconcile on every snapshot because a banner can arrive after OCR.
@@ -905,6 +942,16 @@ impl Snapshot {
             map_scans: self.map_scans,
             map: self.map.as_ref().map(|m| m.0.clone()),
             rings_count: self.rings.len() as u32,
+            ring_round: self.rings.last().map_or(0, |zone| zone.round as u32),
+            ring_source: self
+                .rings
+                .last()
+                .map(|zone| zone.source.clone())
+                .unwrap_or_default(),
+            ring_confidence: self.rings.last().map_or(0., |zone| zone.confidence),
+            hud_ring_round: self.hud_ring_round.unwrap_or(0),
+            spectating: self.spectating,
+            player_alive: !self.personal_frozen(),
             rank_tier: self
                 .summary
                 .rank_tier
@@ -1821,6 +1868,11 @@ impl LiveMatchAnalyzer {
                 // Detect the three large white glyphs of 排名第 before reading digits.
                 let recap = source.height() >= 720
                     && summary_tab(&source, geometry, 30, layout::Anchor::TopLeft);
+                if !post && !spec && !recap {
+                    if let Some(round) = ring::hud_round(&source, geometry, &ocr) {
+                        data.lock().unwrap().hud_ring_round = Some(round);
+                    }
+                }
                 if !post
                     && !spec
                     && !recap

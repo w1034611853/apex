@@ -437,3 +437,87 @@ describe("overlay smart status & coaching prompts", () => {
     });
   });
 });
+
+test("ring M-key hint fires once per HUD round and stays silent while spectating", () => {
+  const tracker = createOverlayTracker();
+  const status = (overrides: Partial<OverlayStatus> = {}) =>
+    baseStatus({
+      live_match_elapsed_secs: 90,
+      live_map_name: "电涌区",
+      live_hud_ring_round: 1,
+      ...overrides,
+    });
+  let view = deriveOverlayView(tracker, status(), 31_000);
+  expect(view.promptLine?.text).toContain("可记录本轮毒圈");
+  expect(
+    deriveOverlayView(tracker, status(), 32_000).promptLine,
+  ).not.toBeNull();
+  expect(deriveOverlayView(tracker, status(), 40_000).promptLine).toBeNull();
+
+  view = deriveOverlayView(
+    tracker,
+    status({
+      live_rings_count: 1,
+      live_ring_round: 1,
+      live_ring_source: "full_map",
+      live_ring_confidence: 0.82,
+    }),
+    45_000,
+  );
+  expect(view.promptLine?.text).toBe("✓ 已记录第 1 轮毒圈");
+  expect(
+    deriveOverlayView(
+      tracker,
+      status({
+        live_rings_count: 1,
+        live_ring_round: 1,
+        live_ring_source: "full_map",
+        live_ring_confidence: 0.82,
+      }),
+      55_000,
+    ).promptLine,
+  ).toBeNull();
+
+  expect(
+    deriveOverlayView(tracker, status({ live_hud_ring_round: 2 }), 60_000)
+      .promptLine?.text,
+  ).toContain("可记录本轮毒圈");
+  view = deriveOverlayView(
+    tracker,
+    status({
+      live_hud_ring_round: 2,
+      live_rings_count: 2,
+      live_ring_round: 2,
+      live_ring_source: "full_map",
+      live_ring_confidence: 0.91,
+    }),
+    61_000,
+  );
+  expect(view.promptLine?.text).toBe("✓ 已记录第 2 轮毒圈");
+  expect(
+    deriveOverlayView(
+      tracker,
+      status({
+        live_hud_ring_round: 2,
+        live_rings_count: 2,
+        live_ring_round: 2,
+        live_ring_source: "full_map",
+        live_ring_confidence: 0.91,
+      }),
+      70_000,
+    ).promptLine,
+  ).toBeNull();
+
+  for (const override of [
+    { live_spectating: true },
+    { live_player_alive: false },
+  ]) {
+    expect(
+      deriveOverlayView(
+        tracker,
+        status({ live_hud_ring_round: 3, ...override }),
+        80_000,
+      ).promptLine,
+    ).toBeNull();
+  }
+});

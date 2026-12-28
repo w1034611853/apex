@@ -80,6 +80,20 @@ pub struct RecorderStatus {
     #[serde(default)]
     pub live_rings_count: u32,
     #[serde(default)]
+    pub live_ring_round: u32,
+    #[serde(default)]
+    pub live_ring_source: String,
+    #[serde(default)]
+    pub live_ring_confidence: f64,
+    #[serde(default)]
+    pub live_hud_ring_round: u32,
+    #[serde(default)]
+    pub live_spectating: bool,
+    #[serde(default)]
+    pub live_player_alive: bool,
+    #[serde(skip)]
+    ring_hinted_round: u32,
+    #[serde(default)]
     pub live_match_elapsed_secs: u64,
     #[serde(default)]
     pub live_summary_captured: bool,
@@ -146,18 +160,28 @@ impl RecorderStatus {
             Some("💡 切到「排位」页停留 1 秒，自动记录加减分".into())
         } else if self.scene_kind == "summary" && !self.live_summary_captured {
             Some("💡 停留「总结」页 1 秒，自动记录战绩".into())
-        } else if self.state == "recording"
-            && matches!(self.scene_kind.as_str(), "in_match" | "in_match_hud")
-            && self.live_match_elapsed_secs >= 30
-            && self.live_rings_count == 0
-        {
-            if self.live_map_name.is_none() && self.live_map.is_none() {
-                Some("💡 按一下 M 开大地图，辅助识别地图与毒圈".into())
-            } else {
-                Some("💡 按一下 M 开大地图，可记录本轮毒圈".into())
-            }
         } else {
-            None
+            let hud_round = self.live_hud_ring_round.max(1);
+            let calibrated = self.live_ring_round > 0
+                && (self.live_ring_source == "full_map" || self.live_ring_confidence >= 0.25);
+            let round_needs_calibration = hud_round > self.live_ring_round || !calibrated;
+            if self.state == "recording"
+                && matches!(self.scene_kind.as_str(), "in_match" | "in_match_hud")
+                && self.live_match_elapsed_secs >= 30
+                && self.live_player_alive
+                && !self.live_spectating
+                && round_needs_calibration
+                && self.ring_hinted_round < hud_round
+            {
+                self.ring_hinted_round = hud_round;
+                if self.live_map_name.is_none() && self.live_map.is_none() {
+                    Some("💡 按一下 M 开大地图，辅助识别地图与毒圈".into())
+                } else {
+                    Some("💡 按一下 M 开大地图，可记录本轮毒圈".into())
+                }
+            } else {
+                None
+            }
         };
 
         self.overlay_notice = if self.live_ranked_captured {
@@ -482,6 +506,13 @@ fn begin(s: &Shared, path: PathBuf, start: Instant) {
     i.status.live_map_name = None;
     i.status.live_legend = None;
     i.status.live_rings_count = 0;
+    i.status.live_ring_round = 0;
+    i.status.live_ring_source.clear();
+    i.status.live_ring_confidence = 0.;
+    i.status.live_hud_ring_round = 0;
+    i.status.live_spectating = false;
+    i.status.live_player_alive = true;
+    i.status.ring_hinted_round = 0;
     i.status.live_match_elapsed_secs = 0;
     i.status.live_summary_captured = false;
     i.status.live_ranked_captured = false;
@@ -1328,6 +1359,12 @@ fn update_live_counts(s: &Shared, c: crate::live_analyzer::Counts) {
         status.live_map_name = Some(map);
     }
     status.live_rings_count = c.rings_count;
+    status.live_ring_round = c.ring_round;
+    status.live_ring_source = c.ring_source;
+    status.live_ring_confidence = c.ring_confidence;
+    status.live_hud_ring_round = c.hud_ring_round;
+    status.live_spectating = c.spectating;
+    status.live_player_alive = c.player_alive;
     status.rank_tier = c.rank_tier;
     status.rank_points = c.rank_points;
     status.live_kills = c.kills;
@@ -1896,7 +1933,7 @@ fn recorder_status_tracks_live_identity_prompts_and_resets_per_match_cleanly() -
         );
     }
 
-    // 4. Map locks ("电涌区"), still 0 rings -> ring-only M-key hint.
+    // 4. Map locks ("电涌区"), but the R1 hint is not repeated.
     update_live_counts(
         &shared,
         crate::live_analyzer::Counts {
@@ -1910,10 +1947,7 @@ fn recorder_status_tracks_live_identity_prompts_and_resets_per_match_cleanly() -
     {
         let s = &shared.lock().unwrap().status;
         assert_eq!(s.live_map_name.as_deref(), Some("电涌区"));
-        assert_eq!(
-            s.overlay_hint.as_deref(),
-            Some("💡 按一下 M 开大地图，可记录本轮毒圈")
-        );
+        assert_eq!(s.overlay_hint, None);
     }
 
     // 5. Player presses M -> ring 1 captured; hint clears and notice confirms ring 1.
@@ -2246,4 +2280,44 @@ fn lobby_worker_retries_database_failure_then_attaches_candidate() -> Result<()>
     assert!(row.game.needs_review);
     assert!(PathBuf::from(row.game.review_snapshot_path.unwrap()).is_file());
     Ok(())
+}
+
+#[test]
+fn ring_hint_is_once_per_hud_round_and_never_while_spectating() {
+    let mut status = RecorderStatus::default();
+    status.state = "recording";
+    status.scene_kind = "in_match".into();
+    status.live_match_elapsed_secs = 90;
+    status.live_map_name = Some("电涌区".into());
+    status.live_player_alive = true;
+    status.live_hud_ring_round = 1;
+    status.refresh_overlay_prompts();
+    assert!(status.overlay_hint.is_some());
+    status.refresh_overlay_prompts();
+    assert_eq!(status.overlay_hint, None);
+
+    status.live_rings_count = 1;
+    status.live_ring_round = 1;
+    status.live_ring_source = "full_map".into();
+    status.live_ring_confidence = 0.8;
+    status.refresh_overlay_prompts();
+    assert_eq!(status.overlay_hint, None);
+    status.live_hud_ring_round = 2;
+    status.refresh_overlay_prompts();
+    assert!(status.overlay_hint.is_some());
+    status.refresh_overlay_prompts();
+    assert_eq!(status.overlay_hint, None);
+
+    status.live_rings_count = 2;
+    status.live_ring_round = 2;
+    status.refresh_overlay_prompts();
+    assert_eq!(status.overlay_hint, None);
+    status.live_hud_ring_round = 3;
+    status.live_spectating = true;
+    status.refresh_overlay_prompts();
+    assert_eq!(status.overlay_hint, None);
+    status.live_spectating = false;
+    status.live_player_alive = false;
+    status.refresh_overlay_prompts();
+    assert_eq!(status.overlay_hint, None);
 }

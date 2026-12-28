@@ -222,6 +222,10 @@ fn read_username(
 }
 
 impl SelectRow {
+    fn central_select_card(&self, img: &RgbImage) -> bool {
+        self.x >= img.width() as f32 * 0.12 && self.y < img.height() as f32 * 0.78
+    }
+
     // Coordinates relative to the top rail, in units of its width.
     fn pixel(&self, img: &RgbImage, x: f32, y: f32) -> [u8; 3] {
         let (x, y) = (self.x + x * self.sx, self.y + y * self.sy);
@@ -471,7 +475,9 @@ pub fn select_rows(img: &RgbImage, g: FrameGeometry) -> Vec<SelectRow> {
 }
 
 pub fn self_row(img: &RgbImage, g: FrameGeometry) -> Option<SelectRow> {
-    let mut local = select_rows(img, g).into_iter().filter(|r| r.local);
+    let mut local = select_rows(img, g)
+        .into_iter()
+        .filter(|row| row.local && row.central_select_card(img));
     let row = local.next()?;
     local.next().is_none().then_some(row)
 }
@@ -606,6 +612,25 @@ mod tests {
         );
         let img = imageops::resize(&squad(2, Some(1)), 960, 540, imageops::Nearest);
         assert!(self_row(&img, FrameGeometry::new(960, 540, AspectMode::Stretch4x3)).is_some());
+    }
+
+    #[test]
+    fn spectator_nameplate_is_not_a_central_legend_select_card() {
+        let source = squad(1, Some(0));
+        let geometry = FrameGeometry::new(720, 540, AspectMode::Native);
+        assert!(self_row(&source, geometry).is_some());
+        let spectator = RgbImage::from_fn(720, 540, |x, y| {
+            let source_x = x as i32 + 160;
+            let source_y = y as i32 - 400;
+            if (0..720).contains(&source_x) && (0..540).contains(&source_y) {
+                *source.get_pixel(source_x as u32, source_y as u32)
+            } else {
+                Rgb([0; 3])
+            }
+        });
+        for _ in 0..300 {
+            assert!(self_row(&spectator, geometry).is_none());
+        }
     }
 
     #[test]
