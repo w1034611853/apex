@@ -173,6 +173,7 @@ h1 {
   width: 100%;
   aspect-ratio: 1;
   overflow: hidden;
+  overscroll-behavior: contain;
   cursor: default;
   touch-action: pan-y;
 }
@@ -200,12 +201,21 @@ h1 {
   right: 10px;
   display: flex;
   align-items: center;
+  justify-content: flex-end;
+  max-width: calc(100% - 20px);
   padding: 5px;
+  flex-wrap: wrap;
   gap: 5px;
   border: 1px solid #435063;
   border-radius: 7px;
   background: #10151de8;
   box-shadow: 0 4px 16px #0008;
+}
+.interactive-map-hint {
+  padding-inline: 6px;
+  color: #8e96a8;
+  font-size: 11px;
+  white-space: nowrap;
 }
 .interactive-map-toolbar .ant-btn {
   padding-inline: 8px;
@@ -326,6 +336,13 @@ video {
   }
 }
 
+.recording-status-card {
+  margin-bottom: 20px;
+}
+.recording-status-card > .ant-card-body > .ant-space {
+  width: 100%;
+}
+
 .hwapex-sync-card {
   overflow: hidden;
   border-color: #45303a;
@@ -444,13 +461,12 @@ video {
   gap: 7px;
   cursor: pointer;
 }
-.hwapex-bind-create {
-  justify-self: end;
-  width: min(100%, 520px);
+.hwapex-account-controls .hwapex-primary-sync {
+  color: #f5f6fa;
+  font-size: 13px;
 }
-.hwapex-bind-create .ant-select {
-  min-width: 210px;
-  flex: 1;
+.hwapex-account-controls > .ant-btn {
+  padding-inline: 4px;
 }
 @media (max-width: 900px) {
   .hwapex-login-panel {
@@ -462,9 +478,6 @@ video {
   }
   .hwapex-account-controls {
     justify-content: flex-start;
-  }
-  .hwapex-bind-create {
-    justify-self: stretch;
   }
 }
 @media (max-width: 620px) {

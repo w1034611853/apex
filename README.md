@@ -1,4 +1,4 @@
-# Apex Replay v0.4.0
+# Apex Replay v0.4.1
 
 **Apex Legends 本地录制、战术复盘与高光分享工具。**<br>
 **Local recording, tactical review, and highlight sharing for Apex Legends.**
@@ -20,7 +20,6 @@ Apex Replay 在 Windows 上直接捕获游戏画面并原生录制，在对局�
 - **多账号管理**：按游戏进程与识别到的玩家名隔离对局，支持账号筛选、改名、合并与删除。
 - **排位分校对**：大厅总 RP 差值自动补全漏掉的结算变化，并与 OCR 结果交叉核对；低置信度对局显示「待确认」，可查看结算快照并手动修正。
 - **分享与高光**：一键生成 PNG 战术分享图，使用 Windows 原生媒体能力裁剪指定时间范围或战斗事件高光。
-- **历史录像重建**：批量扫描历史文件夹，支持 GPU 加速解码与多线程分析，并显示实际并发数和硬件加速状态。
 - **桌面常驻**：系统托盘菜单、关闭窗口最小化到托盘、开机自启动、启动后自动监控，以及签名 GitHub Releases 自动更新。
 
 ## 安全、反作弊与隐私 / Security, Anti-Cheat & Privacy
@@ -44,9 +43,9 @@ Apex Replay 是非官方社区项目，**与 Electronic Arts、Respawn Entertain
 
 ## English Overview
 
-Apex Replay v0.4.0 combines 60 FPS zero-copy WGC/D3D11 capture and native Windows Media Foundation recording with an interactive, offline tactical workbench. It includes HD embedded maps, synchronized rings and combat events, multi-match heatmaps, separate dual-teammate spectator tracks, a real-time click-through overlay, and multi-account management.
+Apex Replay v0.4.1 combines 60 FPS zero-copy WGC/D3D11 capture and native Windows Media Foundation recording with an interactive, offline tactical workbench. It includes HD embedded maps, synchronized rings and combat events, multi-match heatmaps, separate dual-teammate spectator tracks, a real-time click-through overlay, and multi-account management.
 
-Lobby RP differentials backfill missing ranked results and cross-check OCR. Low-confidence matches are flagged **待确认 / Needs Review**, retain a settlement snapshot, and can be corrected in a manual edit dialog. Players can export PNG tactical share cards, create native highlight clips, and rebuild historical folders with GPU-accelerated, multithreaded batch analysis. The desktop app also provides a system tray, auto-start options, and signed GitHub Releases auto-updates.
+Lobby RP differentials backfill missing ranked results and cross-check OCR. Low-confidence matches are flagged **待确认 / Needs Review**, retain a settlement snapshot, and can be corrected in a manual edit dialog. Players can export PNG tactical share cards and create native highlight clips. The desktop app also provides a system tray, auto-start options, and signed GitHub Releases auto-updates.
 
 Match processing and stored data remain local. Apex Replay contains no telemetry or ads and performs no game injection, memory access, hooks, or input simulation. Public GitHub Actions workflows enforce both source-level and strict PE import audits, with zero forbidden imports required for release binaries.
 

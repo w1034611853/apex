@@ -248,7 +248,7 @@ export default function SettingsPage({
                 type="secondary"
                 className="settings-description"
               >
-                与导入和实时监控共用同一画面识别配置。
+                实时录制与监控使用同一画面识别配置。
               </Typography.Text>
             </div>
             <Select

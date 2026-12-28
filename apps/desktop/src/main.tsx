@@ -28,10 +28,7 @@ import {
   Segmented,
   Slider,
   Checkbox,
-  Form,
-  Collapse,
   Input,
-  InputNumber,
   Alert,
   message,
   Tooltip,
@@ -42,7 +39,7 @@ import {
 import {
   Activity,
   Target,
-  FolderInput,
+  Monitor,
   Play,
   Pause,
   ShieldCheck,
@@ -74,7 +71,6 @@ import {
   filterTrackSegments,
   Actor,
 } from "./data";
-import BatchImportCard from "./BatchImportCard";
 import MatchEditModal from "./MatchEditModal";
 import SettingsPage from "./SettingsPage";
 import UpdateModal from "./UpdateModal";
@@ -101,7 +97,7 @@ const clock = (ms: number) =>
   [Math.floor(ms / 60000), Math.floor(ms / 1000) % 60]
     .map((n) => String(n).padStart(2, "0"))
     .join(":");
-const pages = ["战绩总览", "战术复盘", "导入与状态", "设置"];
+export const pages = ["战绩总览", "战术复盘", "录制与监控", "设置"];
 export const tacticalViews = ["单局轨迹复盘", "多局热力图"] as const;
 export type TacticalView = (typeof tacticalViews)[number];
 export function tacticalViewReducer(
@@ -1234,360 +1230,60 @@ function RecorderPanel({
     </Card>
   );
 }
-type SimulationReport = {
-  elapsed_ms: number;
-  speedup_factor: number;
-  frames_processed: number;
-  video_duration_ms: number;
-  transitions: {
-    timestamp_ms: number;
-    scene_kind: string;
-    match_state: string;
-  }[];
-  matches: {
-    match_id: number | string | null;
-    map_name: string;
-    started_ms: number;
-    ended_ms: number;
-    events_by_kind: Record<"elim" | "knock" | "assist" | "death", number>;
-    hud_counter_elims: number | null;
-    hud_counter_damage: number | null;
-    track_points_count: number;
-    rings_count: number;
-    summary_stats: NonNullable<Row["stats"]>;
-    ocr_samples: string[];
-  }[];
-};
-async function previewSimulation(): Promise<SimulationReport> {
-  const demo = await review("demo-0");
-  const count = (kind: string) =>
-    demo.combat_events.filter((e) => e.kind === kind).length;
-  return {
-    elapsed_ms: 82900,
-    speedup_factor: 15.2,
-    frames_processed: 5040,
-    video_duration_ms: 1260000,
-    transitions: [
-      { timestamp_ms: 0, scene_kind: "in_match_hud", match_state: "InMatch" },
-      {
-        timestamp_ms: 1250000,
-        scene_kind: "summary",
-        match_state: "TentativeEnd",
-      },
-      { timestamp_ms: 1260000, scene_kind: "eof", match_state: "Idle" },
-    ],
-    matches: [
-      {
-        match_id: demo.game.id,
-        map_name: demo.game.map_name,
-        started_ms: 0,
-        ended_ms: 1260000,
-        events_by_kind: {
-          elim: count("elim") + count("kill"),
-          knock: count("knock"),
-          assist: count("assist"),
-          death: count("death"),
-        },
-        hud_counter_elims: 4,
-        hud_counter_damage: 2318,
-        track_points_count: demo.track_points.length,
-        rings_count: demo.ring_zones.length,
-        summary_stats: {
-          ...demo.stats!,
-          rank_tier: "Platinum II",
-          rank_points: 12450,
-        },
-        ocr_samples: [
-          "#1 · KILLS 4 · ASSISTS 2",
-          "伤害 2318 · 存活时间 21:00",
-          "Platinum II +168 RP",
-        ],
-      },
-    ],
-  };
-}
-function Diagnostics({
-  report: r,
-  open,
-}: {
-  report: SimulationReport;
-  open: (id: string) => void;
-}) {
-  return (
-    <Collapse
-      defaultActiveKey={["report"]}
-      items={[
-        {
-          key: "report",
-          label: (
-            <>
-              <Tag color="green">{r.speedup_factor.toFixed(1)}x</Tag>
-              {desktop ? "回放诊断" : "模拟预览"} · 耗时{" "}
-              {(r.elapsed_ms / 1000).toFixed(1)}s · 切局 {r.matches.length} 段
-            </>
-          ),
-          children: (
-            <Space direction="vertical" style={{ width: "100%" }}>
-              {!r.matches.length && <Empty description="未检测到对局" />}
-              {r.matches.map((m, i) => {
-                const e = m.events_by_kind,
-                  s = m.summary_stats;
-                return (
-                  <Card
-                    size="small"
-                    key={i}
-                    title={`第 ${i + 1} 局 · ${m.map_name}`}
-                    extra={clock(m.started_ms) + " – " + clock(m.ended_ms)}
-                  >
-                    <Space direction="vertical" style={{ width: "100%" }}>
-                      <div>
-                        击杀 {e.elim} · 击倒 {e.knock} · 助攻 {e.assist} · 阵亡{" "}
-                        {e.death}
-                      </div>
-                      <div>
-                        轨迹 {m.track_points_count} 点 · 毒圈 {m.rings_count} 个
-                      </div>
-                      <div>
-                        HUD 击杀 {m.hud_counter_elims ?? "—"} · 伤害{" "}
-                        {m.hud_counter_damage ?? "—"}
-                      </div>
-                      <Typography.Text strong>
-                        结算战绩（Spatial OCR）
-                      </Typography.Text>
-                      <div>
-                        排名 {s.placement ?? "—"} · 击杀 {s.kills ?? "—"} · 助攻{" "}
-                        {s.assists ?? "—"} · 伤害 {s.damage ?? "—"}
-                      </div>
-                      <div>
-                        存活{" "}
-                        {s.survival_secs == null
-                          ? "—"
-                          : clock(s.survival_secs * 1000)}{" "}
-                        · {s.rank_tier ?? "段位未知"} · {s.rank_points ?? "—"}{" "}
-                        RP（{s.rp_delta ?? "—"}）
-                      </div>
-                      <Collapse
-                        ghost
-                        items={[
-                          {
-                            key: "raw",
-                            label: "OCR 原始识别文本行",
-                            children: (
-                              <div style={{ whiteSpace: "pre-wrap" }}>
-                                {m.ocr_samples.join("\n") || "未识别到结算文本"}
-                              </div>
-                            ),
-                          },
-                        ]}
-                      />
-                      <Button
-                        disabled={m.match_id == null}
-                        onClick={() => open(String(m.match_id))}
-                      >
-                        跳转到复盘工作台查看
-                      </Button>
-                    </Space>
-                  </Card>
-                );
-              })}
-              <Collapse
-                ghost
-                items={[
-                  {
-                    key: "scenes",
-                    label: `场景切换 · ${r.frames_processed} 帧`,
-                    children: r.transitions.map((v, i) => (
-                      <div key={i}>
-                        {clock(v.timestamp_ms)} · {v.scene_kind} ·{" "}
-                        {v.match_state}
-                      </div>
-                    )),
-                  },
-                ]}
-              />
-            </Space>
-          ),
-        },
-      ]}
-    />
-  );
-}
-function ImportView({
+export function RecordingStatusCard({
   reload,
-  refresh,
   version,
   checkUpdates,
   checkingUpdates,
 }: {
   reload: (id?: string) => void;
-  refresh: () => Promise<void>;
   version: string;
   checkUpdates: () => void;
   checkingUpdates: boolean;
 }) {
-  const [hint, setHint] = useState("");
-  const [report, setReport] = useState<SimulationReport>();
-  const [simulating, setSimulating] = useState(false);
-  async function simulate() {
-    setSimulating(true);
-    setReport(undefined);
+  const [busy, setBusy] = useState(false);
+  async function loadDemo() {
+    setBusy(true);
     try {
-      const result = desktop
-        ? await invoke<SimulationReport>("simulate_live_video", {
-            videoPath: video,
-            playerHint: hint.trim() || null,
-          })
-        : await previewSimulation();
-      setReport(result);
-      await refresh();
-    } catch (e) {
-      fail(e);
-    } finally {
-      setSimulating(false);
-    }
-  }
-
-  const [busy, set] = useState(false);
-  const [video, setVideo] = useState("");
-  async function run(values?: Record<string, unknown>) {
-    set(true);
-    try {
-      const overrides = Object.fromEntries(
-        Object.entries(values ?? {}).filter(([, v]) =>
-          typeof v === "string" ? v.trim() : v != null,
-        ),
-      );
-      const id = desktop
-        ? values
-          ? await invoke<string>("analyze_match_auto", {
-              videoPath: video,
-              playerHint: hint.trim() || null,
-              ...(Object.keys(overrides).length ? { overrides } : {}),
-            })
-          : await invoke<string>("seed_demo_data")
-        : undefined;
+      const id = desktop ? await invoke<string>("seed_demo_data") : undefined;
       reload(id);
     } catch (e) {
       fail(e);
     } finally {
-      set(false);
+      setBusy(false);
     }
   }
   return (
-    <div className="split">
-      <Card title="导入历史旧录像（可选）">
-        <Form
-          layout="vertical"
-          disabled={!desktop || busy || simulating}
-          onFinish={run}
-        >
-          <Space direction="vertical" size="middle" style={{ width: "100%" }}>
-            <Space.Compact block>
-              <Input
-                readOnly
-                placeholder="尚未选择视频"
-                value={video}
-                title={video}
-              />
-              <Button
-                onClick={() =>
-                  invoke<string | null>("pick_video_file")
-                    .then((path) => {
-                      if (path) {
-                        setVideo(path);
-                        setReport(undefined);
-                      }
-                    })
-                    .catch(fail)
-                }
-              >
-                选择 MP4 视频
-              </Button>
-            </Space.Compact>
-            <Input
-              size="small"
-              disabled={busy || simulating}
-              placeholder="本机玩家名（可选，辅助锁定个人战绩卡）"
-              value={hint}
-              onChange={(e) => setHint(e.target.value)}
-            />
-            <Space wrap>
-              <Button
-                type="primary"
-                disabled={!desktop || !video || busy || simulating}
-                htmlType="submit"
-                loading={busy}
-              >
-                一键全自动分析
-              </Button>
-              <Button
-                type="primary"
-                disabled={busy || simulating || (desktop && !video)}
-                loading={simulating}
-                onClick={simulate}
-              >
-                用旧录像模拟实时引擎测试（倍速回放）
-              </Button>
-            </Space>
-            {report && <Diagnostics report={report} open={reload} />}
-            <Collapse
-              items={[
-                {
-                  key: "advanced",
-                  label: "高级自定义覆盖（一般无需填写）",
-                  children: (
-                    <>
-                      {Object.entries({
-                        pack_path: "自定义地图包 JSON",
-                        map_image: "参考底图",
-                        map_name: "地图名称",
-                        legend: "传奇",
-                        summary: "结算截图",
-                      }).map(([name, label]) => (
-                        <Form.Item key={name} name={name} label={label}>
-                          <Input allowClear />
-                        </Form.Item>
-                      ))}
-                      <Form.Item name="fps" label="采样帧率">
-                        <InputNumber min={4} max={60} placeholder="4" />
-                      </Form.Item>
-                    </>
-                  ),
-                },
-              ]}
-            />
-          </Space>
-        </Form>
-      </Card>
-      <Card title="运行状态">
-        <Space direction="vertical" size="large">
-          <Tag color="cyan">
-            {!desktop
-              ? "浏览器 · 内存演示"
-              : navigator.platform.includes("Win")
-                ? "Windows · 本地录制"
-                : "macOS · 离线复盘"}
-          </Tag>
-          <Alert
-            showIcon
-            icon={<ShieldCheck />}
-            type="success"
-            message="零注入 · 本地分析"
-            description="录屏和复盘数据保存在本机，不读取游戏内存，不向游戏注入代码或叠加层。"
-          />
-          <Space wrap>
-            <Tag>当前版本 v{version}</Tag>
-            <Button loading={checkingUpdates} onClick={checkUpdates}>
-              检查更新
-            </Button>
-          </Space>
-          <Button disabled={busy} onClick={() => run()}>
-            载入演示数据
+    <Card className="recording-status-card" title="运行状态">
+      <Space direction="vertical" size="large">
+        <Tag color="cyan">
+          {!desktop
+            ? "浏览器 · 内存演示"
+            : navigator.platform.includes("Win")
+              ? "Windows · 本地录制"
+              : "macOS · 离线复盘"}
+        </Tag>
+        <Alert
+          showIcon
+          icon={<ShieldCheck />}
+          type="success"
+          message="零注入 · 本地分析"
+          description="录屏和复盘数据保存在本机，不读取游戏内存，不向游戏注入代码或叠加层。"
+        />
+        <Space wrap>
+          <Tag>当前版本 v{version}</Tag>
+          <Button loading={checkingUpdates} onClick={checkUpdates}>
+            检查更新
           </Button>
-          四场排位对局，含移动轨迹、缩圈和战斗事件。重复载入会刷新演示对局。
         </Space>
-      </Card>
-    </div>
+        <Button loading={busy} onClick={() => void loadDemo()}>
+          载入演示数据
+        </Button>
+        <Typography.Text type="secondary">
+          四场排位对局，含移动轨迹、缩圈和战斗事件。重复载入会刷新演示对局。
+        </Typography.Text>
+      </Space>
+    </Card>
   );
 }
 export function AccountManager({
@@ -1919,13 +1615,11 @@ function App() {
           mode="inline"
           selectedKeys={[page]}
           onClick={(e) => go(e.key)}
-          items={[Activity, Target, FolderInput, SettingsIcon].map(
-            (Icon, i) => ({
-              key: String(i),
-              icon: <Icon size={18} />,
-              label: pages[i],
-            }),
-          )}
+          items={[Activity, Target, Monitor, SettingsIcon].map((Icon, i) => ({
+            key: String(i),
+            icon: <Icon size={18} />,
+            label: pages[i],
+          }))}
         />
         <div className="sidebar-footer">
           {updater.state.update && (
@@ -2029,16 +1723,12 @@ function App() {
           configure={configure}
         />
         {page === "2" ? (
-          <>
-            <BatchImportCard refreshAll={async () => refresh()} />
-            <ImportView
-              reload={reload}
-              refresh={async () => refresh()}
-              version={updater.state.currentVersion}
-              checkUpdates={() => openUpdates(true)}
-              checkingUpdates={updater.state.phase === "checking"}
-            />
-          </>
+          <RecordingStatusCard
+            reload={reload}
+            version={updater.state.currentVersion}
+            checkUpdates={() => openUpdates(true)}
+            checkingUpdates={updater.state.phase === "checking"}
+          />
         ) : page === "3" ? (
           <SettingsPage
             settings={settings}
@@ -2053,7 +1743,7 @@ function App() {
         ) : !rows.length ? (
           <Empty description="当前账号暂无对局">
             <Button type="primary" onClick={() => go("2")}>
-              导入或载入演示数据
+              前往录制与监控
             </Button>
           </Empty>
         ) : page === "0" ? (

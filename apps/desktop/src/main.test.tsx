@@ -3,10 +3,29 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
   MapBackdrop,
   Overview,
+  RecordingStatusCard,
   TacticalViewSwitcher,
+  pages,
   tacticalViewReducer,
 } from "./main";
 import { sample } from "./data";
+
+test("recording page keeps status without historical video import controls", () => {
+  expect(pages[2]).toBe("录制与监控");
+  const markup = renderToStaticMarkup(
+    <RecordingStatusCard
+      reload={() => {}}
+      version="0.4.1"
+      checkUpdates={() => {}}
+      checkingUpdates={false}
+    />,
+  );
+  expect(markup).toContain("运行状态");
+  expect(markup).toContain("载入演示数据");
+  expect(markup).not.toContain("导入历史旧录像");
+  expect(markup).not.toContain("批量重建账号基础数据");
+  expect(markup).not.toContain("模拟实时引擎");
+});
 
 test("map data URL stays below transparent review and heatmap overlays", () => {
   const mapDataUrl = "data:image/jpeg;base64,/9j/4AAQSkZJRg==";

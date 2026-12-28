@@ -5,6 +5,7 @@ import {
   Alert,
   Button,
   Card,
+  Popover,
   Select,
   Space,
   Switch,
@@ -82,7 +83,6 @@ export default function HwapexSyncCard({
   const [status, setStatus] = useState<HwapexStatus>(loggedOut);
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState("");
-  const [selected, setSelected] = useState<Record<string, string>>({});
 
   const refresh = useCallback(async () => {
     if (!desktop) return;
@@ -218,13 +218,13 @@ export default function HwapexSyncCard({
           <div className="hwapex-bindings">
             <div className="hwapex-bindings-heading">
               <div>
-                <Typography.Text strong>账号绑定</Typography.Text>
+                <Typography.Text strong>选择要同步的账号</Typography.Text>
                 <Typography.Text
                   type="secondary"
                   className="settings-description"
                 >
-                  本地 Apex
-                  账号分别对应一个云端账号；只同步已开启账号的实时排位记录。
+                  开启后会自动匹配或创建同名游戏
+                  ID；关闭仅停止同步，不会删除网站数据。
                 </Typography.Text>
               </div>
               <Tag>
@@ -235,7 +235,7 @@ export default function HwapexSyncCard({
             {accounts.filter((account) => account.account_name).length ===
               0 && (
               <Typography.Text type="secondary">
-                完成对局并识别账号后，可在这里绑定云端账号。
+                完成对局并识别账号后，可在这里开启段位同步。
               </Typography.Text>
             )}
             {accounts
@@ -243,95 +243,108 @@ export default function HwapexSyncCard({
               .map((account) => {
                 const name = account.account_name;
                 const binding = bindingFor(name);
+                const remoteOptions = status.accounts
+                  .filter((remote) => remote.account_name !== name)
+                  .map((remote) => ({
+                    value: remote.id,
+                    label: `${remote.account_name} · ${remote.platform}`,
+                  }));
                 return (
                   <div className="hwapex-account-row" key={name}>
                     <div className="hwapex-account-identity">
                       <strong>{name}</strong>
                       <span>
                         {binding
-                          ? `云端 · ${binding.remote_account_name}`
-                          : `${account.match_count} 场本地对局 · 尚未绑定`}
+                          ? `已关联 · ${binding.remote_account_name}`
+                          : `${account.match_count} 场本地对局 · 开启后自动匹配或创建`}
                       </span>
                     </div>
-                    {binding ? (
-                      <div className="hwapex-account-controls">
-                        <label>
-                          <Switch
-                            size="small"
-                            aria-label={`自动同步段位与 RP · ${name}`}
-                            checked={binding.sync_rank}
-                            disabled={busy === "hwapex_update_binding"}
-                            onChange={(syncRank) =>
+                    <div className="hwapex-account-controls">
+                      <label className="hwapex-primary-sync">
+                        <Switch
+                          size="small"
+                          aria-label={`同步段位到 HWAPEX · ${name}`}
+                          checked={binding?.sync_rank ?? false}
+                          disabled={
+                            busy === "hwapex_bind_account" ||
+                            busy === "hwapex_update_binding"
+                          }
+                          onChange={(syncRank) => {
+                            if (binding) {
                               void run("hwapex_update_binding", {
                                 localAccountName: name,
                                 syncRank,
-                              })
-                            }
-                          />
-                          <span>自动同步段位与 RP</span>
-                        </label>
-                        <label>
-                          <Switch
-                            size="small"
-                            aria-label={`设为主号 · ${name}`}
-                            checked={binding.is_primary}
-                            disabled={busy === "hwapex_update_binding"}
-                            onChange={(isPrimary) =>
-                              void run("hwapex_update_binding", {
+                              });
+                            } else if (syncRank) {
+                              void run("hwapex_bind_account", {
                                 localAccountName: name,
-                                isPrimary,
-                              })
+                                remoteAccountId: null,
+                              });
                             }
-                          />
-                          <span>设为主号</span>
-                        </label>
-                        <label>
-                          <Switch
-                            size="small"
-                            aria-label={`在客户端排位榜展示 · ${name}`}
-                            checked={binding.is_published}
-                            disabled={busy === "hwapex_update_binding"}
-                            onChange={(isPublished) =>
-                              void run("hwapex_update_binding", {
-                                localAccountName: name,
-                                isPublished,
-                              })
-                            }
-                          />
-                          <span>在客户端排位榜展示</span>
-                        </label>
-                      </div>
-                    ) : (
-                      <Space.Compact className="hwapex-bind-create">
-                        <Select
-                          aria-label={`选择云端账号 · ${name}`}
-                          placeholder="选择已有云端账号（可选）"
-                          allowClear
-                          value={selected[name]}
-                          options={status.accounts.map((remote) => ({
-                            value: remote.id,
-                            label: `${remote.account_name} · ${remote.platform}`,
-                          }))}
-                          onChange={(value) =>
-                            setSelected((current) => ({
-                              ...current,
-                              [name]: value,
-                            }))
-                          }
+                          }}
                         />
-                        <Button
-                          loading={busy === "hwapex_bind_account"}
-                          onClick={() =>
-                            void run("hwapex_bind_account", {
-                              localAccountName: name,
-                              remoteAccountId: selected[name] ?? null,
-                            })
+                        <span>同步段位到 HWAPEX</span>
+                      </label>
+                      {binding?.sync_rank && (
+                        <>
+                          <label>
+                            <Switch
+                              size="small"
+                              aria-label={`设为主号 · ${name}`}
+                              checked={binding.is_primary}
+                              disabled={busy === "hwapex_update_binding"}
+                              onChange={(isPrimary) =>
+                                void run("hwapex_update_binding", {
+                                  localAccountName: name,
+                                  isPrimary,
+                                })
+                              }
+                            />
+                            <span>设为主号</span>
+                          </label>
+                          <label>
+                            <Switch
+                              size="small"
+                              aria-label={`在排位榜公开 · ${name}`}
+                              checked={binding.is_published}
+                              disabled={busy === "hwapex_update_binding"}
+                              onChange={(isPublished) =>
+                                void run("hwapex_update_binding", {
+                                  localAccountName: name,
+                                  isPublished,
+                                  ...(isPublished ? { isPrimary: true } : {}),
+                                })
+                              }
+                            />
+                            <span>在排位榜公开</span>
+                          </label>
+                        </>
+                      )}
+                      {remoteOptions.length > 0 && (
+                        <Popover
+                          trigger="click"
+                          placement="bottomRight"
+                          content={
+                            <Select
+                              aria-label={`选择已有游戏 ID · ${name}`}
+                              placeholder="选择已有游戏 ID"
+                              style={{ width: 240 }}
+                              options={remoteOptions}
+                              onChange={(remoteAccountId) =>
+                                void run("hwapex_bind_account", {
+                                  localAccountName: name,
+                                  remoteAccountId,
+                                })
+                              }
+                            />
                           }
                         >
-                          绑定/创建云端账号
-                        </Button>
-                      </Space.Compact>
-                    )}
+                          <Button type="text" size="small">
+                            关联到已有游戏 ID
+                          </Button>
+                        </Popover>
+                      )}
+                    </div>
                   </div>
                 );
               })}

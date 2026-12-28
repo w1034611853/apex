@@ -156,7 +156,10 @@ pub(crate) enum AccountNameSource {
 
 pub(crate) fn account_name_score(name: &str, source: AccountNameSource) -> Option<u8> {
     let name = name.trim();
-    if name.is_empty() || name.chars().any(char::is_control) {
+    if name.is_empty()
+        || name.chars().any(char::is_control)
+        || legend::is_anonymous_account_name(name)
+    {
         return None;
     }
     let ascii = name.chars().filter(|c| c.is_ascii_alphanumeric()).count();
@@ -2389,6 +2392,33 @@ fn account_name_hygiene_rejects_mixed_script_ocr_and_prefers_clean_summary() {
         ),
         Some(("MisakaMikoto6606".into(), summary.unwrap()))
     );
+}
+
+#[test]
+fn account_name_hygiene_rejects_streamer_mode_placeholders() {
+    for placeholder in ["变幻4010", "变幻8刀3", "变幻945J", "Alter4010"] {
+        assert_eq!(
+            account_name_score(placeholder, AccountNameSource::LegendSelect),
+            None,
+            "{placeholder}"
+        );
+        assert_eq!(
+            select_account_name(None, Some((placeholder, AccountNameSource::Summary))),
+            None,
+            "{placeholder}"
+        );
+    }
+    for real_name in [
+        "MisakaMikoto6606",
+        "MisakaMikoto008",
+        "xgboost",
+        "星大派大星ovo",
+    ] {
+        assert!(
+            account_name_score(real_name, AccountNameSource::LegendSelect).is_some(),
+            "{real_name}"
+        );
+    }
 }
 
 #[test]

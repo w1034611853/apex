@@ -159,22 +159,29 @@ test("logged-out card starts and cancels browser login", async () => {
   expect(invoke).toHaveBeenCalledWith("hwapex_login_cancel", undefined);
 });
 
-test("logged-in card binds accounts, syncs, toggles rank sync, and logs out", async () => {
+test("one switch automatically binds an account and cleanly disables sync", async () => {
   await render(loggedIn);
   expect(container.textContent).toContain("御坂美琴");
   expect(container.textContent).toContain("3场排位记录");
-  expect(container.textContent).toContain("云端 · MisakaMikoto008");
+  expect(container.textContent).toContain("已关联 · MisakaMikoto008");
+  expect(container.textContent).not.toContain("选择已有云端账号");
+  expect(container.textContent).not.toContain("绑定/创建云端账号");
 
-  await click(button("绑定/创建云端账号"));
+  await click(
+    container.querySelector(
+      '[aria-label="同步段位到 HWAPEX · MisakaMikoto6606"]',
+    )!,
+  );
   expect(invoke).toHaveBeenCalledWith("hwapex_bind_account", {
     localAccountName: "MisakaMikoto6606",
     remoteAccountId: null,
   });
 
-  const syncToggle = container.querySelector(
-    '[aria-label="自动同步段位与 RP · MisakaMikoto008"]',
-  )!;
-  await click(syncToggle);
+  await click(
+    container.querySelector(
+      '[aria-label="同步段位到 HWAPEX · MisakaMikoto008"]',
+    )!,
+  );
   expect(invoke).toHaveBeenCalledWith("hwapex_update_binding", {
     localAccountName: "MisakaMikoto008",
     syncRank: false,
@@ -184,4 +191,48 @@ test("logged-in card binds accounts, syncs, toggles rank sync, and logs out", as
   expect(invoke).toHaveBeenCalledWith("hwapex_sync_now", undefined);
   await click(button("退出登录"));
   expect(invoke).toHaveBeenCalledWith("hwapex_logout", undefined);
+});
+
+test("publishing an enabled account also makes it primary", async () => {
+  const unpublished: HwapexStatus = {
+    ...loggedIn,
+    bindings: loggedIn.bindings.map((binding) => ({
+      ...binding,
+      is_primary: false,
+      is_published: false,
+    })),
+  };
+  await render(unpublished);
+
+  await click(
+    container.querySelector('[aria-label="在排位榜公开 · MisakaMikoto008"]')!,
+  );
+  expect(invoke).toHaveBeenCalledWith("hwapex_update_binding", {
+    localAccountName: "MisakaMikoto008",
+    isPublished: true,
+    isPrimary: true,
+  });
+});
+
+test("disabled sync hides primary and publishing controls without unbinding", async () => {
+  const disabled: HwapexStatus = {
+    ...loggedIn,
+    bindings: loggedIn.bindings.map((binding) => ({
+      ...binding,
+      sync_rank: false,
+    })),
+  };
+  await render(disabled);
+
+  expect(
+    container.querySelector(
+      '[aria-label="同步段位到 HWAPEX · MisakaMikoto008"]',
+    ),
+  ).not.toBeNull();
+  expect(
+    container.querySelector('[aria-label="设为主号 · MisakaMikoto008"]'),
+  ).toBeNull();
+  expect(
+    container.querySelector('[aria-label="在排位榜公开 · MisakaMikoto008"]'),
+  ).toBeNull();
 });

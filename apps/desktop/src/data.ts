@@ -49,22 +49,6 @@ export type Review = Pick<Row, "game" | "stats"> &
     combat_events: Hit[];
   };
 export type Heat = Point & { kind: string; count: number };
-export type BatchImportStatus = {
-  running: boolean;
-  cancelled: boolean;
-  folder_path: string;
-  total_files: number;
-  processed_files: number;
-  imported_matches: number;
-  skipped_files: number;
-  failed_files: number;
-  current_file: string | null;
-  last_error: string | null;
-  finished: boolean;
-  active_workers: number;
-  hardware_accel: boolean;
-  effective_concurrency: number;
-};
 export type AccountSummary = {
   account_name: string;
   match_count: number;

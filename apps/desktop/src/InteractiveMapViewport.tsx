@@ -2,7 +2,6 @@ import { Button } from "antd";
 import {
   PointerEvent as ReactPointerEvent,
   ReactNode,
-  WheelEvent as ReactWheelEvent,
   useEffect,
   useRef,
   useState,
@@ -76,6 +75,30 @@ export default function InteractiveMapViewport({
       size: { width: rect?.width ?? 0, height: rect?.height ?? 0 },
     };
   };
+  useEffect(() => {
+    const element = viewport.current;
+    if (!element) return;
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const { rect, size } = geometry();
+      if (!rect) return;
+      const anchor = {
+        x: event.clientX - rect.left,
+        y: event.clientY - rect.top,
+      };
+      setTransform((current) =>
+        zoomMapAt(
+          current,
+          current.scale * Math.exp(-event.deltaY * 0.0015),
+          anchor,
+          size,
+        ),
+      );
+    };
+    element.addEventListener("wheel", onWheel, { passive: false });
+    return () => element.removeEventListener("wheel", onWheel);
+  }, []);
   const zoomBy = (factor: number) => {
     const { size } = geometry();
     setTransform((current) =>
@@ -83,23 +106,6 @@ export default function InteractiveMapViewport({
         current,
         current.scale * factor,
         { x: size.width / 2, y: size.height / 2 },
-        size,
-      ),
-    );
-  };
-  const onWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    const { rect, size } = geometry();
-    if (!rect) return;
-    const anchor = {
-      x: event.clientX - rect.left,
-      y: event.clientY - rect.top,
-    };
-    setTransform((current) =>
-      zoomMapAt(
-        current,
-        current.scale * Math.exp(-event.deltaY * 0.0015),
-        anchor,
         size,
       ),
     );
@@ -126,7 +132,6 @@ export default function InteractiveMapViewport({
       <div
         ref={viewport}
         className={`interactive-map-viewport${transform.scale > 1 ? " is-zoomed" : ""}`}
-        onWheel={onWheel}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={stopDragging}
@@ -143,6 +148,7 @@ export default function InteractiveMapViewport({
         </div>
       </div>
       <div className="interactive-map-toolbar" aria-label="地图缩放控件">
+        <span className="interactive-map-hint">滚轮缩放 · 拖拽平移</span>
         <Button
           size="small"
           aria-label="放大"

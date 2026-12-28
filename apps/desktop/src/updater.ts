@@ -4,7 +4,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { check, Update } from "@tauri-apps/plugin-updater";
 import { desktop } from "./data";
 
-export const FALLBACK_VERSION = "0.4.0";
+export const FALLBACK_VERSION = "0.4.1";
 export const RELEASES_URL =
   "https://github.com/w1034611853/apex/releases/latest";
 export const RECORDING_WARNING = "当前正在录制对局，建议等本局结束后再重启更新";

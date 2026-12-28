@@ -11,6 +11,28 @@ struct Reference {
 }
 include!("legend_features.rs");
 
+pub fn is_anonymous_account_name(name: &str) -> bool {
+    let name = name.trim();
+    ROSTER.iter().any(|legend| {
+        if let Some(suffix) = name.strip_prefix(legend.zh) {
+            let length = suffix.chars().count();
+            return (3..=6).contains(&length)
+                && suffix.chars().any(|c| c.is_ascii_digit())
+                && suffix.chars().all(char::is_alphanumeric);
+        }
+        let english = legend.en.replace(' ', "");
+        let Some(prefix) = name.get(..english.len()) else {
+            return false;
+        };
+        let Some(suffix) = name.get(english.len()..) else {
+            return false;
+        };
+        prefix.eq_ignore_ascii_case(&english)
+            && suffix.len() == 4
+            && suffix.chars().all(|c| c.is_ascii_digit())
+    })
+}
+
 #[derive(Clone, Copy)]
 enum Anchor {
     Portrait,
@@ -510,6 +532,39 @@ mod tests {
             }
         }
         img
+    }
+
+    #[test]
+    fn anonymous_mode_names_cover_the_full_roster_without_blocking_real_names() {
+        for placeholder in [
+            "变幻4010",
+            "变幻8刀3",
+            "变幻945J",
+            "动力小子1234",
+            "Alter4010",
+            "Octane1234",
+            "Pathfinder8821",
+            "madmaggie4010",
+        ] {
+            assert!(is_anonymous_account_name(placeholder), "{placeholder}");
+        }
+        for legend in &ROSTER {
+            assert!(is_anonymous_account_name(&format!("{}1234", legend.zh)));
+            assert!(is_anonymous_account_name(&format!(
+                "{}1234",
+                legend.en.replace(' ', "")
+            )));
+        }
+        for real_name in [
+            "MisakaMikoto6606",
+            "MisakaMikoto008",
+            "xgboost",
+            "星大派大星ovo",
+            "Alter123",
+            "Alter12345",
+        ] {
+            assert!(!is_anonymous_account_name(real_name), "{real_name}");
+        }
     }
 
     #[test]
