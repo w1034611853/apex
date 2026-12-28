@@ -92,6 +92,7 @@ import {
   readAutoStartWatch,
   readMinimizeToTray,
   refreshSequence,
+  saveRecordingPreferences,
   onboardingDecision,
 } from "./settings";
 import { useVersionGesture } from "./versionGesture";
@@ -856,6 +857,7 @@ function RecorderPanel({
   visible,
   refresh,
   onRecordingChange,
+  onActiveChange,
   settings,
   loaded,
   save,
@@ -864,6 +866,7 @@ function RecorderPanel({
   visible: boolean;
   refresh: (id?: string, savedAccount?: string) => void;
   onRecordingChange: (recording: boolean) => void;
+  onActiveChange: (active: boolean) => void;
   settings: Preferences;
   loaded: boolean;
   save: (next: Preferences) => void;
@@ -891,7 +894,8 @@ function RecorderPanel({
       s.analysis === "分析中";
   useEffect(() => {
     onRecordingChange(recording);
-  }, [recording, onRecordingChange]);
+    onActiveChange(active);
+  }, [recording, active, onActiveChange, onRecordingChange]);
   useEffect(() => {
     if (!desktop) return;
     let live = true;
@@ -1165,7 +1169,7 @@ function RecorderPanel({
                 checked={settings.microphone ?? false}
                 onChange={(microphone) => save({ ...settings, microphone })}
               />
-              混入麦克风（本次会话）
+              混入麦克风（保存为默认设置，重启后仍生效）
             </Space>
           )}
           <Space>
@@ -1431,6 +1435,8 @@ function App() {
     [updateOpen, setUpdateOpen] = useState(false),
     [activationOpen, setActivationOpen] = useState(false),
     [recording, setRecording] = useState(false),
+    [recorderActive, setRecorderActive] = useState(false),
+    [savingPreferences, setSavingPreferences] = useState(false),
     [revision, setRevision] = useState(0),
     [id, choose] = useState(""),
     [r, show] = useState<Review>(),
@@ -1477,18 +1483,38 @@ function App() {
       setAccount(next);
     }
   }
-  function savePreferences(next: Preferences) {
-    configure(next);
-    if (desktop)
-      invoke("save_recording_preferences", {
-        outputDir: next.output_dir,
-        autoAnalyze: next.auto_analyze,
-        microphone: next.microphone ?? false,
-        aspectMode: next.aspect_mode,
-      }).catch(fail);
+  async function savePreferences(next: Preferences) {
+    if (recorderActive || savingPreferences) return;
+    setSavingPreferences(true);
+    try {
+      if (desktop) await saveRecordingPreferences(next);
+      // Commit the recording fields only after the backend confirms the write.
+      configure((current) => ({
+        ...current,
+        output_dir: next.output_dir,
+        auto_analyze: next.auto_analyze,
+        microphone: next.microphone,
+        aspect_mode: next.aspect_mode,
+      }));
+    } catch (error) {
+      fail(error);
+      // The directory input can already contain an unsaved edit.
+      if (desktop) {
+        try {
+          configure(await invoke<Preferences>("get_preferences"));
+        } catch (readError) {
+          markPreferencesLoaded(false);
+          setPreferenceError(true);
+          fail(readError);
+        }
+      }
+    } finally {
+      setSavingPreferences(false);
+    }
   }
   function loadPreferences() {
     setPreferenceError(false);
+    markPreferencesLoaded(false);
     invoke<Preferences>("get_preferences")
       .then((value) => {
         configure(value);
@@ -1748,7 +1774,9 @@ function App() {
         )}
         <OnboardingModal
           open={onboardingOpen}
+          recorderActive={recorderActive}
           settings={settings}
+          onReload={configure}
           onSaved={(next) => {
             configure(next);
             setSettingsRevision((n) => n + 1);
@@ -1776,8 +1804,9 @@ function App() {
             void refresh(ready, false, savedAccount)
           }
           onRecordingChange={setRecording}
+          onActiveChange={setRecorderActive}
           settings={settings}
-          loaded={preferencesLoaded}
+          loaded={preferencesLoaded && !savingPreferences}
           save={savePreferences}
           configure={configure}
         />
@@ -1791,8 +1820,9 @@ function App() {
         ) : page === "3" ? (
           <SettingsPage
             key={settingsRevision}
+            recorderActive={recorderActive}
             settings={settings}
-            loaded={preferencesLoaded}
+            loaded={preferencesLoaded && !savingPreferences}
             save={savePreferences}
             configure={configure}
             version={updater.state.currentVersion}

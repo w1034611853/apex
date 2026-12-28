@@ -184,6 +184,10 @@ pub fn save_recording_preferences(
     microphone: bool,
     aspect_mode: apex_vision::geometry::AspectMode,
 ) -> Result<()> {
+    // The tray may start monitoring between the last UI poll and this command.
+    if app.state::<RecorderController>().status_snapshot().state != "idle" {
+        return Err("录制配置已锁定，请先停止监控再修改。".into());
+    }
     app.state::<Settings>().update(|p| {
         p.output_dir = output_dir;
         p.auto_analyze = auto_analyze;
