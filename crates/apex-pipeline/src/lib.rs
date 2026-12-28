@@ -1,6 +1,7 @@
 //! Analyze one pre-trimmed match. Directory frames are lexically ordered at a fixed cadence.
 pub mod align;
 mod auto;
+pub mod heatmap;
 mod media_path;
 pub use media_path::strip_windows_verbatim_prefix;
 #[cfg(windows)]

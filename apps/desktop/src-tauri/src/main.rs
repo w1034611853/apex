@@ -178,7 +178,7 @@ fn get_heatmap(
                 .as_ref()
                 .is_none_or(|k| k == "all" || k == &p.kind || (k == "elim" && p.kind == "kill"))
         });
-        Ok(pts)
+        Ok(apex_pipeline::heatmap::filter_heatmap_points(&map_name, pts))
     })
 }
 #[tauri::command]

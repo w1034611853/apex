@@ -713,9 +713,12 @@ impl Store {
                 "SELECT p.map_x,p.map_y,1 FROM track_points p
                  JOIN matches m ON m.id=p.match_id
                  WHERE m.map_name=?1 AND (?2 IS NULL OR TRIM(COALESCE(m.account_name,''))=?2)
-                 AND p.actor='self' AND p.timestamp_ms=(
+                 AND p.actor='self' AND p.confidence>=0.25
+                 AND p.map_x>=40 AND p.map_x<=960 AND p.map_y>=40 AND p.map_y<=960
+                 AND p.timestamp_ms=(
                      SELECT min(q.timestamp_ms) FROM track_points q
-                     WHERE q.match_id=p.match_id AND q.actor='self'
+                     WHERE q.match_id=p.match_id AND q.actor='self' AND q.confidence>=0.25
+                     AND q.map_x>=40 AND q.map_x<=960 AND q.map_y>=40 AND q.map_y<=960
                  )",
             )?
             .query_map(params![map_name, account_name.map(str::trim)], |r| {
@@ -745,7 +748,8 @@ impl Store {
                 "SELECT kind,map_x,map_y,count(*) FROM combat_events e
                  JOIN matches m ON m.id=e.match_id
                  WHERE m.map_name=?1 AND (?2 IS NULL OR TRIM(COALESCE(m.account_name,''))=?2)
-                 AND counted=1 AND map_x IS NOT NULL
+                 AND counted=1 AND map_x IS NOT NULL AND confidence>=0.25
+                 AND map_x>=40 AND map_x<=960 AND map_y>=40 AND map_y<=960
                  GROUP BY kind,map_x,map_y ORDER BY kind,map_x,map_y",
             )?
             .query_map(params![map_name, account_name.map(str::trim)], |r| {

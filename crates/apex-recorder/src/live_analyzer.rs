@@ -1714,16 +1714,26 @@ impl LiveMatchAnalyzer {
                 }
                 let boxes = ocr.recognize_boxes(img).unwrap_or_default();
                 let kind = summary_ocr::classify_ocr_screen(&boxes);
-                if matches!(kind, summary_ocr::OcrScreenKind::Summary)
-                    && let Some(previous) = hint.as_deref()
-                    && let Some(name) = summary_ocr::summary_player_name(&boxes, previous)
-                {
-                    if name != previous {
-                        hint = Some(name.clone());
+                if matches!(kind, summary_ocr::OcrScreenKind::Summary) {
+                    let name = hint
+                        .as_deref()
+                        .and_then(|previous| summary_ocr::summary_player_name(&boxes, previous))
+                        .or_else(|| {
+                            hint.is_none()
+                                .then(|| {
+                                    summary_ocr::summary_local_player_name(&boxes)
+                                        .or_else(|| summary_ocr::death_recap_player_name(&boxes))
+                                })
+                                .flatten()
+                        });
+                    if let Some(name) = name {
+                        if hint.as_deref() != Some(name.as_str()) {
+                            hint = Some(name.clone());
+                        }
+                        let mut snap = data.lock().unwrap();
+                        snap.named_player = true;
+                        snap.player_name = Some(name);
                     }
-                    let mut snap = data.lock().unwrap();
-                    snap.named_player = true;
-                    snap.player_name = Some(name);
                 }
                 let recognized = matches!(
                     &kind,

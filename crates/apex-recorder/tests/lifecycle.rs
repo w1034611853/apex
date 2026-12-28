@@ -60,7 +60,7 @@ fn lifecycle() -> Result<()> {
     let review = apex_store::Store::open(d.path().join("games.db"))?
         .review("apex-100000")?
         .unwrap();
-    assert_eq!(review.game.ended_at, Some(102000));
+    assert_eq!(review.game.ended_at, Some(103000));
     assert_eq!(review.game.video_path.as_deref(), job.path.to_str());
     Ok(())
 }
@@ -68,7 +68,7 @@ fn lifecycle() -> Result<()> {
 fn split_and_defer() -> Result<()> {
     let (_d, mut s, rx) = fixture()?;
     s.feed(0, &SceneFrame::new("in_match_hud"), None)?;
-    let first = s.feed(12000, &SceneFrame::new("pre_match"), None)?.unwrap();
+    let first = s.feed(12000, &SceneFrame::legend_select(), None)?.unwrap();
     assert_eq!(rx.recv()?, Status::Queued);
     s.feed(13000, &SceneFrame::new("in_match_hud"), None)?;
     assert_eq!(s.state(), State::InMatch);

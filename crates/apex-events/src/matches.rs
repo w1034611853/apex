@@ -1,5 +1,5 @@
 use crate::scene::SceneFrame;
-use anyhow::{Result, bail};
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Match {
@@ -20,15 +20,14 @@ pub struct MatchTracker {
     pending: Option<f64>,
     selecting: bool,
     pre_last: Option<f64>,
-    pre_active_first: Option<f64>,
     confirm_next_opening: bool,
     end_delay: f64,
     hud_first: Option<f64>,
     lobby_first: Option<f64>,
     blank_first: Option<f64>,
     end_pending: Option<f64>,
-    end_pending_left: bool,
     recover_initial: bool,
+    hud_resume_allowed: bool,
     backdate_openings: bool,
     opening_hint: Option<f64>,
     finished: bool,
@@ -48,15 +47,14 @@ impl MatchTracker {
             pending: None,
             selecting: false,
             pre_last: None,
-            pre_active_first: None,
             confirm_next_opening: false,
-            end_delay: 3.,
+            end_delay: 2.,
             hud_first: None,
             lobby_first: None,
             blank_first: None,
             end_pending: None,
-            end_pending_left: false,
             recover_initial: true,
+            hud_resume_allowed: true,
             backdate_openings: false,
             opening_hint: None,
             finished: false,
@@ -72,7 +70,6 @@ impl MatchTracker {
     }
     pub fn confirm_next_opening(mut self) -> Self {
         self.confirm_next_opening = true;
-        self.end_delay = 8.;
         self
     }
     fn event(&mut self, kind: &str, t: f64, reason: &str) {
@@ -92,6 +89,9 @@ impl MatchTracker {
     fn end(&mut self, t: f64, reason: &str) {
         self.selecting = false;
         if let Some(start) = self.active.take() {
+            if self.confirm_next_opening {
+                self.hud_resume_allowed = false;
+            }
             if t > start {
                 self.matches.push(Match { start, end: t });
                 self.event("match_end", t, reason);
@@ -101,7 +101,6 @@ impl MatchTracker {
     fn settle(&mut self) {
         if let Some(t) = self.end_pending.take() {
             self.end(t, "lobby");
-            self.end_pending_left = false;
         }
     }
     pub fn feed(&mut self, t: f64, scene: &SceneFrame) -> Result<Vec<MatchEvent>> {
@@ -118,14 +117,11 @@ impl MatchTracker {
         }
         let gap = self.last.is_some_and(|v| t - v > self.max_gap);
         self.last = Some(t);
-        if gap || scene.kind != "lobby" && !scene.match_context {
+        if gap || scene.kind != "lobby" {
             self.lobby_first = None;
         }
         if gap || scene.kind != "in_match_hud" {
             self.hud_first = None;
-        }
-        if gap || scene.kind != "pre_match" {
-            self.pre_active_first = None;
         }
         if gap || !scene.blank {
             self.blank_first = None;
@@ -144,11 +140,9 @@ impl MatchTracker {
             self.event("match_cancel", t, "timeout");
             self.pending = None;
         }
-        if scene.blank {
+        if scene.blank && self.active.is_none() {
             let start = *self.blank_first.get_or_insert(t);
             if t - start >= 60. {
-                self.settle();
-                self.end(start, "hidden");
                 self.recover_initial = false;
                 self.opening_hint = None;
             }
@@ -156,33 +150,33 @@ impl MatchTracker {
         match scene.kind {
             "pre_match" => {
                 let select = scene.scores.get("legend_select") == Some(&1.);
-                let first = *self.pre_active_first.get_or_insert(t);
-                // Repeated picks, gaps during animation and the loading footer all
-                // belong to this opening until gameplay has actually appeared.
-                if self.selecting && self.end_pending.is_none() {
+                if select && self.selecting && self.active.is_some() {
                     self.pre_last = Some(t);
-                } else if self.active.is_none() || !self.confirm_next_opening || t - first >= 2. {
+                } else if select {
+                    self.pre_last = Some(t);
+                    self.recover_initial = false;
+                    self.opening_hint = None;
+                    self.end_pending = None;
+                    if self.active.is_some() {
+                        self.end(t, "next_match");
+                    }
+                    self.pending = None;
+                    self.hud_resume_allowed = true;
+                    self.start(t, "legend_select");
+                    self.selecting = true;
+                } else if self.selecting && self.end_pending.is_none() {
+                    // Repeated picks, gaps during animation and the loading footer all
+                    // belong to this opening until gameplay has actually appeared.
+                    self.pre_last = Some(t);
+                } else if self.active.is_none() {
                     let new = self.pre_last.is_none_or(|v| t - v >= 10.);
                     self.pre_last = Some(t);
                     self.recover_initial = false;
                     self.opening_hint = None;
-                    if (new || select && self.end_pending.is_some()) && self.pending.is_none() {
-                        let boundary = if self.active.is_some() { first } else { t };
-                        if self.end_pending.is_some() {
-                            self.settle();
-                        } else {
-                            self.end(boundary, "next_match");
-                        }
-                        self.pending = Some(boundary);
-                        if !select {
-                            self.event("match_pending", boundary, "pre_match");
-                        }
-                    }
-                    if select {
-                        if let Some(start) = self.pending.take() {
-                            self.start(start, "legend_select");
-                            self.selecting = true;
-                        }
+                    if new && self.pending.is_none() {
+                        self.settle();
+                        self.pending = Some(t);
+                        self.event("match_pending", t, "pre_match");
                     }
                 }
             }
@@ -196,23 +190,16 @@ impl MatchTracker {
                 let first = *self.lobby_first.get_or_insert(t);
                 if self.active.is_some() {
                     self.end_pending = Some(first);
-                    self.end_pending_left = false;
                 }
-            }
-            _ if scene.match_context && self.active.is_some() => {
-                let first = *self.lobby_first.get_or_insert(t);
-                self.end_pending = Some(first);
-                self.end_pending_left = false;
             }
             "in_match_hud" => {
                 self.selecting = false;
                 self.end_pending = None;
-                self.end_pending_left = false;
                 if let Some(start) = self.pending.take() {
                     self.start(start, "opening_confirmed");
                 } else if self.active.is_none() && self.recover_initial {
                     self.start(first, "initial_match");
-                } else if self.active.is_none() {
+                } else if self.active.is_none() && self.hud_resume_allowed {
                     let start = *self.hud_first.get_or_insert(t);
                     if t - start >= 3. {
                         match self.opening_hint {
@@ -227,14 +214,10 @@ impl MatchTracker {
             }
             _ => (),
         }
-        if self.end_pending.is_some()
-            && scene.kind != "lobby"
-            && scene.kind != "in_match_hud"
-            && !scene.match_context
-        {
-            self.end_pending_left = true;
+        if scene.kind != "lobby" {
+            self.end_pending = None;
         }
-        if self.end_pending.is_some_and(|v| t - v >= self.end_delay) {
+        if scene.kind == "lobby" && self.end_pending.is_some_and(|v| t - v >= self.end_delay) {
             self.settle();
         }
         Ok(self.events[n..].to_vec())
@@ -247,9 +230,6 @@ impl MatchTracker {
             return Ok(vec![]);
         }
         let n = self.events.len();
-        if self.end_pending_left {
-            self.settle();
-        }
         self.end(end, "eof");
         if self.pending.take().is_some() {
             self.event("match_cancel", end, "eof");
@@ -260,88 +240,118 @@ impl MatchTracker {
 }
 
 #[test]
-fn continuous_summaries_finalize_each_match_without_requiring_lobby_frames() {
-    let mut tracker = MatchTracker::new(1.).unwrap();
+fn summary_death_spectating_respawn_and_dark_frames_keep_one_match() {
+    let mut tracker = MatchTracker::new(1.).unwrap().confirm_next_opening();
     let mut summary = SceneFrame::new("summary");
     summary.match_context = true;
-    tracker.feed(0., &SceneFrame::new("in_match_hud")).unwrap();
-    for t in 1..=4 {
-        tracker.feed(t as f64, &summary).unwrap();
+    let mut dark = SceneFrame::new("other");
+    dark.blank = true;
+    let hud = SceneFrame::new("in_match_hud");
+    let dropship = SceneFrame::new("pre_match");
+    tracker.feed(0., &SceneFrame::legend_select()).unwrap();
+    for t in 1..=20 {
+        let scene = match t {
+            5..=8 => &summary,
+            9..=11 => &dark,
+            12..=14 => &dropship,
+            _ => &hud,
+        };
+        tracker.feed(t as f64, scene).unwrap();
     }
-    for t in 5..=8 {
-        tracker
-            .feed(t as f64, &SceneFrame::new("in_match_hud"))
-            .unwrap();
-    }
-    for t in 9..=12 {
-        tracker.feed(t as f64, &summary).unwrap();
-    }
+    assert!(tracker.matches.is_empty());
     assert_eq!(
-        tracker.matches,
-        [Match { start: 0., end: 1. }, Match { start: 5., end: 9. },]
+        tracker
+            .events
+            .iter()
+            .filter(|event| event.r#type == "match_start")
+            .count(),
+        1
     );
 }
 
 #[test]
-fn replay_ignores_an_isolated_next_match_frame() {
+fn respawn_dropship_never_splits_an_active_match() {
     let mut tracker = MatchTracker::new(1.).unwrap().confirm_next_opening();
-    tracker.feed(0., &SceneFrame::new("in_match_hud")).unwrap();
-    tracker.feed(1., &SceneFrame::new("pre_match")).unwrap();
-    tracker.feed(2., &SceneFrame::new("in_match_hud")).unwrap();
-    assert!(tracker.matches.is_empty());
-    for t in 3..=5 {
+    tracker.feed(0., &SceneFrame::legend_select()).unwrap();
+    tracker.feed(1., &SceneFrame::new("in_match_hud")).unwrap();
+    for t in 2..=8 {
         tracker
             .feed(t as f64, &SceneFrame::new("pre_match"))
             .unwrap();
     }
-    assert_eq!(tracker.matches, [Match { start: 0., end: 3. }]);
+    tracker.feed(9., &SceneFrame::new("in_match_hud")).unwrap();
+    assert!(tracker.matches.is_empty());
+    assert_eq!(tracker.events.len(), 1);
 }
 
 #[test]
-fn select_starts_once_and_requeue_keeps_the_split_guard() {
+fn select_starts_immediately_and_requeue_rolls_over_at_the_new_select() {
     let mut tracker = MatchTracker::new(1.).unwrap().confirm_next_opening();
     let select = SceneFrame::legend_select();
     let hud = SceneFrame::new("in_match_hud");
     let first = tracker.feed(0., &select).unwrap();
     assert_eq!(first[0].r#type, "match_start");
-    for t in 15..=20 {
-        assert!(tracker
-            .feed(t as f64, &SceneFrame::new("pre_match"))
-            .unwrap()
-            .is_empty());
+    tracker.feed(1., &select).unwrap();
+    for t in 2..=20 {
+        tracker.feed(t as f64, &hud).unwrap();
     }
-    tracker.feed(21., &hud).unwrap();
-    tracker.feed(50., &select).unwrap();
-    tracker.feed(51., &hud).unwrap();
-    assert!(tracker.matches.is_empty());
     let mut summary = SceneFrame::new("summary");
     summary.match_context = true;
-    tracker.feed(90., &summary).unwrap();
-    tracker.feed(91., &SceneFrame::new("other")).unwrap();
-    for t in 92..=93 {
-        assert!(tracker.feed(t as f64, &select).unwrap().is_empty())
-    }
-    let events = tracker.feed(94., &select).unwrap();
+    tracker.feed(21., &summary).unwrap();
+    let events = tracker.feed(22., &select).unwrap();
     assert_eq!(
         events
             .iter()
             .map(|e| (e.r#type.as_str(), e.t))
             .collect::<Vec<_>>(),
-        [("match_end", 90.), ("match_start", 92.)]
+        [("match_end", 22.), ("match_start", 22.)]
     );
-    tracker.feed(120., &hud).unwrap();
-    tracker.finish(150.).unwrap();
+    tracker.feed(23., &hud).unwrap();
+    tracker.finish(30.).unwrap();
     assert_eq!(
         tracker.matches,
         [
             Match {
                 start: 0.,
-                end: 90.
+                end: 22.
             },
             Match {
-                start: 92.,
-                end: 150.
+                start: 22.,
+                end: 30.
             }
         ]
     );
+}
+
+#[test]
+fn only_sustained_lobby_finalizes_without_a_new_select() {
+    let mut tracker = MatchTracker::new(1.).unwrap().confirm_next_opening();
+    tracker.feed(0., &SceneFrame::legend_select()).unwrap();
+    tracker.feed(1., &SceneFrame::new("in_match_hud")).unwrap();
+    let mut summary = SceneFrame::new("summary");
+    summary.match_context = true;
+    for t in 2..=10 {
+        tracker.feed(t as f64, &summary).unwrap();
+    }
+    assert!(tracker.matches.is_empty());
+    tracker.feed(11., &SceneFrame::new("lobby")).unwrap();
+    tracker.feed(12., &summary).unwrap();
+    tracker.feed(13., &SceneFrame::new("lobby")).unwrap();
+    tracker.feed(14., &SceneFrame::new("lobby")).unwrap();
+    assert!(tracker.matches.is_empty());
+    tracker.feed(15., &SceneFrame::new("lobby")).unwrap();
+    tracker.feed(16., &SceneFrame::new("lobby")).unwrap();
+    assert_eq!(
+        tracker.matches,
+        [Match {
+            start: 0.,
+            end: 13.
+        }]
+    );
+    for t in 17..=22 {
+        tracker
+            .feed(t as f64, &SceneFrame::new("in_match_hud"))
+            .unwrap();
+    }
+    assert_eq!(tracker.matches.len(), 1);
 }

@@ -118,8 +118,8 @@ fn real_detector_through_store_and_exports() -> anyhow::Result<()> {
         review
     );
     let heat = store.heatmap("Olympus")?;
-    assert_eq!(heat.len(), 2);
-    assert_eq!((&*heat[0].kind, heat[1].map_x), ("death", 39.));
+    assert_eq!(heat.len(), 1);
+    assert_eq!(&*heat[0].kind, "death");
     assert_eq!(
         image::open(root.join("trajectory_overlay.png"))?.to_rgb8()[(39, 65)],
         Rgb([255, 85, 20])

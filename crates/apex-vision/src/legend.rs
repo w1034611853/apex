@@ -125,8 +125,8 @@ pub fn abilities(img: &RgbImage, g: FrameGeometry) -> Option<&'static str> {
     let sx = sy * g.horizontal_stretch_factor;
     let mut q = Scores::default();
     let mut z = Scores::default();
-    // A second tactical slot shifts the first icon to the left.
-    for x in [593.5, 600., 604.5] {
+    // Current HUDs can show one or two tactical charges in either slot.
+    for x in [593.5, 600., 604.5, 646., 652., 658., 664.] {
         for w in [32., 35., 42.] {
             q.sample(
                 img,
@@ -146,7 +146,7 @@ pub fn abilities(img: &RgbImage, g: FrameGeometry) -> Option<&'static str> {
             );
         }
     }
-    match (q.winner(0.72, 0.14), z.winner(0.72, 0.14)) {
+    match (q.winner(0.72, 0.14), z.winner(0.64, 0.12)) {
         (Some(a), Some(b)) if a != b => None,
         (a, b) => a.or(b),
     }
@@ -569,6 +569,19 @@ mod tests {
             row.username(&img, &crate::summary_ocr::Tesseract)
                 .as_deref(),
             Some("MisakaMikoto008")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires APEX_HUD_JPEG"]
+    fn real_outplayed_hud_recognizes_legend() {
+        let img = image::open(std::env::var("APEX_HUD_JPEG").unwrap())
+            .unwrap()
+            .to_rgb8();
+        let g = FrameGeometry::new(img.width(), img.height(), AspectMode::Auto);
+        assert_eq!(
+            hud_portrait(&img, g).or_else(|| abilities(&img, g)),
+            Some("动力小子")
         );
     }
 

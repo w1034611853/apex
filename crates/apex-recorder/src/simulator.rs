@@ -494,7 +494,7 @@ fn replay_png_sequence() -> Result<()> {
             .iter()
             .map(|v| v.scene_kind.as_str())
             .collect::<Vec<_>>(),
-        ["lobby", "in_match_hud", "summary", "lobby", "eof"],
+        ["lobby", "in_match_hud", "summary", "lobby", "lobby"],
         "{report:?}"
     );
     let m = &report.matches[0];
@@ -531,7 +531,7 @@ fn replay_png_sequence() -> Result<()> {
         ..Default::default()
     })?;
     assert_eq!(clip.matches.len(), 1, "{clip:?}");
-    assert_eq!(clip.matches[0].ended_ms, 6000);
+    assert_eq!(clip.matches[0].ended_ms, 1000);
     assert!(clip.matches.iter().all(|m| m.match_id.is_none()));
     Ok(())
 }

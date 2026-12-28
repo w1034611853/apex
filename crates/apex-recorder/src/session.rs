@@ -21,10 +21,9 @@ pub(crate) fn check_select(
     if matches!(scene.kind, "other" | "pre_match")
         && !scene.blank
         && !scene.match_context
-        // The ability slots have a similar outline. Require a recognizable
-        // portrait in the same row as the amber name to start recording.
-        && legend::self_row(rgb, FrameGeometry::new(rgb.width(), rgb.height(), mode))
-            .is_some_and(|row| row.legend.is_some())
+        // The amber local-name rail identifies Legend Select even when the
+        // default or animated portrait does not match a roster template.
+        && legend::self_row(rgb, FrameGeometry::new(rgb.width(), rgb.height(), mode)).is_some()
     {
         *scene = SceneFrame::legend_select();
     }
@@ -275,11 +274,8 @@ fn live_select_rollover_isolates_recordings_and_markers() -> Result<()> {
     summary.match_context = true;
     s.feed(70000, &summary, Some("card".into()))?;
     s.feed(71000, &SceneFrame::new("other"), None)?;
-    for t in [72000, 73000] {
-        assert!(s.feed(t, &select, None)?.is_none());
-    }
-    let first = s.feed(74000, &select, None)?.unwrap();
-    assert_eq!(first.ended_at, 170000);
+    let first = s.feed(72000, &select, None)?.unwrap();
+    assert_eq!(first.ended_at, 172000);
     assert_eq!(first.summary, Some("card".into()));
     assert_eq!(first.bookmarks, [21000]);
     assert_eq!(s.state(), State::InMatch);

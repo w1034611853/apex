@@ -1372,10 +1372,15 @@ fn continuous_live_matches_update_counts_finalize_and_persist() -> Result<()> {
     for t in 5..=8 {
         session.feed(t * 1000, &SceneFrame::new("in_match_hud"), None)?;
     }
-    for t in 9..12 {
-        session.feed(t * 1000, &summary, None)?;
-    }
-    let second_job = session.feed(12000, &summary, None)?.unwrap();
+    session.feed(9000, &summary, None)?;
+    let second_job = (10..=12)
+        .find_map(|t| {
+            session
+                .feed(t * 1000, &SceneFrame::new("lobby"), None)
+                .transpose()
+        })
+        .transpose()?
+        .expect("second match finalizes in the lobby");
     assert_eq!(second_job.path, second);
     let second_engine = crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(second_job.started_at);
     persist(
@@ -1391,14 +1396,14 @@ fn continuous_live_matches_update_counts_finalize_and_persist() -> Result<()> {
     assert_eq!(saved.len(), 2);
     assert_eq!(saved[0].id, "apex-15000");
     assert_eq!(saved[1].id, "apex-10000");
-    assert_eq!(saved[0].ended_at, Some(19000));
-    assert_eq!(saved[1].ended_at, Some(11000));
+    assert_eq!(saved[0].ended_at, Some(20000));
+    assert_eq!(saved[1].ended_at, Some(12000));
     assert_eq!(
         store.review("apex-10000")?.unwrap().stats.unwrap().kills,
         Some(1)
     );
-    // Summary saved immediately. The requeue remains on post-match pages
-    // without a lobby transition, then the ranked tab finishes animating.
+    // Ranked OCR can finish after the new Legend Select has started; its save
+    // worker still owns the completed match id.
     struct Ranked;
     impl apex_vision::summary_ocr::OcrBackend for Ranked {
         fn read(&self, image: &image::GrayImage) -> std::io::Result<String> {
@@ -1484,18 +1489,14 @@ fn three_consecutive_matches_requeue_inherit_account_and_save_immediately() -> R
 
     session.feed(0, &select, None)?;
     session.feed(1000, &hud, None)?;
-    let first = (2..=10)
-        .find_map(|t| session.feed(t * 1000, &summary, None).transpose())
-        .transpose()?
-        .expect("first summary finalizes without a lobby");
+    let first = session
+        .feed(11000, &select, None)?
+        .expect("new Legend Select finalizes the first match");
     let first_engine =
         crate::live_analyzer::LiveMatchAnalyzer::spawn_named(first.started_at, "MisakaMikoto6606");
     let first_saved = save(&first, first_engine)?;
-    assert_eq!(session.state(), State::Idle);
-
-    let second_start = session.feed(11000, &select, None)?;
-    assert!(second_start.is_none());
     assert_eq!(session.state(), State::InMatch);
+
     ensure!(first_saved.recv()?, "first match did not save");
     assert_eq!(shared.lock().unwrap().status.saved_matches_count, 1);
     session.feed(12000, &hud, None)?;
@@ -1510,16 +1511,15 @@ fn three_consecutive_matches_requeue_inherit_account_and_save_immediately() -> R
     )?;
     assert_eq!(session.state(), State::Idle);
 
-    for t in 29..=32 {
-        session.feed(t * 1000, &hud, None)?;
-    }
+    session.feed(29000, &select, None)?;
     assert_eq!(session.state(), State::InMatch);
     ensure!(second_saved.recv()?, "second match did not save");
     assert_eq!(shared.lock().unwrap().status.saved_matches_count, 2);
-    let third = (40..=48)
-        .find_map(|t| session.feed(t * 1000, &summary, None).transpose())
+    session.feed(40000, &summary, None)?;
+    let third = (41..=48)
+        .find_map(|t| session.feed(t * 1000, &lobby, None).transpose())
         .transpose()?
-        .expect("third summary finalizes without identity frames");
+        .expect("third match finalizes after returning to lobby");
     let third_saved = save(
         &third,
         crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(third.started_at),

@@ -1,6 +1,8 @@
 import {
   useState,
   useEffect,
+  useMemo,
+  useReducer,
   useRef,
   ReactNode,
   Dispatch,
@@ -40,7 +42,6 @@ import {
 import {
   Activity,
   Target,
-  MapPinned,
   FolderInput,
   Play,
   Pause,
@@ -79,6 +80,12 @@ import SettingsPage from "./SettingsPage";
 import UpdateModal from "./UpdateModal";
 import ShareCardModal from "./ShareCardModal";
 import HighlightClipper, { EventClipButton } from "./HighlightClipper";
+import InteractiveMapViewport from "./InteractiveMapViewport";
+import {
+  PlayableMask,
+  isPlayableHeatPoint,
+  loadPlayableMask,
+} from "./mapBounds";
 import { useUpdater } from "./updater";
 import {
   DEFAULT_PREFERENCES,
@@ -94,7 +101,33 @@ const clock = (ms: number) =>
   [Math.floor(ms / 60000), Math.floor(ms / 1000) % 60]
     .map((n) => String(n).padStart(2, "0"))
     .join(":");
-const pages = ["战绩总览", "战术复盘工作台", "多局热力图", "导入与状态", "设置"];
+const pages = ["战绩总览", "战术复盘", "导入与状态", "设置"];
+export const tacticalViews = ["单局轨迹复盘", "多局热力图"] as const;
+export type TacticalView = (typeof tacticalViews)[number];
+export function tacticalViewReducer(
+  current: TacticalView,
+  action: TacticalView | "toggle",
+): TacticalView {
+  if (action !== "toggle") return action;
+  return current === "单局轨迹复盘" ? "多局热力图" : "单局轨迹复盘";
+}
+export function TacticalViewSwitcher({
+  value,
+  onChange,
+}: {
+  value: TacticalView;
+  onChange: (view: TacticalView) => void;
+}) {
+  return (
+    <Segmented
+      className="tactical-view-switcher"
+      aria-label="战术复盘视图"
+      options={tacticalViews.map((view) => ({ value: view, label: view }))}
+      value={value}
+      onChange={(view) => onChange(view as TacticalView)}
+    />
+  );
+}
 const ALL_ACCOUNTS = "__all_accounts__";
 const ACCOUNT_PREFERENCE = "apex-replay.selected-account";
 const accountLabel = (name: string) => name || "未归类账号";
@@ -150,18 +183,16 @@ function Trend({ rows }: { rows: Row[] }) {
   );
 }
 type Totals = ReturnType<typeof aggregate>;
-function Overview({
+export function Overview({
   rows,
   open,
   edit,
   totals,
-  showAccount,
 }: {
   rows: Row[];
   open: (id: string) => void;
   edit: (row: Row) => void;
   totals?: Totals;
-  showAccount: boolean;
 }) {
   const a = totals ?? aggregate(rows);
   const valid = rows.some((r) => r.stats?.damage != null),
@@ -244,16 +275,24 @@ function Overview({
                 </Space>
               ),
             },
-            ...(showAccount
-              ? [
-                  {
-                    title: "账号",
-                    render: (_: unknown, r: Row) => (
-                      <Tag>{accountLabel(r.game.account_name)}</Tag>
-                    ),
-                  },
-                ]
-              : []),
+            {
+              title: "账号",
+              width: 170,
+              render: (_: unknown, r: Row) => {
+                const name = r.game.account_name.trim();
+                return (
+                  <Typography.Text
+                    ellipsis={{ tooltip: name || "未归类" }}
+                    style={{
+                      maxWidth: 150,
+                      color: name ? undefined : "#8e96a8",
+                    }}
+                  >
+                    {name || "未归类"}
+                  </Typography.Text>
+                );
+              },
+            },
             ...(["map_name", "legend"] as const).map((key, i) => ({
               title: i ? "传奇" : "地图",
               dataIndex: ["game", key],
@@ -352,7 +391,7 @@ export function MapBackdrop({ mapDataUrl }: { mapDataUrl: string }) {
     />
   );
 }
-function Grid({ name, children }: { name: string; children: ReactNode }) {
+function useMapImage(name: string) {
   const key = mapKeys[name];
   const [mapDataUrl, setMapDataUrl] = useState("");
   useEffect(() => {
@@ -366,6 +405,17 @@ function Grid({ name, children }: { name: string; children: ReactNode }) {
       live = false;
     };
   }, [name, key]);
+  return mapDataUrl;
+}
+function Grid({
+  name,
+  mapDataUrl,
+  children,
+}: {
+  name: string;
+  mapDataUrl: string;
+  children: ReactNode;
+}) {
   return (
     <div className="grid" style={{ overflow: "hidden" }}>
       <svg viewBox="0 0 1000 1000" style={{ overflow: "hidden" }}>
@@ -423,6 +473,7 @@ function Replay({ r }: { r: Review }) {
     ]),
     [broken, error] = useState(false);
   const video = useRef<HTMLVideoElement>(null);
+  const mapDataUrl = useMapImage(r.game.map_name);
   const path = r.game.video_path;
   const duration = Math.max(
     1,
@@ -497,70 +548,74 @@ function Replay({ r }: { r: Review }) {
           </Space>
         }
       >
-        <Grid name={r.game.map_name}>
-          <svg viewBox="0 0 1000 1000" style={{ overflow: "hidden" }}>
-            {r.ring_zones
-              .filter((z) => rings.includes(z.round))
-              .map((z) => (
-                <circle
-                  key={z.round}
-                  cx={z.center_x}
-                  cy={z.center_y}
-                  r={z.radius}
-                  stroke="#78acf5"
-                  fill="#569bff09"
-                  strokeWidth="3"
-                  strokeDasharray="11 6"
+        <InteractiveMapViewport resetKey={r.game.id}>
+          <Grid name={r.game.map_name} mapDataUrl={mapDataUrl}>
+            <svg viewBox="0 0 1000 1000" style={{ overflow: "hidden" }}>
+              {r.ring_zones
+                .filter((z) => rings.includes(z.round))
+                .map((z) => (
+                  <circle
+                    key={z.round}
+                    cx={z.center_x}
+                    cy={z.center_y}
+                    r={z.radius}
+                    stroke="#78acf5"
+                    fill="#569bff09"
+                    strokeWidth="3"
+                    strokeDasharray="11 6"
+                  />
+                ))}
+              {segments.map(({ actor, segment_id, points }, i) => (
+                <polyline
+                  key={`${actor}:${segment_id}:${i}`}
+                  points={points.map((q) => q.map_x + "," + q.map_y).join(" ")}
+                  stroke={actorStyles[actor].color}
+                  strokeDasharray={actorStyles[actor].dash}
+                  strokeWidth="5"
+                  strokeLinejoin="round"
+                  fill="none"
                 />
               ))}
-            {segments.map(({ actor, segment_id, points }, i) => (
-              <polyline
-                key={`${actor}:${segment_id}:${i}`}
-                points={points.map((q) => q.map_x + "," + q.map_y).join(" ")}
-                stroke={actorStyles[actor].color}
-                strokeDasharray={actorStyles[actor].dash}
-                strokeWidth="5"
-                strokeLinejoin="round"
-                fill="none"
-              />
-            ))}
-            {r.combat_events.map(
-              (e) =>
-                e.map_x != null &&
-                e.map_y != null && (
-                  <Tooltip
-                    key={e.id}
-                    title={
-                      clock(e.timestamp_ms) + " · " + (label[e.kind] ?? e.kind)
-                    }
-                  >
-                    <circle
-                      className="marker"
-                      cx={e.map_x}
-                      cy={e.map_y}
-                      r={active === e.id ? 23 : 15}
-                      fill={colors[e.kind] ?? "#59ddc3"}
-                      stroke={active === e.id ? "white" : "#151821"}
-                      strokeWidth="5"
-                      onClick={() => hit(e)}
-                    />
-                  </Tooltip>
-                ),
-            )}
-            {p && (
-              <circle
-                className="pulse"
-                cx={p.map_x}
-                cy={p.map_y}
-                r="13"
-                fill="white"
-                stroke="#16bfee"
-                strokeWidth="6"
-                pointerEvents="none"
-              />
-            )}
-          </svg>
-        </Grid>
+              {r.combat_events.map(
+                (e) =>
+                  e.map_x != null &&
+                  e.map_y != null && (
+                    <Tooltip
+                      key={e.id}
+                      title={
+                        clock(e.timestamp_ms) +
+                        " · " +
+                        (label[e.kind] ?? e.kind)
+                      }
+                    >
+                      <circle
+                        className="marker"
+                        cx={e.map_x}
+                        cy={e.map_y}
+                        r={active === e.id ? 23 : 15}
+                        fill={colors[e.kind] ?? "#59ddc3"}
+                        stroke={active === e.id ? "white" : "#151821"}
+                        strokeWidth="5"
+                        onClick={() => hit(e)}
+                      />
+                    </Tooltip>
+                  ),
+              )}
+              {p && (
+                <circle
+                  className="pulse"
+                  cx={p.map_x}
+                  cy={p.map_y}
+                  r="13"
+                  fill="white"
+                  stroke="#16bfee"
+                  strokeWidth="6"
+                  pointerEvents="none"
+                />
+              )}
+            </svg>
+          </Grid>
+        </InteractiveMapViewport>
       </Card>
       <Card
         title="回放时间轴"
@@ -651,8 +706,10 @@ function Density({
 }) {
   const [map, choose] = useState(maps[0]),
     [kind, filter] = useState("all"),
-    [points, set] = useState<Heat[]>([]);
+    [points, set] = useState<Heat[]>([]),
+    [mask, setMask] = useState<PlayableMask | null>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
+  const mapDataUrl = useMapImage(map);
   useEffect(() => {
     if (!maps.includes(map)) choose(maps[0]);
   }, [maps, map]);
@@ -667,11 +724,25 @@ function Density({
     };
   }, [map, kind, accountName, revision]);
   useEffect(() => {
+    let live = true;
+    setMask(null);
+    void loadPlayableMask(mapDataUrl).then((value) => {
+      if (live) setMask(value);
+    });
+    return () => {
+      live = false;
+    };
+  }, [mapDataUrl]);
+  const playablePoints = useMemo(
+    () => points.filter((point) => isPlayableHeatPoint(point, mask)),
+    [points, mask],
+  );
+  useEffect(() => {
     const c = canvas.current!.getContext("2d")!;
     c.clearRect(0, 0, 1000, 1000);
-    const peak = Math.max(1, ...points.map((p) => p.count));
+    const peak = Math.max(1, ...playablePoints.map((p) => p.count));
     c.globalCompositeOperation = "lighter";
-    for (const { map_x: x, map_y: y, count } of points) {
+    for (const { map_x: x, map_y: y, count } of playablePoints) {
       const g = c.createRadialGradient(x, y, 0, x, y, 115);
       g.addColorStop(0, "#ffcb65");
       g.addColorStop(0.36, "#fa4036ac");
@@ -680,9 +751,9 @@ function Density({
       c.fillStyle = g;
       c.fillRect(x - 115, y - 115, 230, 230);
     }
-  }, [points]);
+  }, [playablePoints]);
   const cells: Record<string, number> = {};
-  for (const p of points) {
+  for (const p of playablePoints) {
     const key =
       String.fromCharCode(65 + Math.floor(p.map_x / 100)) +
       (1 + Math.floor(p.map_y / 100));
@@ -710,9 +781,11 @@ function Density({
       </Space>
       <div className="split">
         <Card>
-          <Grid name={map}>
-            <canvas width={1000} height={1000} ref={canvas} />
-          </Grid>
+          <InteractiveMapViewport resetKey={map}>
+            <Grid name={map} mapDataUrl={mapDataUrl}>
+              <canvas width={1000} height={1000} ref={canvas} />
+            </Grid>
+          </InteractiveMapViewport>
         </Card>
         <Card title="热点排行">
           <Table
@@ -1661,6 +1734,10 @@ export function AccountManager({
 }
 function App() {
   const [page, go] = useState("0"),
+    [tacticalView, setTacticalView] = useReducer(
+      tacticalViewReducer,
+      "单局轨迹复盘",
+    ),
     [rows, set] = useState<Row[]>([]),
     [totals, setTotals] = useState<Totals>(),
     [accounts, setAccounts] = useState<AccountSummary[]>([]),
@@ -1686,6 +1763,7 @@ function App() {
   }
   function open(id: string) {
     choose(id);
+    setTacticalView("单局轨迹复盘");
     go("1");
   }
   useEffect(() => {
@@ -1733,7 +1811,9 @@ function App() {
         if (status.state === "idle")
           await invoke("start_auto_watch", { settings });
       })
-      .catch((error) => message.error(`自动开启游戏监控失败：${String(error)}`));
+      .catch((error) =>
+        message.error(`自动开启游戏监控失败：${String(error)}`),
+      );
   }, [preferencesLoaded]);
   async function loadRows(name: string | null) {
     const [data, summary] = await Promise.all([
@@ -1839,7 +1919,7 @@ function App() {
           mode="inline"
           selectedKeys={[page]}
           onClick={(e) => go(e.key)}
-          items={[Activity, Target, MapPinned, FolderInput, SettingsIcon].map(
+          items={[Activity, Target, FolderInput, SettingsIcon].map(
             (Icon, i) => ({
               key: String(i),
               icon: <Icon size={18} />,
@@ -1863,7 +1943,7 @@ function App() {
           <div>
             <small>
               APEX REPLAY　 /　 0{+page + 1}
-              {page === "4" ? " / 系统设置" : ""}
+              {page === "3" ? " / 系统设置" : ""}
             </small>
             <h1>{pages[+page]}</h1>
           </div>
@@ -1888,7 +1968,7 @@ function App() {
               刷新
             </Button>
             <Button onClick={() => setManaging(true)}>账号管理</Button>
-            {page === "1" && r && (
+            {page === "1" && tacticalView === "单局轨迹复盘" && r && (
               <Button
                 type="primary"
                 icon={<Share2 size={16} />}
@@ -1918,7 +1998,7 @@ function App() {
           }}
         />
         <ShareCardModal
-          open={shareOpen && page === "1"}
+          open={shareOpen && page === "1" && tacticalView === "单局轨迹复盘"}
           review={r}
           onClose={() => setShareOpen(false)}
         />
@@ -1938,7 +2018,7 @@ function App() {
           onSaved={async () => refresh()}
         />
         <RecorderPanel
-          visible={page === "3"}
+          visible={page === "2"}
           refresh={(ready, savedAccount) =>
             void refresh(ready, false, savedAccount)
           }
@@ -1948,7 +2028,7 @@ function App() {
           save={savePreferences}
           configure={configure}
         />
-        {page === "3" ? (
+        {page === "2" ? (
           <>
             <BatchImportCard refreshAll={async () => refresh()} />
             <ImportView
@@ -1959,7 +2039,7 @@ function App() {
               checkingUpdates={updater.state.phase === "checking"}
             />
           </>
-        ) : page === "4" ? (
+        ) : page === "3" ? (
           <SettingsPage
             settings={settings}
             loaded={preferencesLoaded}
@@ -1971,64 +2051,75 @@ function App() {
           />
         ) : !rows.length ? (
           <Empty description="当前账号暂无对局">
-            <Button type="primary" onClick={() => go("3")}>
+            <Button type="primary" onClick={() => go("2")}>
               导入或载入演示数据
             </Button>
           </Empty>
         ) : page === "0" ? (
-          <Overview
-            rows={rows}
-            open={open}
-            edit={setEditing}
-            totals={totals}
-            showAccount={account === ALL_ACCOUNTS}
-          />
-        ) : page === "2" ? (
-          <Density
-            maps={[...new Set(rows.map((r) => r.game.map_name))]}
-            accountName={accountName}
-            revision={revision}
-          />
+          <Overview rows={rows} open={open} edit={setEditing} totals={totals} />
         ) : (
           <>
-            <Select
-              style={{ width: "min(100%,440px)" }}
-              value={id}
-              onChange={choose}
-              options={rows.map(({ game: g }) => ({
-                value: g.id,
-                label: [
-                  ...(account === ALL_ACCOUNTS
-                    ? [accountLabel(g.account_name)]
-                    : []),
-                  g.map_name,
-                  g.legend,
-                  new Date(g.started_at).toLocaleString(),
-                ].join(" · "),
-              }))}
+            <TacticalViewSwitcher
+              value={tacticalView}
+              onChange={setTacticalView}
             />
-            <Button
-              disabled={!r}
-              onClick={() => {
-                const selected = rows.find((row) => row.game.id === r?.game.id);
-                if (selected) setEditing(selected);
-              }}
-            >
-              编辑 / 核对
-            </Button>
-            {r?.game.needs_review && (
-              <Tooltip title={r.game.review_note || "请核对对局数据"}>
-                <Tag color="amber">待确认</Tag>
-              </Tooltip>
+            {tacticalView === "多局热力图" ? (
+              <Density
+                maps={[...new Set(rows.map((r) => r.game.map_name))]}
+                accountName={accountName}
+                revision={revision}
+              />
+            ) : (
+              <>
+                <div className="tactical-match-toolbar">
+                  <Select
+                    aria-label="选择复盘对局"
+                    style={{ width: "min(100%, 440px)" }}
+                    value={id}
+                    onChange={choose}
+                    options={rows.map(({ game: g }) => ({
+                      value: g.id,
+                      label: [
+                        ...(account === ALL_ACCOUNTS
+                          ? [accountLabel(g.account_name)]
+                          : []),
+                        g.map_name,
+                        g.legend,
+                        new Date(g.started_at).toLocaleString(),
+                      ].join(" · "),
+                    }))}
+                  />
+                  <Button
+                    disabled={!r}
+                    onClick={() => {
+                      const selected = rows.find(
+                        (row) => row.game.id === r?.game.id,
+                      );
+                      if (selected) setEditing(selected);
+                    }}
+                  >
+                    编辑 / 核对
+                  </Button>
+                  {r?.game.needs_review && (
+                    <Tooltip title={r.game.review_note || "请核对对局数据"}>
+                      <Tag className="tactical-status-tag" color="amber">
+                        待确认
+                      </Tag>
+                    </Tooltip>
+                  )}
+                  {r?.stats && (
+                    <Tag className="tactical-status-tag" color="cyan">
+                      段位 {r.stats.rank_tier ?? "—"} · 排位分{" "}
+                      {r.stats.rp_delta == null
+                        ? "—"
+                        : signed(r.stats.rp_delta)}{" "}
+                      / 总 RP {r.stats.rank_points ?? "—"}
+                    </Tag>
+                  )}
+                </div>
+                {r && <Replay key={r.game.id} r={r} />}
+              </>
             )}
-            {r?.stats && (
-              <Tag color="cyan">
-                段位 {r.stats.rank_tier ?? "—"} · 排位分{" "}
-                {r.stats.rp_delta == null ? "—" : signed(r.stats.rp_delta)} / 总
-                RP {r.stats.rank_points ?? "—"}
-              </Tag>
-            )}
-            {r && <Replay key={r.game.id} r={r} />}
           </>
         )}
       </Layout.Content>

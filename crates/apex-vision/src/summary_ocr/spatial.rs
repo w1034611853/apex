@@ -288,6 +288,50 @@ pub fn squad_player_names(boxes: &[OcrBox]) -> Vec<String> {
     names
 }
 
+pub fn death_recap_player_name(boxes: &[OcrBox]) -> Option<String> {
+    let joined = rejoin_split_words(boxes);
+    let text = joined.iter().map(OcrBox::key).collect::<Vec<_>>().join(" ");
+    if !has(&text, &["伤害记录", "傷害記錄", "DAMAGERECAP"]) {
+        return None;
+    }
+    joined
+        .iter()
+        .find(|b| (0.03..0.12).contains(&b.x) && (0.20..0.27).contains(&b.y) && b.w < 0.25)
+        .map(|b| {
+            b.text
+                .trim()
+                .trim_matches(['|', '丨'])
+                .split_whitespace()
+                .collect::<String>()
+        })
+        .filter(|name| !name.is_empty())
+}
+
+pub fn summary_local_player_name(boxes: &[OcrBox]) -> Option<String> {
+    let joined = rejoin_split_words(boxes);
+    let mut candidates = joined.iter().filter(|b| {
+        (0.22..0.36).contains(&b.y)
+            && (0.37..0.63).contains(&b.center())
+            && b.w < 0.28
+            && !has(&b.key(), K)
+            && !has(&b.key(), D)
+            && !has(&b.key(), PLACE)
+            && !has(&b.key(), &["生存时间", "生存時間", "TIMESURVIVED"])
+    });
+    let first = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    let name = first
+        .text
+        .trim()
+        .rsplit_once(']')
+        .map_or_else(|| first.text.trim(), |(_, name)| name)
+        .split_whitespace()
+        .collect::<String>();
+    (!name.is_empty()).then_some(name)
+}
+
 fn normalized_name_for_roster(name: &str) -> String {
     name.chars()
         .filter(|c| c.is_alphanumeric())
@@ -334,10 +378,7 @@ pub fn summary_player_name(boxes: &[OcrBox], hint: &str) -> Option<String> {
             .map(name)
             .filter(|name| !name.is_empty());
     }
-    if !hint
-        .chars()
-        .any(|c| matches!(c, '口' | '〇' | '丨' | '一'))
-    {
+    if !hint.chars().any(|c| matches!(c, '口' | '〇' | '丨' | '一')) {
         return None;
     }
     let hint = key(hint);
@@ -772,6 +813,45 @@ fn summary_name_upgrades_noisy_legend_select_reading() {
     assert_eq!(
         summary_player_name(&boxes, "MisakaMikoto6606").as_deref(),
         Some("MisakaMikoto6606")
+    );
+    assert_eq!(
+        summary_local_player_name(&boxes).as_deref(),
+        Some("MisakaMikoto6606")
+    );
+    assert_eq!(summary_local_player_name(&boxes[..1]), None);
+}
+
+#[test]
+fn death_recap_reads_the_left_self_card_without_a_hint() {
+    let bx = |x, y, text: &str| OcrBox {
+        x,
+        y,
+        text: text.into(),
+        w: 0.1,
+        h: 0.02,
+    };
+    let boxes = [
+        bx(0.48, 0.15, "伤害记录"),
+        bx(0.055, 0.225, "MisakaMikoto008|"),
+        bx(0.74, 0.225, "Pathfinder1981"),
+    ];
+    assert_eq!(
+        death_recap_player_name(&boxes).as_deref(),
+        Some("MisakaMikoto008")
+    );
+    assert_eq!(death_recap_player_name(&boxes[1..]), None);
+}
+
+#[test]
+#[ignore = "requires APEX_DEATH_RECAP_JPEG and Tesseract"]
+fn real_death_recap_reads_self_name_without_legend_select() {
+    let img = image::open(std::env::var("APEX_DEATH_RECAP_JPEG").unwrap())
+        .unwrap()
+        .to_rgb8();
+    let boxes = super::OcrBackend::recognize_boxes(&super::Tesseract, &img).unwrap();
+    assert_eq!(
+        death_recap_player_name(&boxes).as_deref(),
+        Some("MisakaMikoto008")
     );
 }
 

@@ -20,8 +20,8 @@ fn sample(id: &str, map: &str) -> Review {
             .map(|kind| CombatEvent {
                 id: kind.into(),
                 kind: kind.into(),
-                map_x: Some(1.),
-                map_y: Some(2.),
+                map_x: Some(101.),
+                map_y: Some(102.),
                 confidence: 0.9,
                 counted: true,
                 ..Default::default()
@@ -29,7 +29,9 @@ fn sample(id: &str, map: &str) -> Review {
             .into(),
         track_points: vec![TrackPoint {
             timestamp_ms: 20,
-            map_x: 3.,
+            map_x: 103.,
+            map_y: 104.,
+            confidence: 0.9,
             ..Default::default()
         }],
         ring_zones: vec![RingZone {
@@ -163,6 +165,21 @@ fn filters_and_counts() -> rusqlite::Result<()> {
 }
 
 #[test]
+fn heatmap_excludes_low_confidence_and_extreme_edge_points() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let mut review = sample("noise", "Olympus");
+    review.combat_events[0].confidence = 0.1;
+    review.combat_events[1].map_x = Some(20.);
+    review.track_points[0].confidence = 0.1;
+    db.save(&review)?;
+    let heat = db.heatmap("Olympus")?;
+    assert_eq!(heat.len(), 1);
+    assert_eq!(heat[0].kind, "drop");
+    assert!(db.landing_spots_for_account("Olympus", None)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn upgrade_keeps_existing_stats() -> rusqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("review.sqlite");
@@ -278,8 +295,8 @@ fn account_queries_are_isolated_and_include_legacy_matches() -> rusqlite::Result
         review.game.started_at = started_at;
         if id == "xgboost" {
             for event in &mut review.combat_events {
-                event.map_x = Some(8.);
-                event.map_y = Some(9.);
+                event.map_x = Some(108.);
+                event.map_y = Some(109.);
             }
         }
         if id == "misaka-new" {
@@ -317,12 +334,12 @@ fn account_queries_are_isolated_and_include_legacy_matches() -> rusqlite::Result
     assert_eq!(heat.len(), 3);
     assert!(
         heat.iter()
-            .all(|p| p.map_x == 8. && p.map_y == 9. && p.count == 1)
+            .all(|p| p.map_x == 108. && p.map_y == 109. && p.count == 1)
     );
     assert!(
         db.heatmap_for_account("Olympus", Some(""))?
             .iter()
-            .all(|p| p.map_x == 1. && p.map_y == 2.)
+            .all(|p| p.map_x == 101. && p.map_y == 102.)
     );
     assert_eq!(db.heatmap("Olympus")?.len(), 6);
     Ok(())
@@ -605,8 +622,8 @@ fn multi_actor_tracks_persist_and_never_pollute_personal_drop_heatmaps() -> rusq
         },
         TrackPoint {
             timestamp_ms: 40,
-            map_x: 4.,
-            map_y: 5.,
+            map_x: 104.,
+            map_y: 105.,
             actor: "self".into(),
             segment_id: 1,
             ..Default::default()
@@ -618,7 +635,7 @@ fn multi_actor_tracks_persist_and_never_pollute_personal_drop_heatmaps() -> rusq
     assert_eq!(drops.len(), 1);
     assert_eq!(
         (drops[0].map_x, drops[0].map_y, drops[0].count),
-        (3., 0., 1)
+        (103., 104., 1)
     );
     assert_eq!(db.heatmap("Olympus")?.len(), 3);
     Ok(())
