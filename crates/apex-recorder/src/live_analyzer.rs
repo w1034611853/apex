@@ -2964,11 +2964,11 @@ fn confirmed_legend_and_rank_reach_desktop_query() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires APEX_RP_INSPECT and Tesseract"]
+#[ignore = "requires APEX_RP_INSPECT"]
 fn real_nas_ranked_and_summary_frames() {
     use summary_ocr::OcrBackend as _;
     let dir = std::path::PathBuf::from(std::env::var("APEX_RP_INSPECT").unwrap());
-    let ocr = summary_ocr::Tesseract;
+    let ocr = summary_ocr::default_ocr_backend();
     for (file, delta, tier, points) in [
         ("23225914-1021.png", 207, "白金 III", None),
         ("24224926-1229.5.png", 419, "黄金 III", None),
