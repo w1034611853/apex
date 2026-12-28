@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+apex-rank = { path = "../apex-rank" }
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 serde.workspace = true
 serde_json.workspace = true

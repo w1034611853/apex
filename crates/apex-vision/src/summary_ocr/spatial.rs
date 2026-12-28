@@ -577,6 +577,12 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
                     .and_then(|threshold| threshold.checked_sub(remaining))
                 {
                     stats.rank_points = Some(points);
+                    let language = stats
+                        .rank_tier
+                        .as_deref()
+                        .map_or_else(|| apex_rank::language_of(&next), apex_rank::language_of);
+                    stats.rank_tier =
+                        apex_rank::tier_for_points(points, language).or(stats.rank_tier);
                 }
                 stats.next_tier = Some(next);
             }
@@ -753,7 +759,7 @@ fn spatial() {
             ],
             None,
         );
-        assert_eq!(actual.rank_points, Some(6679));
+        assert_eq!(actual.rank_points, Some(6179));
         assert_eq!(actual.rp_delta, Some(-38));
         assert_eq!(actual.rank_tier.as_deref(), Some("黄金 III"));
         assert_eq!(actual.next_tier.as_deref(), Some("黄金 II"));
@@ -771,7 +777,7 @@ fn spatial() {
     );
     assert_eq!(
         (change.rp_delta, change.rank_tier, change.rank_points),
-        (Some(-16), Some("白金 I".into()), Some(10234))
+        (Some(-16), Some("白金 II".into()), Some(10234))
     );
     assert_eq!(
         parse_spatial_summary(&[bx(0.95, 0.10, "-48 RP")], None).rp_delta,
@@ -825,7 +831,7 @@ fn spatial() {
     assert_eq!(parse_spatial_summary(&ranked, None).rp_delta, Some(128));
     let r = parse_spatial_summary(
         &[
-            bx(0.3, 0.2, "Diamond II"),
+            bx(0.3, 0.2, "Diamond III"),
             bx(0.3, 0.25, "12,345"),
             bx(0.6, 0.4, "TOTAL RP CHANGE"),
             bx(0.7, 0.4, "-45"),
@@ -834,7 +840,7 @@ fn spatial() {
     );
     assert_eq!(
         (r.rank_tier.as_deref(), r.rank_points, r.rp_delta),
-        (Some("Diamond II"), Some(12345), Some(-45))
+        (Some("Diamond III"), Some(12345), Some(-45))
     );
 }
 

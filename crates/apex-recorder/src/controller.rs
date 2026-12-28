@@ -209,7 +209,12 @@ impl RecorderStatus {
             Some(format!("✓ 本局战绩已入库（{}）", details.join(" · ")))
         } else if self.live_rings_count > 0 {
             Some(format!("✓ 已记录第 {} 轮毒圈", self.live_rings_count))
-        } else if self.state == "recording" && self.live_match_elapsed_secs < 6 {
+        } else if self.state == "recording"
+            && self.live_match_elapsed_secs < 6
+            && self.scene_kind != "spectating"
+            && self.match_state != "spectating"
+            && !self.live_spectating
+        {
             Some(
                 if self.auto {
                     "🎬 已开始录制新对局"
@@ -833,8 +838,10 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
             }
         }
         sink.post_match(scene.match_context || session.state() == State::TentativeEnd);
-        if matches!(session.state(), State::InMatch | State::TentativeEnd)
-            && s.lock().unwrap().start.is_none()
+        if matches!(
+            session.state(),
+            State::InMatch | State::Spectating | State::TentativeEnd
+        ) && s.lock().unwrap().start.is_none()
         {
             let offset = session.start_ms();
             begin(
@@ -858,6 +865,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
             State::Idle => "idle",
             State::Countdown => "countdown",
             State::InMatch => "in_match",
+            State::Spectating => "spectating",
             State::TentativeEnd => "tentative_end",
         }
         .into();
@@ -2116,7 +2124,7 @@ fn recorder_status_tracks_live_identity_prompts_and_resets_per_match_cleanly() -
 #[cfg(test)]
 fn lobby_rank(points: i64) -> apex_vision::lobby::LobbyRank {
     apex_vision::lobby::LobbyRank {
-        rank_tier: "Platinum II".into(),
+        rank_tier: apex_rank::tier_for_points(points, apex_rank::Language::English).unwrap(),
         rank_points: points,
     }
 }
@@ -2237,7 +2245,7 @@ fn lobby_worker_retries_database_failure_then_attaches_candidate() -> Result<()>
     struct Panel;
     impl apex_vision::summary_ocr::OcrBackend for Panel {
         fn read(&self, _: &image::GrayImage) -> std::io::Result<String> {
-            Ok("Platinum II Total RP 10,450".into())
+            Ok("Platinum I Total RP 10,450".into())
         }
     }
     let temp = tempfile::tempdir()?;

@@ -336,8 +336,10 @@ fn simulate(req: SimulateRequest, packs: Vec<PathBuf>) -> Result<SimulationRepor
             }
             // Begin inference before HUD debounce confirms a start so short clips retain early banners.
             if active.is_none()
-                && (matches!(scene, "in_match_hud" | "summary" | "pre_match")
-                    || (scene == "other" && report.matches.is_empty() && t == 0))
+                && (matches!(
+                    scene,
+                    "in_match_hud" | "spectating" | "summary" | "pre_match"
+                ) || (scene == "other" && report.matches.is_empty() && t == 0))
             {
                 active = Some(Segment {
                     start: t,
@@ -351,6 +353,8 @@ fn simulate(req: SimulateRequest, packs: Vec<PathBuf>) -> Result<SimulationRepor
             if active.is_some() {
                 if scene == "in_match_hud" {
                     state = "InMatch"
+                } else if scene == "spectating" {
+                    state = "Spectating"
                 } else if scene == "summary" || scene == "lobby" {
                     state = "TentativeEnd"
                 }
@@ -468,7 +472,7 @@ fn replay_png_sequence() -> Result<()> {
     imageops::replace(&mut hud, &skull, 800, 760);
     let summary = build(&[("summary_tabs", 196, 20)])?;
     for (i, img) in [
-        &lobby, &hud, &hud, &hud, &hud, &summary, &lobby, &lobby, &lobby, &lobby,
+        &lobby, &hud, &hud, &hud, &hud, &hud, &hud, &hud, &summary, &lobby, &lobby, &lobby, &lobby,
     ]
     .iter()
     .enumerate()

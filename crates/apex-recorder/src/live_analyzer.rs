@@ -11,7 +11,7 @@ use apex_vision::{
     geometry::{AspectMode, FrameGeometry, unstretch_gray, unstretch_roi_rgb},
     hud_counter::{self, HudCounterTracker, HudDeltaEvent},
     layout::{self, Pack},
-    legend, minimap, ring, spectator,
+    legend, map_name, minimap, ring, spectator,
     summary_ocr::{self, SummaryStats},
 };
 use image::{
@@ -111,6 +111,7 @@ struct Snapshot {
     extra: Vec<CombatEvent>,
     path: Vec<(i64, Option<minimap::Fix>)>,
     map: Option<(String, String, u32)>,
+    declared_map: Option<map_name::MapName>,
     map_candidate: Option<(String, u32)>,
     map_hits: u8,
     map_scans: u32,
@@ -387,6 +388,11 @@ impl PlayerIdentity {
         };
         if local.next().is_some() {
             return false;
+        }
+        if data.lock().unwrap().declared_map.is_none()
+            && let Some(map) = map_name::read_legend_select_map(img, g, ocr)
+        {
+            data.lock().unwrap().declare_map(map);
         }
         if hint.is_none()
             && let Some(name) = row.username(img, g, ocr)
@@ -940,7 +946,10 @@ impl Snapshot {
                 .or_else(|| self.player_name.clone()),
             legend: self.legend.map(str::to_owned),
             map_scans: self.map_scans,
-            map: self.map.as_ref().map(|m| m.0.clone()),
+            map: self
+                .declared_map
+                .map(|map| map.name.to_owned())
+                .or_else(|| self.map.as_ref().map(|m| m.0.clone())),
             rings_count: self.rings.len() as u32,
             ring_round: self.rings.last().map_or(0, |zone| zone.round as u32),
             ring_source: self
@@ -1018,9 +1027,21 @@ impl Snapshot {
         let missing = self.missing();
         let tracks = self.tracks();
         let s = self.summary;
-        let (name, pack, side) = self
+        let declared_map = self.declared_map;
+        let (template_name, template_pack, template_side) = self
             .map
             .unwrap_or_else(|| ("未知地图".into(), String::new(), 0));
+        let name = declared_map.map_or(template_name, |map| map.name.to_owned());
+        let pack = match declared_map.and_then(|map| map.pack_id) {
+            Some(pack) => pack.to_owned(),
+            None if declared_map.is_some() => String::new(),
+            None => template_pack,
+        };
+        let side = if declared_map.is_some_and(|map| map.pack_id.is_none()) {
+            0
+        } else {
+            template_side
+        };
         let track_points = if side == 0 {
             Vec::new()
         } else {
@@ -1261,12 +1282,24 @@ fn scan_map(
 ) {
     // Register M-map pan/zoom when map artwork is available; empty map sets use the default viewport.
     static DEFAULT_PACK: std::sync::LazyLock<Pack> = std::sync::LazyLock::new(Pack::default);
-    let pack = maps.first().map_or_else(|| &*DEFAULT_PACK, |m| &m.pack);
+    let declared_map = state.lock().unwrap().declared_map;
+    if declared_map.is_some_and(|map| map.pack_id.is_none()) {
+        return;
+    }
+    let declared_pack = declared_map.and_then(|map| map.pack_id);
+    let pack = match declared_pack {
+        Some(id) => match maps.iter().find(|map| map.pack.season == id) {
+            Some(map) => &map.pack,
+            None => return,
+        },
+        None => maps.first().map_or_else(|| &*DEFAULT_PACK, |map| &map.pack),
+    };
     if ring::is_big_map_frame_with_geometry(img, pack, geometry) {
         if let Some(map) = rgb_roi(img, pack.ring_map, geometry) {
             let registration = maps
                 .iter()
                 .enumerate()
+                .filter(|(_, tracker)| declared_pack.is_none_or(|id| tracker.pack.season == id))
                 .filter_map(|(index, tracker)| {
                     tracker
                         .register_big_map(img, geometry)
@@ -1310,7 +1343,9 @@ fn scan_map(
         }
     } else if locate && !maps.is_empty() {
         let gray = imageops::grayscale(img);
-        let locked = state.lock().unwrap().map.as_ref().map(|m| m.1.clone());
+        let locked = declared_pack
+            .map(str::to_owned)
+            .or_else(|| state.lock().unwrap().map.as_ref().map(|m| m.1.clone()));
         let mut runner = 0f32;
         let mut best: Option<(usize, minimap::Fix, u32)> = None;
         for (i, m) in maps.iter_mut().enumerate() {
@@ -1328,9 +1363,10 @@ fn scan_map(
         }
         let mut s = state.lock().unwrap();
         s.map_scans += 1;
-        if let Some((i, fix, side)) =
-            best.filter(|v| v.1.confidence >= 0.38 && v.1.confidence - runner >= 0.04)
-        {
+        if let Some((i, fix, side)) = best.filter(|v| {
+            v.1.confidence >= if locked.is_some() { 0.38 } else { 0.45 }
+                && (locked.is_some() || v.1.confidence - runner >= 0.08)
+        }) {
             let m = &maps[i];
             if s.ring_pack.as_deref() != Some(&m.pack.season) {
                 if s.rings.is_empty() {
@@ -1356,6 +1392,26 @@ fn scan_map(
 }
 
 impl Snapshot {
+    fn declare_map(&mut self, map: map_name::MapName) {
+        if self.declared_map.is_some() {
+            return;
+        }
+        self.declared_map = Some(map);
+        let compatible = self
+            .map
+            .as_ref()
+            .is_some_and(|(_, season, _)| Some(season.as_str()) == map.pack_id);
+        if !compatible {
+            self.map = None;
+            self.map_candidate = None;
+            self.map_hits = 0;
+            self.path.clear();
+            self.rings.clear();
+            self.ring_calibrator = RingCalibrator::default();
+            self.ring_pack = None;
+        }
+    }
+
     fn missed_fix(&mut self, t: i64) {
         // A transient obstruction between good primary fixes used to erase
         // the whole candidate. Keep one gap, never a 26px fallback or a stale
@@ -1413,7 +1469,7 @@ impl Snapshot {
         self.path.push((t, Some(fix)));
 
         self.map_hits += 1;
-        if self.map_hits >= if fallback { 5 } else { 3 } {
+        if self.map_hits >= if fallback { 6 } else { 4 } {
             self.map = Some((pack.name_zh.clone(), pack.season.clone(), side));
         }
     }
@@ -1468,13 +1524,13 @@ fn short_fallback_run_does_not_preempt_primary_map() {
         state.record_fix(i, fix, &fallback, 26, true);
     }
     assert!(state.map.is_none());
-    for i in 4..7 {
+    for i in 4..8 {
         state.record_fix(i, fix, &primary, 93, false);
     }
     assert_eq!(state.map.unwrap().1, "primary");
-    assert_eq!(state.path.len(), 3);
+    assert_eq!(state.path.len(), 4);
     let mut state = Snapshot::default();
-    for i in 0..5 {
+    for i in 0..6 {
         state.record_fix(i, fix, &fallback, 26, true);
     }
     assert_eq!(state.map.unwrap().2, 26);
@@ -2545,7 +2601,7 @@ fn live_without_media() -> Result<()> {
         fn read(&self, img: &image::GrayImage) -> std::io::Result<String> {
             Ok(match img.get_pixel(0, 0)[0] {
                 100 => "SQUAD PLACED #3 DAMAGE 1620 ASSISTS 2",
-                200 => "Platinum II +128 RP Total RP 12450",
+                200 => "Diamond III +128 RP Total RP 12450",
                 _ => "",
             }
             .into())
@@ -2575,7 +2631,7 @@ fn live_without_media() -> Result<()> {
     };
     let skull = image::load_from_memory(include_bytes!("../../../templates/apex/icons/skull.png"))?
         .to_rgb8();
-    for t in [0, 250, 2000, 3000, 4000] {
+    for t in [0, 250, 2000, 3000, 4000, 6000] {
         let mut img = RgbImage::new(1920, 1080);
         if t < 1000 {
             imageops::replace(&mut img, &skull, 800, 760);
@@ -2602,14 +2658,15 @@ fn live_without_media() -> Result<()> {
             250 => wait(&|s| s.counts().kills == 1),
             2000 => wait(&|s| s.path.len() == 2 && s.map.is_none()),
             3000 => wait(&|s| s.summary.damage.is_some()),
-            _ => wait(&|s| s.summary.rp_delta.is_some() && s.path.len() == 3 && s.map.is_some()),
+            4000 => wait(&|s| s.summary.rp_delta.is_some() && s.path.len() == 3 && s.map.is_none()),
+            _ => wait(&|s| s.summary.rp_delta.is_some() && s.path.len() == 4 && s.map.is_some()),
         }
     }
     assert_eq!(engine.counts().unwrap().kills, 1);
     assert!(engine.counts().unwrap().summary);
     assert_eq!(
         engine.counts().unwrap().rank_tier.as_deref(),
-        Some("Platinum II")
+        Some("Diamond III")
     );
     assert_eq!(engine.counts().unwrap().rank_points, Some(12450));
     let tmp = tempfile::tempdir()?;
@@ -3021,10 +3078,11 @@ fn lock_requires_continuity_but_survives_zoom_changes() {
     }
     assert!(s.map.is_none());
     s.record_fix(6000, fix, &pack, 95, false);
-    s.record_fix(8000, fix, &pack, 133, false);
-    let review = s.review(0, 9000, Path::new("test"));
-    assert_eq!(review.track_points.len(), 4);
-    assert_eq!(review.track_points[0].map_x, review.track_points[3].map_x);
+    s.record_fix(8000, fix, &pack, 95, false);
+    s.record_fix(10000, fix, &pack, 133, false);
+    let review = s.review(0, 11000, Path::new("test"));
+    assert_eq!(review.track_points.len(), 5);
+    assert_eq!(review.track_points[0].map_x, review.track_points[4].map_x);
 }
 
 #[test]
@@ -3046,10 +3104,12 @@ fn embedded_e_district_locks_across_one_obscured_sample() {
     snap.record_fix(4000, fix, &tracker.pack, side, false);
     assert!(snap.map.is_none());
     snap.record_fix(6000, fix, &tracker.pack, side, false);
+    assert!(snap.map.is_none());
+    snap.record_fix(8000, fix, &tracker.pack, side, false);
     assert_eq!(snap.counts().map.as_deref(), Some("电涌区"));
     assert_eq!(
-        snap.review(0, 8000, Path::new("test")).track_points.len(),
-        3
+        snap.review(0, 10000, Path::new("test")).track_points.len(),
+        4
     );
 }
 
@@ -3295,7 +3355,7 @@ fn complete_settlement_does_not_need_review() {
     state.summary.placement = Some(1);
     state.summary.damage = Some(900);
     state.live_damage = Some(900);
-    state.summary.rank_tier = Some("Platinum II".into());
+    state.summary.rank_tier = Some("Platinum I".into());
     state.summary.rank_points = Some(10450);
     state.summary.rp_delta = Some(128);
     let review = state.review(1000, 2000, Path::new("match.mp4"));
@@ -3470,4 +3530,74 @@ fn cropped_card_requests_local_layout_through_worker() -> Result<()> {
     let snap = engine.drain(0, 2000, Path::new("summary.mp4"))?;
     assert_eq!(snap.summary.survival_secs, Some(788));
     Ok(())
+}
+
+#[test]
+fn unembedded_declared_map_never_falls_back_to_storm_point() {
+    let mut state = Snapshot::default();
+    let pack: Pack =
+        serde_json::from_str(include_str!("../../../packs/s2026-ranked/storm_point.json")).unwrap();
+    let fix = minimap::Fix {
+        x: 100.,
+        y: 100.,
+        confidence: 0.99,
+    };
+    for t in (0..=6000).step_by(2000) {
+        state.record_fix(t, fix, &pack, 80, false);
+    }
+    assert!(state.map.is_some() && !state.path.is_empty());
+    state.declare_map(map_name::parse_map_name("Olympus").unwrap());
+    assert!(state.map.is_none() && state.path.is_empty());
+    for t in (8000..=14000).step_by(2000) {
+        state.record_fix(t, fix, &pack, 80, false);
+    }
+    let review = state.review(0, 16000, Path::new("olympus.mp4"));
+    assert_eq!(review.game.map_name, "奥林匹斯");
+    assert_eq!(review.game.pack_id, None);
+    assert!(review.track_points.is_empty());
+
+    let mut maps = apex_pipeline::embedded_maps()
+        .map(|(pack, img)| MapTracker::new(pack, img))
+        .collect::<Vec<_>>();
+    let shared = Shared::default();
+    shared.lock().unwrap().declared_map = map_name::parse_map_name("奥林匹斯");
+    scan_map(
+        &mut maps,
+        &shared,
+        0,
+        &RgbImage::new(1920, 1080),
+        true,
+        FrameGeometry::new(1920, 1080, AspectMode::Native),
+    );
+    let snapshot = shared.lock().unwrap();
+    assert_eq!(snapshot.map_scans, 0);
+    assert_eq!(snapshot.map, None);
+    assert_eq!(snapshot.counts().map.as_deref(), Some("奥林匹斯"));
+}
+
+#[test]
+fn embedded_declared_map_invalidates_an_earlier_wrong_template_lock() {
+    let mut state = Snapshot::default();
+    let storm: Pack =
+        serde_json::from_str(include_str!("../../../packs/s2026-ranked/storm_point.json")).unwrap();
+    let fix = minimap::Fix {
+        x: 100.,
+        y: 100.,
+        confidence: 0.99,
+    };
+    for t in (0..=6000).step_by(2000) {
+        state.record_fix(t, fix, &storm, 80, false);
+    }
+    assert_eq!(state.map.as_ref().unwrap().0, "风暴点");
+    state.declare_map(map_name::parse_map_name("世界尽头").unwrap());
+    assert!(state.map.is_none());
+    assert!(state.path.is_empty());
+    assert_eq!(state.counts().map.as_deref(), Some("世界尽头"));
+    let review = state.review(0, 8000, Path::new("worlds-edge.mp4"));
+    assert_eq!(review.game.map_name, "世界尽头");
+    assert_eq!(
+        review.game.pack_id.as_deref(),
+        Some("s2026-ranked/worlds_edge")
+    );
+    assert!(review.track_points.is_empty());
 }

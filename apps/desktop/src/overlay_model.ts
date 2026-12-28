@@ -203,7 +203,15 @@ export function deriveOverlayView(
   tracker.lastSavedMatchesCount = savedCount;
   tracker.lastRankedRevision = rankedRev;
 
+  const isRecording = s.state === "recording" || s.state === "starting";
+  const isWatching = s.state === "watching";
+  const isSpectating =
+    isRecording &&
+    (s.scene_kind === "spectating" ||
+      s.match_state === "spectating" ||
+      Boolean(s.live_spectating));
   const isSelect =
+    !isSpectating &&
     (s.state === "recording" ||
       s.state === "watching" ||
       s.state === "starting") &&
@@ -211,8 +219,6 @@ export function deriveOverlayView(
       s.scene_kind === "pre_match" ||
       s.scene_kind === "countdown" ||
       s.match_state === "countdown");
-  const isRecording = s.state === "recording" || s.state === "starting";
-  const isWatching = s.state === "watching";
   const mapName = cleanText(s.live_map_name) ?? cleanText(s.live_map);
   const ringRound = s.live_ring_round ?? rings;
   const calibrated =
@@ -222,6 +228,7 @@ export function deriveOverlayView(
   const hudRound = s.live_hud_ring_round || Math.max(1, ringRound);
   const canHint =
     isRecording &&
+    !isSpectating &&
     (s.scene_kind === "in_match" || s.scene_kind === "in_match_hud") &&
     elapsed >= RING_HINT_AFTER_SECS &&
     s.live_player_alive !== false &&
@@ -275,7 +282,7 @@ export function deriveOverlayView(
         ? "💡 按一下 M 开大地图，可记录本轮毒圈"
         : "💡 按一下 M 开大地图，辅助识别地图与毒圈",
     };
-  } else if (isRecording && elapsed < MATCH_START_NOTICE_SECS) {
+  } else if (isRecording && !isSpectating && elapsed < MATCH_START_NOTICE_SECS) {
     promptLine = {
       tone: "info",
       text: s.auto === false ? "🎬 手动录制已开启" : "🎬 已开始录制新对局",
@@ -313,6 +320,10 @@ export function deriveOverlayView(
       isRecording && (s.live_knocks ?? 0) > 0
         ? `选人中 · 新局开始 · 击倒 ${s.live_knocks}`
         : "选人中 · 新局开始";
+  } else if (isSpectating) {
+    dot = "rec";
+    const fps = Math.round(s.actual_fps ?? 0) || "–";
+    headerLeft = `观战中 · ${fps}fps · 击倒 ${s.live_knocks ?? 0}`;
   } else if (isRecording) {
     dot = "rec";
     const fps = Math.round(s.actual_fps ?? 0) || "–";

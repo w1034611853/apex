@@ -45,9 +45,10 @@ describe("buildRpTrend", () => {
         match(4, 10),
       ]).points.map((p) => p.rp),
     ).toEqual([10170, 10200, 10450, 10470, 10480]);
-    expect(rankForRp(10450).name).toBe("白金");
-    expect(rankForRp(10450, "白金 II").name).toBe("白金 II");
-    expect(rankForRp(14999).name).toBe("钻石");
+    expect(rankForRp(10450).name).toBe("白金 I");
+    expect(rankForRp(10450, "白金 I").name).toBe("白金 I");
+    expect(rankForRp(14999).name).toBe("钻石 I");
+    expect(rankForRp(11792, "钻石 III").name).toBe("钻石 IV");
   });
 
   test("uses a persisted manual initial RP only when no total RP exists", () => {
@@ -76,10 +77,23 @@ describe("buildRpTrend", () => {
     });
   });
 
-  test("maps RP boundaries to Apex rank names and colors", () => {
-    expect(rankForRp(2999).name).toBe("青铜");
-    expect(rankForRp(3000).name).toBe("白银");
-    expect(rankForRp(11000).name).toBe("钻石");
+  test("maps every 2026 division boundary to Apex rank names and colors", () => {
+    for (const [base, span, name] of [
+      [1000, 500, "青铜"],
+      [3000, 500, "白银"],
+      [5000, 750, "黄金"],
+      [8000, 750, "白金"],
+      [11000, 1000, "钻石"],
+    ] as const) {
+      for (const [index, division] of ["IV", "III", "II", "I"].entries()) {
+        const low = base + index * span;
+        expect(rankForRp(low).name).toBe(`${name} ${division}`);
+        expect(rankForRp(low + span - 1).name).toBe(`${name} ${division}`);
+      }
+    }
+    expect(rankForRp(11393, "钻石 III").name).toBe("钻石 IV");
+    expect(rankForRp(11792, "钻石 III").name).toBe("钻石 IV");
+    expect(rankForRp(12000).name).toBe("钻石 III");
     expect(rankForRp(15000)).toMatchObject({ name: "大师", color: "#b58ce2" });
   });
 });

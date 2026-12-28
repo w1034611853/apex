@@ -521,3 +521,33 @@ test("ring M-key hint fires once per HUD round and stays silent while spectating
     ).toBeNull();
   }
 });
+
+test("spectating shows one stable phase and suppresses start and M-key prompts", () => {
+  const tracker = createOverlayTracker();
+  const status = baseStatus({
+    scene_kind: "spectating",
+    match_state: "spectating",
+    live_spectating: true,
+    live_player_alive: false,
+    live_match_elapsed_secs: 1,
+    live_hud_ring_round: 2,
+    last_event: { seq: 8, kind: "match_started", title: "开始录制" },
+  });
+  for (const now of [1000, 2000, 31000, 90000]) {
+    const view = deriveOverlayView(tracker, status, now);
+    expect(view.headerLeft).toBe("观战中 · 54fps · 击倒 0");
+    expect(view.promptLine).toBeNull();
+  }
+  const respawned = deriveOverlayView(
+    tracker,
+    baseStatus({
+      scene_kind: "in_match",
+      match_state: "in_match",
+      live_spectating: false,
+      live_player_alive: true,
+      live_match_elapsed_secs: 95,
+    }),
+    95000,
+  );
+  expect(respawned.headerLeft).toBe("自动 REC · 54fps · 击倒 0");
+});

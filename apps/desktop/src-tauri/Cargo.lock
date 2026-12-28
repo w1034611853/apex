@@ -110,12 +110,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "apex-rank"
+version = "0.1.0"
+
+[[package]]
 name = "apex-recorder"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "apex-events",
  "apex-pipeline",
+ "apex-rank",
  "apex-store",
  "apex-vision",
  "image",
@@ -133,6 +138,7 @@ dependencies = [
 name = "apex-store"
 version = "0.1.0"
 dependencies = [
+ "apex-rank",
  "rusqlite",
  "serde",
  "serde_json",
@@ -146,6 +152,7 @@ dependencies = [
 name = "apex-vision"
 version = "0.1.0"
 dependencies = [
+ "apex-rank",
  "image",
  "regex",
  "serde",

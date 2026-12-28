@@ -400,60 +400,7 @@ fn summary_rois_accept_non_native_aspect_ratios() {
 }
 
 fn rank_base(tier: &str) -> Option<i64> {
-    let normalized = tier.to_ascii_lowercase();
-    if ["菜鸟", "菜鳥", "rookie"]
-        .iter()
-        .any(|v| normalized.contains(v))
-    {
-        Some(0)
-    } else if ["青铜", "青銅", "bronze"]
-        .iter()
-        .any(|v| normalized.contains(v))
-    {
-        Some(1000)
-    } else if ["白银", "白銀", "silver"]
-        .iter()
-        .any(|v| normalized.contains(v))
-    {
-        Some(3000)
-    } else if ["黄金", "黃金", "gold"]
-        .iter()
-        .any(|v| normalized.contains(v))
-    {
-        Some(5000)
-    } else if ["白金", "铂金", "鉑金", "platinum"]
-        .iter()
-        .any(|v| normalized.contains(v))
-    {
-        Some(8000)
-    } else if ["钻石", "鑽石", "diamond"]
-        .iter()
-        .any(|v| normalized.contains(v))
-    {
-        Some(11000)
-    } else if ["大师", "大師", "猎杀", "獵殺", "master", "predator"]
-        .iter()
-        .any(|v| normalized.contains(v))
-    {
-        Some(15000)
-    } else {
-        None
-    }
-}
-
-fn rank_division_offset(tier: &str) -> Option<i64> {
-    let normalized = tier.to_ascii_uppercase();
-    if normalized.ends_with(" IV") || normalized.ends_with('Ⅳ') {
-        Some(0)
-    } else if normalized.ends_with(" III") || normalized.ends_with('Ⅲ') {
-        Some(1000)
-    } else if normalized.ends_with(" II") || normalized.ends_with('Ⅱ') {
-        Some(2000)
-    } else if normalized.ends_with(" I") || normalized.ends_with('Ⅰ') {
-        Some(3000)
-    } else {
-        None
-    }
+    apex_rank::major_floor(tier)
 }
 
 fn previous_major_name(next: &str) -> Option<&'static str> {
@@ -485,14 +432,14 @@ fn previous_major_name(next: &str) -> Option<&'static str> {
 
 pub(crate) fn previous_rank_tier(next: &str) -> Option<String> {
     let base = rank_base(next)?;
-    if let Some(offset) = rank_division_offset(next) {
+    if let Some(division) = apex_rank::division(next) {
         let (name, _) = next.rsplit_once(' ')?;
-        return Some(match offset {
-            0 if base == 1000 => previous_major_name(next)?.into(),
-            0 => format!("{} I", previous_major_name(next)?),
-            1000 => format!("{name} IV"),
-            2000 => format!("{name} III"),
-            3000 => format!("{name} II"),
+        return Some(match division {
+            4 if base == 1000 => previous_major_name(next)?.into(),
+            4 => format!("{} I", previous_major_name(next)?),
+            3 => format!("{name} IV"),
+            2 => format!("{name} III"),
+            1 => format!("{name} II"),
             _ => return None,
         });
     }
@@ -501,9 +448,7 @@ pub(crate) fn previous_rank_tier(next: &str) -> Option<String> {
 
 pub(crate) fn next_tier_threshold(next: &str) -> Option<i64> {
     let base = rank_base(next)?;
-    rank_division_offset(next)
-        .map(|offset| base + offset)
-        .or_else(|| (base == 15000).then_some(base))
+    apex_rank::division_floor(next).or_else(|| (base == 15000).then_some(base))
 }
 
 pub fn absolute_rank_points(tier: Option<&str>, points: Option<i64>) -> Option<i64> {
@@ -511,7 +456,7 @@ pub fn absolute_rank_points(tier: Option<&str>, points: Option<i64>) -> Option<i
     let Some(tier) = tier else {
         return (points >= 1000).then_some(points);
     };
-    (points >= rank_base(tier)?).then_some(points)
+    apex_rank::contains(tier, points).then_some(points)
 }
 
 pub struct AutoOcrBackend;
@@ -907,8 +852,8 @@ fn localized_screens() {
     for (summary, rank, tier) in [
         (
             "第3名 传奇：恶灵 击杀4 助攻2 参与1 伤害1620 存活时间12:34",
-            "铂金 II 排位分 +128 总积分12450",
-            "铂金 II",
+            "钻石 III 排位分 +128 总积分12450",
+            "钻石 III",
         ),
         (
             "3/20 傳奇：惡靈 擊殺4 助攻2 參與1 傷害1620 生存時間12:34",
@@ -917,8 +862,8 @@ fn localized_screens() {
         ),
         (
             "#3 Legend: Wraith KILLS 4 ASSISTS 2 PARTICIPATIONS 1 DAMAGE 1620 SURVIVED 12:34",
-            "Platinum II +128 RP Total RP 12,450",
-            "Platinum II",
+            "Diamond III +128 RP Total RP 12,450",
+            "Diamond III",
         ),
     ] {
         let mut s = semantic(summary);
@@ -993,7 +938,7 @@ fn squad_ocr_isolates_player_and_merges_rank() {
                     "小队排名 第 1 击杀/助攻/击倒 5/5/5 造成伤害 1,800 生存时间 13:08"
                 }
                 (2000, 1125) if img.get_pixel(0, 0)[0] == 1 => {
-                    "Platinum II +128 RP Total RP 12,450"
+                    "Diamond III +128 RP Total RP 12,450"
                 }
                 _ => panic!("unexpected OCR region"),
             }
@@ -1055,7 +1000,7 @@ fn division_local_and_implausible_total_rp_are_rejected() {
         ("Platinum I", 951, None),
         ("白金 I", 203, None),
         ("白金", 203, None),
-        ("白金 I", 11203, Some(11203)),
+        ("钻石 IV", 11203, Some(11203)),
         ("钻石 IV", 999, None),
         ("钻石 IV", 11999, Some(11999)),
         ("大师", 14999, None),

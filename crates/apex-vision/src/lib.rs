@@ -6,6 +6,7 @@ pub mod hud_counter;
 pub mod layout;
 pub mod legend;
 pub mod lobby;
+pub mod map_name;
 pub mod minimap;
 pub mod ppocr;
 pub mod ring;

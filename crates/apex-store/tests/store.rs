@@ -13,7 +13,7 @@ fn sample(id: &str, map: &str) -> Review {
         stats: Some(Stats {
             kills: Some(3),
             rp_delta: Some(-5),
-            rank_tier: Some("铂金 II".into()),
+            rank_tier: Some("钻石 III".into()),
             rank_points: Some(12450),
             ..Default::default()
         }),
@@ -86,7 +86,7 @@ fn ranked_stats_arrive_after_summary_save() -> rusqlite::Result<()> {
     db.save(&review)?;
     assert!(db.update_match_ranked_stats(
         "summary-first",
-        Some("白金 II"),
+        Some("钻石 III"),
         Some(12450),
         Some(128),
     )?);
@@ -96,7 +96,7 @@ fn ranked_stats_arrive_after_summary_save() -> rusqlite::Result<()> {
             kills: Some(2),
             assists: Some(1),
             damage: Some(664),
-            rank_tier: Some("白金 II".into()),
+            rank_tier: Some("钻石 III".into()),
             rank_points: Some(12450),
             rp_delta: Some(128),
             ..Default::default()
@@ -335,7 +335,7 @@ fn account_queries_are_isolated_and_include_legacy_matches() -> rusqlite::Result
             .collect::<Vec<_>>(),
         [("MisakaMikoto008", 2, 40), ("xgboost", 1, 30), ("", 1, 20),]
     );
-    assert_eq!(accounts[0].latest_rank_tier.as_deref(), Some("钻石 I"));
+    assert_eq!(accounts[0].latest_rank_tier.as_deref(), Some("大师"));
     assert_eq!(accounts[0].latest_rank_points, Some(20000));
     let heat = db.heatmap_for_account("Olympus", Some("xgboost"))?;
     assert_eq!(heat.len(), 3);
@@ -601,7 +601,7 @@ fn implausible_ranked_stats_are_rejected_on_save_and_update() -> rusqlite::Resul
     assert_eq!((stats.rp_delta, stats.rank_points), (None, None));
 
     assert!(!db.update_match_ranked_stats("champion", Some("白金 I"), Some(203), Some(-8),)?);
-    assert!(db.update_match_ranked_stats("champion", Some("白金 I"), Some(11203), Some(203),)?);
+    assert!(db.update_match_ranked_stats("champion", Some("钻石 IV"), Some(11203), Some(203),)?);
     Ok(())
 }
 
@@ -673,7 +673,7 @@ fn review_migration_and_manual_match_details_round_trip() -> rusqlite::Result<()
         assists: Some(3),
         knocks: Some(7),
         damage: Some(1800),
-        rank_tier: Some("Platinum II".into()),
+        rank_tier: Some("Platinum I".into()),
         rank_points: Some(10450),
         rp_delta: Some(128),
         account_name: " MisakaMikoto008 ".into(),
@@ -710,7 +710,7 @@ fn review_migration_and_manual_match_details_round_trip() -> rusqlite::Result<()
             stats.rank_points,
             stats.rp_delta
         ),
-        (Some("Platinum II"), Some(10450), Some(128))
+        (Some("Platinum I"), Some(10450), Some(128))
     );
     Ok(())
 }
@@ -746,7 +746,7 @@ fn hwapex_outbox_is_idempotent_and_survives_match_replacement() -> rusqlite::Res
     assert!(uuid::Uuid::parse_str(&first.client_match_uuid).is_ok());
     let payload: serde_json::Value = serde_json::from_str(&first.payload_json).unwrap();
     assert_eq!(payload["capture"], "live");
-    assert_eq!(payload["division"], 2);
+    assert_eq!(payload["division"], 3);
     assert_eq!(payload["started_at"], "2023-11-14T22:13:20Z");
 
     db.save(&review)?;
@@ -829,7 +829,7 @@ fn outbox_rechecks_provenance_binding_and_revision() -> rusqlite::Result<()> {
     db.save(&review)?;
     assert!(!db.mark_hwapex_synced(&old, 1)?);
     assert_eq!(next(&db)?.unwrap().remote_account_id, "another");
-    db.apply_lobby_differential("m", "Platinum II", 10450, 128)?;
+    db.apply_lobby_differential("m", "Platinum I", 10450, 128)?;
     assert!(next(&db)?.is_none());
     db.save(&review)?;
     db.delete_account("Local")?;
@@ -849,12 +849,12 @@ fn manual_review_is_authoritative_and_preserves_other_notes() -> rusqlite::Resul
     r.game.needs_review = true;
     r.game.review_note = Some("缺少伤害".into());
     db.save(&r)?;
-    db.apply_lobby_differential("manual", "白金 II", 10450, 128)?;
+    db.apply_lobby_differential("manual", "白金 I", 10450, 128)?;
     assert_eq!(
         db.review("manual")?.unwrap().game.review_note.as_deref(),
         Some("缺少伤害；排位分待核对")
     );
-    db.apply_lobby_differential("manual", "白金 II", 10450, 128)?;
+    db.apply_lobby_differential("manual", "白金 I", 10450, 128)?;
     assert_eq!(
         db.review("manual")?.unwrap().game.review_note.as_deref(),
         Some("缺少伤害")
@@ -870,7 +870,7 @@ fn manual_review_is_authoritative_and_preserves_other_notes() -> rusqlite::Resul
         assists: None,
         knocks: None,
         damage: None,
-        rank_tier: Some("白金 II".into()),
+        rank_tier: Some("白金 I".into()),
         rank_points: Some(800),
         rp_delta: Some(10),
         account_name: "B".into(),
@@ -882,7 +882,7 @@ fn manual_review_is_authoritative_and_preserves_other_notes() -> rusqlite::Resul
         db.next_hwapex_outbox_job("http://localhost:18080", "7", 0)?
             .is_none()
     );
-    assert!(!db.apply_lobby_differential("manual", "白金 II", 10480, 30)?);
+    assert!(!db.apply_lobby_differential("manual", "白金 I", 10480, 30)?);
     assert!(!db.update_match_ranked_stats("manual", None, None, Some(32))?);
     db.backfill_session_account(&["manual".into()], "C")?;
     let saved = db.review("manual")?.unwrap();
@@ -899,7 +899,7 @@ fn unchanged_lobby_total_is_not_ranked_evidence() -> rusqlite::Result<()> {
     r.game.mode = "unknown".into();
     r.stats = Some(Stats::default());
     db.save(&r)?;
-    assert!(!db.apply_lobby_differential("casual", "Platinum II", 10450, 0)?);
+    assert!(!db.apply_lobby_differential("casual", "Platinum I", 10450, 0)?);
     let saved = db.review("casual")?.unwrap();
     assert_eq!(saved.game.mode, "unknown");
     assert!(saved.stats.unwrap().rp_delta.is_none());
@@ -952,8 +952,8 @@ fn new_principal_is_the_only_destination_for_local_account() -> rusqlite::Result
 #[test]
 fn lobby_replaces_pre_match_badge_and_balance_together() -> rusqlite::Result<()> {
     for (before, start, after, end, division) in [
-        ("白金 II", 10990, "Diamond IV", 11020, 4),
-        ("钻石 IV", 11010, "Platinum II", 10980, 2),
+        ("白金 I", 10990, "Diamond IV", 11020, 4),
+        ("钻石 IV", 11010, "Platinum I", 10980, 1),
         ("钻石 IV", 11990, "Diamond III", 12020, 3),
     ] {
         let mut db = Store::open(":memory:")?;
@@ -995,5 +995,26 @@ fn lobby_replaces_pre_match_badge_and_balance_together() -> rusqlite::Result<()>
             assert!(next(&db)?.is_none());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn trusted_total_rp_replaces_a_contradictory_stored_division() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let mut review = sample("rank-consistency", "World's Edge");
+    review.stats = Some(Stats {
+        rank_tier: Some("钻石 III".into()),
+        rank_points: Some(11792),
+        ..Default::default()
+    });
+    db.save(&review)?;
+    let stats = db.stats("rank-consistency")?.unwrap();
+    assert_eq!(stats.rank_tier.as_deref(), Some("钻石 IV"));
+    assert_eq!(stats.rank_points, Some(11792));
+
+    assert!(!db.update_match_ranked_stats("rank-consistency", Some("钻石 III"), None, None,)?);
+    let stats = db.stats("rank-consistency")?.unwrap();
+    assert_eq!(stats.rank_tier.as_deref(), Some("钻石 IV"));
+    assert_eq!(stats.rank_points, Some(11792));
     Ok(())
 }

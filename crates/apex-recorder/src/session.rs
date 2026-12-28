@@ -93,6 +93,7 @@ pub struct Session<S> {
     start: u64,
     markers: Vec<u64>,
     summary: Option<PathBuf>,
+    alive_hud_since: Option<u64>,
     queue: Option<Queue>,
     pub(crate) auto_analyze: bool,
     pub(crate) before_enqueue: Option<Box<dyn Fn(&CompletedRecording) -> Result<()> + Send>>,
@@ -120,6 +121,7 @@ impl<S: RecordingSink> Session<S> {
             start: 0,
             markers: vec![],
             summary: None,
+            alive_hud_since: None,
             queue,
             auto_analyze: true,
             before_enqueue: None,
@@ -138,7 +140,10 @@ impl<S: RecordingSink> Session<S> {
     }
     pub fn bookmark(&mut self, t: u64) -> Result<()> {
         ensure!(
-            matches!(self.state, State::InMatch | State::TentativeEnd) && t >= self.start,
+            matches!(
+                self.state,
+                State::InMatch | State::Spectating | State::TentativeEnd
+            ) && t >= self.start,
             "outside match"
         );
         self.markers.push(t - self.start);
@@ -176,7 +181,10 @@ impl<S: RecordingSink> Session<S> {
         // Scene samples may arrive just inside the tracker debounce interval.
         if scene.match_context
             && summary.is_some()
-            && matches!(self.state, State::InMatch | State::TentativeEnd)
+            && matches!(
+                self.state,
+                State::InMatch | State::Spectating | State::TentativeEnd
+            )
         {
             self.summary = summary;
         }
@@ -186,11 +194,29 @@ impl<S: RecordingSink> Session<S> {
         let events = self.tracker.feed(t as f64 / 1000., scene)?;
         self.last = Some(t);
         let done = self.apply(events)?;
-        if matches!(self.state, State::InMatch | State::TentativeEnd) {
-            if scene.kind == "lobby" || scene.match_context {
+        if scene.kind != "in_match_hud" {
+            self.alive_hud_since = None;
+        }
+        if matches!(
+            self.state,
+            State::InMatch | State::Spectating | State::TentativeEnd
+        ) {
+            if scene.match_context {
+                self.state = State::TentativeEnd
+            } else if scene.kind == "lobby" && self.state != State::Spectating {
                 self.state = State::TentativeEnd
             } else if scene.kind == "in_match_hud" {
-                self.state = State::InMatch
+                if self.state == State::Spectating {
+                    let first = *self.alive_hud_since.get_or_insert(t);
+                    if t.saturating_sub(first) >= 2000 {
+                        self.state = State::InMatch;
+                        self.alive_hud_since = None;
+                    }
+                } else {
+                    self.state = State::InMatch
+                }
+            } else if scene.kind == "spectating" {
+                self.state = State::Spectating
             }
         }
         Ok(done)
@@ -347,5 +373,65 @@ fn live_select_rollover_isolates_recordings_and_markers() -> Result<()> {
     assert_ne!(first.path, second.path);
     assert_eq!(second.summary, None);
     assert!(second.bookmarks.is_empty());
+    Ok(())
+}
+
+#[test]
+fn spectating_is_a_first_class_session_phase_until_a_confirmed_boundary() -> Result<()> {
+    let mut session = Session::build(FileSink(["a".into(), "b".into()].into()), 10000, None)?;
+    session.feed(0, &SceneFrame::legend_select(), None)?;
+    session.feed(1000, &SceneFrame::new("in_match_hud"), None)?;
+    session.feed(2000, &SceneFrame::new("spectating"), None)?;
+    assert_eq!(session.state(), State::Spectating);
+    for (t, kind) in [
+        (3000, "other"),
+        (4000, "lobby"),
+        (5000, "spectating"),
+        (6000, "other"),
+    ] {
+        assert!(session.feed(t, &SceneFrame::new(kind), None)?.is_none());
+        assert_eq!(session.state(), State::Spectating);
+    }
+    assert_eq!(session.state(), State::Spectating);
+    session.feed(7000, &SceneFrame::new("in_match_hud"), None)?;
+    assert_eq!(session.state(), State::Spectating);
+    session.feed(8000, &SceneFrame::new("other"), None)?;
+    assert_eq!(session.state(), State::Spectating);
+    for t in [9000, 10000, 11000] {
+        session.feed(t, &SceneFrame::new("in_match_hud"), None)?;
+    }
+    assert_eq!(session.state(), State::InMatch);
+    session.feed(12000, &SceneFrame::new("spectating"), None)?;
+    let mut summary = SceneFrame::new("summary");
+    summary.match_context = true;
+    session.feed(13000, &summary, None)?;
+    assert!(
+        session
+            .feed(14000, &SceneFrame::legend_select(), None)?
+            .is_none()
+    );
+    let done = session
+        .feed(15000, &SceneFrame::legend_select(), None)?
+        .unwrap();
+    assert_eq!(done.path, PathBuf::from("a"));
+    assert_eq!(session.state(), State::InMatch);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires APEX_SPECTATOR_JPEG"]
+fn real_spectator_hud_is_a_spectating_scene() -> Result<()> {
+    let rgb = image::open(std::env::var("APEX_SPECTATOR_JPEG")?)?.to_rgb8();
+    let (width, height) = rgb.dimensions();
+    let mut bgr = rgb.into_raw();
+    for pixel in bgr.chunks_exact_mut(3) {
+        pixel.swap(0, 2);
+    }
+    let scene = classify(
+        &bundled_matcher()?,
+        Image::new(width as usize, height as usize, 3, bgr)?,
+        apex_vision::geometry::AspectMode::Auto,
+    )?;
+    assert_eq!(scene.kind, "spectating", "{scene:?}");
     Ok(())
 }

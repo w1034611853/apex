@@ -1,13 +1,13 @@
 import type { Row } from "./data";
 
 export const rankTiers = [
-  { name: "菜鸟", rp: 0, color: "#95ac9b" },
-  { name: "青铜", rp: 1000, color: "#b58b67" },
-  { name: "白银", rp: 3000, color: "#b8c4d2" },
-  { name: "黄金", rp: 5000, color: "#e8bd62" },
-  { name: "白金", rp: 8000, color: "#63c7c5" },
-  { name: "钻石", rp: 11000, color: "#879ceb" },
-  { name: "大师", rp: 15000, color: "#b58ce2" },
+  { name: "菜鸟", english: "Rookie", rp: 0, span: 1000, color: "#95ac9b" },
+  { name: "青铜", english: "Bronze", rp: 1000, span: 500, color: "#b58b67" },
+  { name: "白银", english: "Silver", rp: 3000, span: 500, color: "#b8c4d2" },
+  { name: "黄金", english: "Gold", rp: 5000, span: 750, color: "#e8bd62" },
+  { name: "白金", english: "Platinum", rp: 8000, span: 750, color: "#63c7c5" },
+  { name: "钻石", english: "Diamond", rp: 11000, span: 1000, color: "#879ceb" },
+  { name: "大师", english: "Master", rp: 15000, span: 0, color: "#b58ce2" },
 ] as const;
 
 export type RpTrendPoint = {
@@ -26,9 +26,22 @@ export type RpTrend = {
 };
 
 export function rankForRp(rp: number, raw?: string | null) {
-  const inferred =
+  const major =
     [...rankTiers].reverse().find((tier) => rp >= tier.rp) ?? rankTiers[0];
-  return raw?.trim() ? { ...inferred, name: raw.trim() } : inferred;
+  const division =
+    major.rp === 0 || major.rp === 15000
+      ? ""
+      : ` ${["IV", "III", "II", "I"][Math.floor((rp - major.rp) / major.span)]}`;
+  const inferred = { ...major, name: `${major.name}${division}` };
+  const candidate = raw?.trim();
+  if (
+    candidate &&
+    (candidate === inferred.name ||
+      candidate.toLowerCase() === `${major.english}${division}`.toLowerCase())
+  ) {
+    return { ...inferred, name: candidate };
+  }
+  return inferred;
 }
 
 export function buildRpTrend(

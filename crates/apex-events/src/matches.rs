@@ -31,6 +31,8 @@ pub struct MatchTracker {
     post_match: bool,
     backdate_openings: bool,
     opening_hint: Option<f64>,
+    spectating: bool,
+    spectate_select: Option<f64>,
     finished: bool,
     pub matches: Vec<Match>,
     pub events: Vec<MatchEvent>,
@@ -59,6 +61,8 @@ impl MatchTracker {
             post_match: false,
             backdate_openings: false,
             opening_hint: None,
+            spectating: false,
+            spectate_select: None,
             finished: false,
             matches: vec![],
             events: vec![],
@@ -87,6 +91,8 @@ impl MatchTracker {
         self.hud_first = None;
         self.opening_hint = None;
         self.post_match = false;
+        self.spectating = false;
+        self.spectate_select = None;
         self.event("match_start", t, reason);
     }
     fn end(&mut self, t: f64, reason: &str) {
@@ -132,6 +138,11 @@ impl MatchTracker {
         if gap || self.opening_hint.is_some_and(|v| t - v > 180.) {
             self.opening_hint = None;
         }
+        let full_select =
+            scene.kind == "pre_match" && scene.scores.get("legend_select") == Some(&1.);
+        if gap || !full_select {
+            self.spectate_select = None;
+        }
         if self.backdate_openings
             && self.active.is_none()
             && self.pending.is_none()
@@ -151,9 +162,28 @@ impl MatchTracker {
             }
         }
         match scene.kind {
+            "spectating" if self.active.is_some() => {
+                self.spectating = true;
+                self.selecting = false;
+                self.post_match = false;
+                self.end_pending = None;
+            }
             "pre_match" => {
-                let select = scene.scores.get("legend_select") == Some(&1.);
-                if select && self.active.is_some() && (self.selecting || !self.post_match) {
+                let select = full_select;
+                if select && self.active.is_some() && self.spectating {
+                    self.pre_last = Some(t);
+                    self.recover_initial = false;
+                    self.opening_hint = None;
+                    self.end_pending = None;
+                    let first = *self.spectate_select.get_or_insert(t);
+                    if t > first && t - first <= self.max_gap {
+                        self.end(t, "next_match");
+                        let start = self.pending.take().unwrap_or(first);
+                        self.hud_resume_allowed = true;
+                        self.start(start, "legend_select");
+                        self.selecting = true;
+                    }
+                } else if select && self.active.is_some() && (self.selecting || !self.post_match) {
                     // Repeated picks and false squad rails during live gameplay stay in this match.
                     self.pre_last = Some(t);
                 } else if select {
@@ -202,6 +232,12 @@ impl MatchTracker {
             }
             "in_match_hud" => {
                 self.selecting = false;
+                if self.spectating {
+                    let first = *self.hud_first.get_or_insert(t);
+                    if t - first >= 2. {
+                        self.spectating = false;
+                    }
+                }
                 self.end_pending = None;
                 self.post_match = false;
                 if let Some(start) = self.pending.take() {
@@ -226,7 +262,8 @@ impl MatchTracker {
         if scene.kind != "lobby" {
             self.end_pending = None;
         }
-        if scene.kind == "lobby" && self.end_pending.is_some_and(|v| t - v >= self.end_delay) {
+        let lobby_delay = if self.spectating { 5. } else { self.end_delay };
+        if scene.kind == "lobby" && self.end_pending.is_some_and(|v| t - v >= lobby_delay) {
             self.settle();
         }
         Ok(self.events[n..].to_vec())
@@ -383,4 +420,97 @@ fn only_sustained_lobby_finalizes_without_a_new_select() {
             .unwrap();
     }
     assert_eq!(tracker.matches.len(), 1);
+}
+
+#[test]
+fn long_spectating_never_splits_and_respawn_stays_in_the_same_match() {
+    let mut tracker = MatchTracker::new(1.).unwrap().confirm_next_opening();
+    let spectating = SceneFrame::new("spectating");
+    let hud = SceneFrame::new("in_match_hud");
+    let mut blank = SceneFrame::new("other");
+    blank.blank = true;
+    tracker.feed(0., &SceneFrame::legend_select()).unwrap();
+    tracker.feed(1., &hud).unwrap();
+    for t in 2..=80 {
+        let scene = match t % 9 {
+            0 => &blank,
+            1 => &SceneFrame::new("other"),
+            2 => &SceneFrame::new("pre_match"),
+            3 => &SceneFrame::new("lobby"),
+            4 => &hud,
+            _ => &spectating,
+        };
+        let events = tracker.feed(t as f64, scene).unwrap();
+        assert!(
+            events.is_empty(),
+            "unexpected transition at {t}: {events:?}"
+        );
+    }
+    assert_eq!(tracker.matches, []);
+    assert_eq!(
+        tracker
+            .events
+            .iter()
+            .filter(|e| e.r#type == "match_start")
+            .count(),
+        1
+    );
+
+    tracker.feed(81., &hud).unwrap();
+    tracker.feed(82., &spectating).unwrap();
+    let mut summary = SceneFrame::new("summary");
+    summary.match_context = true;
+    tracker.feed(83., &summary).unwrap();
+    assert!(
+        tracker
+            .feed(84., &SceneFrame::legend_select())
+            .unwrap()
+            .is_empty()
+    );
+    let events = tracker.feed(85., &SceneFrame::legend_select()).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.r#type.as_str())
+            .collect::<Vec<_>>(),
+        ["match_end", "match_start"]
+    );
+    assert_eq!(
+        tracker.matches,
+        [Match {
+            start: 0.,
+            end: 85.
+        }]
+    );
+    assert_eq!(
+        tracker
+            .events
+            .iter()
+            .filter(|e| e.r#type == "match_start")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn only_sustained_lobby_can_end_spectating_without_a_new_select() {
+    let mut tracker = MatchTracker::new(1.).unwrap().confirm_next_opening();
+    tracker.feed(0., &SceneFrame::legend_select()).unwrap();
+    tracker.feed(1., &SceneFrame::new("in_match_hud")).unwrap();
+    tracker.feed(2., &SceneFrame::new("spectating")).unwrap();
+    for t in 3..=6 {
+        assert!(
+            tracker
+                .feed(t as f64, &SceneFrame::new("lobby"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    tracker.feed(7., &SceneFrame::new("spectating")).unwrap();
+    for t in 8..=12 {
+        tracker.feed(t as f64, &SceneFrame::new("lobby")).unwrap();
+    }
+    assert!(tracker.matches.is_empty());
+    tracker.feed(13., &SceneFrame::new("lobby")).unwrap();
+    assert_eq!(tracker.matches, [Match { start: 0., end: 8. }]);
 }

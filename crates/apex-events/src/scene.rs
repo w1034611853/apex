@@ -2,7 +2,7 @@ use crate::{
     cv::{self, Image, Interpolation},
     layout::Layout,
 };
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use std::{collections::BTreeMap, path::Path};
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct SceneFrame {
@@ -69,7 +69,9 @@ impl SceneMatcher {
             bail!("Scene frame must have three BGR channels");
         }
         if frame.width < 640 || frame.height < 360 {
-            bail!("Current scene settings require at least 640×360; provide a scene ROI or a larger full frame");
+            bail!(
+                "Current scene settings require at least 640×360; provide a scene ROI or a larger full frame"
+            );
         }
         let gray = if frame.channels == 3 {
             cv::gray(frame)?
@@ -114,20 +116,24 @@ impl SceneMatcher {
         }
         // Map geometry can match loading borders; a visible minimap and health HUD rule out loading.
         if kind != "lobby" {
+            let spectator_minimap = score("spectator_minimap")?;
+            let spectator_health = score("spectator_health")?;
             let mut minimap = score("minimap_border")?;
             if minimap < 0.6 {
                 minimap = score("ranked_minimap")?;
             }
             if minimap < 0.6 {
-                minimap = score("spectator_minimap")?;
+                minimap = spectator_minimap;
             }
-            if minimap >= 0.6 || score("control_objectives")? >= 0.8 {
+            if spectator_minimap >= 0.35 && spectator_health >= 0.75 {
+                kind = "spectating";
+            } else if minimap >= 0.6 || score("control_objectives")? >= 0.8 {
                 let mut health = score("health_border")?;
                 if health < 0.6 {
                     health = score("ranked_health")?;
                 }
                 if health < 0.6 {
-                    health = score("spectator_health")?;
+                    health = spectator_health;
                 }
                 if health >= 0.6 {
                     kind = "in_match_hud";

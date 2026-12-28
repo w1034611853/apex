@@ -88,31 +88,7 @@ pub struct Stats {
     pub rank_points: Option<i64>,
 }
 fn rank_floor(tier: &str) -> Option<i64> {
-    let tier = tier.to_ascii_lowercase();
-    let floor = if ["菜鸟", "菜鳥", "rookie"].iter().any(|v| tier.contains(v)) {
-        0
-    } else if ["青铜", "青銅", "bronze"].iter().any(|v| tier.contains(v)) {
-        1000
-    } else if ["白银", "白銀", "silver"].iter().any(|v| tier.contains(v)) {
-        3000
-    } else if ["黄金", "黃金", "gold"].iter().any(|v| tier.contains(v)) {
-        5000
-    } else if ["白金", "铂金", "鉑金", "platinum"]
-        .iter()
-        .any(|v| tier.contains(v))
-    {
-        8000
-    } else if ["钻石", "鑽石", "diamond"].iter().any(|v| tier.contains(v)) {
-        11000
-    } else if ["大师", "大師", "猎杀", "獵殺", "master", "predator"]
-        .iter()
-        .any(|v| tier.contains(v))
-    {
-        15000
-    } else {
-        return None;
-    };
-    Some(floor)
+    apex_rank::major_floor(tier)
 }
 
 fn division(rank_tier: &str) -> Option<i64> {
@@ -144,15 +120,7 @@ fn minimum_rank_points(tier: Option<&str>) -> i64 {
 // Same division ranges as apex_vision::lobby. Never attach a new balance
 // to a pre-match badge when the post-match pair cannot be verified.
 fn valid_lobby_rank(tier: &str, points: i64) -> bool {
-    match rank_floor(tier) {
-        Some(0) => (0..1000).contains(&points),
-        Some(15000) => (15000..=999_999).contains(&points),
-        Some(base) => division(tier).is_some_and(|d| {
-            let lower = base + (4 - d) * 1000;
-            (lower..lower + 1000).contains(&points)
-        }),
-        None => false,
-    }
+    apex_rank::bounds(tier).is_some_and(|(low, high)| (low..=high).contains(&points))
 }
 
 fn plausible_rp_delta(stats: &Stats, value: Option<i64>) -> Option<i64> {
@@ -174,7 +142,21 @@ impl Stats {
         self.damage = plausible(self.damage, 30000);
         self.rank_points = self
             .rank_points
-            .filter(|v| *v >= minimum_rank_points(self.rank_tier.as_deref()));
+            .filter(|v| *v >= minimum_rank_points(self.rank_tier.as_deref()))
+            .filter(|v| (0..=999_999).contains(v));
+        if let Some(points) = self.rank_points {
+            let language = self
+                .rank_tier
+                .as_deref()
+                .map_or(apex_rank::Language::Simplified, apex_rank::language_of);
+            if self
+                .rank_tier
+                .as_deref()
+                .is_none_or(|tier| !apex_rank::contains(tier, points))
+            {
+                self.rank_tier = apex_rank::tier_for_points(points, language);
+            }
+        }
         self.rp_delta = plausible_rp_delta(&self, self.rp_delta);
         self
     }
@@ -533,8 +515,16 @@ impl Store {
             return Ok(false);
         }
         let current = read_stats(&tx, id)?.unwrap_or_default();
-        let effective_tier = rank_tier.or(current.rank_tier.as_deref());
-        let rank_points = rank_points.filter(|v| *v >= minimum_rank_points(effective_tier));
+        let rank = Stats {
+            rank_tier: rank_tier
+                .map(str::to_owned)
+                .or_else(|| current.rank_tier.clone()),
+            rank_points: rank_points.or(current.rank_points),
+            ..Default::default()
+        }
+        .sanitized();
+        let rank_tier = rank.rank_tier;
+        let rank_points = rank.rank_points;
         let rp_delta = plausible_rp_delta(&current, rp_delta);
         let stats_changed = tx.execute(
             "UPDATE match_stats SET
@@ -589,9 +579,14 @@ impl Store {
         if details
             .rank_points
             .is_some_and(|p| p < minimum_rank_points(details.rank_tier.as_deref()))
+            || details.rank_tier.as_deref().is_some_and(|tier| {
+                details
+                    .rank_points
+                    .is_some_and(|points| !apex_rank::contains(tier, points))
+            })
         {
             return Err(rusqlite::Error::InvalidParameterName(
-                "总 RP 低于所选段位下限，低于 1000 请明确选择菜鸟段位".into(),
+                "总 RP 与所选段位不符，低于 1000 请明确选择菜鸟段位".into(),
             ));
         }
         let stats = Stats {

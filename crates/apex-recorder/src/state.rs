@@ -5,6 +5,7 @@ pub enum State {
     Idle,
     Countdown,
     InMatch,
+    Spectating,
     TentativeEnd,
 }
 #[derive(Debug, Clone)]
