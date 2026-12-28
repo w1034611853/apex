@@ -1,11 +1,7 @@
 import { disable, enable } from "@tauri-apps/plugin-autostart";
 
 export type AspectMode =
-  | "auto"
-  | "native"
-  | "stretch4x3"
-  | "stretch16x10"
-  | "native21x9";
+  "auto" | "native" | "stretch4x3" | "stretch16x10" | "native21x9";
 
 export type Preferences = {
   microphone?: boolean;
@@ -13,6 +9,7 @@ export type Preferences = {
   auto_analyze: boolean;
   overlay_enabled: boolean;
   aspect_mode: AspectMode;
+  hwapex_unlocked: boolean;
 };
 
 export const DEFAULT_PREFERENCES: Preferences = {
@@ -20,6 +17,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   auto_analyze: true,
   overlay_enabled: true,
   aspect_mode: "auto",
+  hwapex_unlocked: false,
 };
 
 export const AUTO_START_WATCH_KEY = "apex-replay.auto-start-watch";

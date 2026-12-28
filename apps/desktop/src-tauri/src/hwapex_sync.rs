@@ -67,6 +67,11 @@ struct TokenResponse {
     refresh_token: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct ActivationResponse {
+    unlocked: bool,
+}
+
 #[derive(Default)]
 struct Session {
     access_token: Option<String>,
@@ -266,6 +271,15 @@ impl HwapexSync {
         Some((self.inner.origin.clone(), user_id))
     }
 
+    pub fn has_valid_session(&self) -> bool {
+        let session = self.inner.session.lock().unwrap();
+        session
+            .refresh_token
+            .as_ref()
+            .is_some_and(|token| !token.trim().is_empty())
+            && session.profile.is_some()
+    }
+
     pub fn status(&self) -> HwapexStatus {
         let session = self.inner.session.lock().unwrap();
         let profile = session.profile.clone();
@@ -294,6 +308,34 @@ impl HwapexSync {
             pending_count: summary.pending_count,
             last_synced_at: summary.last_synced_at,
             last_error: session.last_error.clone().or(summary.last_error),
+        }
+    }
+
+    pub fn verify_activation_code(&self, code: &str) -> Result<()> {
+        let code = code.trim().to_uppercase();
+        if code.is_empty() {
+            bail!("请输入社区认证码");
+        }
+        let response = self
+            .inner
+            .client
+            .post(self.endpoint("activation/verify"))
+            .json(&serde_json::json!({"code": code}))
+            .send()
+            .map_err(|_| anyhow!("网络连接失败"))?;
+        match response.status() {
+            StatusCode::OK => {
+                let result: ActivationResponse =
+                    response.json().map_err(|_| anyhow!("认证服务响应无效"))?;
+                if result.unlocked {
+                    Ok(())
+                } else {
+                    bail!("认证码无效或已过期")
+                }
+            }
+            StatusCode::TOO_MANY_REQUESTS => bail!("尝试过于频繁，请稍后再试"),
+            status if status.is_server_error() => bail!("认证服务暂时不可用，请稍后再试"),
+            _ => bail!("认证码无效或已过期"),
         }
     }
 
@@ -933,12 +975,31 @@ pub fn setup(app: &AppHandle) -> Result<HwapexSync> {
             let _ = handle.emit("hwapex-sync-updated", ());
         },
     )?;
+    if sync.has_valid_session() {
+        crate::desktop::set_hwapex_unlocked_setting(app, true).map_err(|error| anyhow!(error))?;
+    }
     sync.spawn_worker();
     Ok(sync)
 }
 
 type CommandResult<T> = std::result::Result<T, String>;
 type SyncState<'a> = tauri::State<'a, HwapexSync>;
+
+#[tauri::command]
+pub async fn verify_community_activation_code(
+    app: AppHandle,
+    sync: SyncState<'_>,
+    code: String,
+) -> CommandResult<()> {
+    let sync = sync.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        sync.verify_activation_code(&code)
+            .map_err(|error| format!("{error:#}"))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    crate::desktop::set_hwapex_unlocked_setting(&app, true)
+}
 
 #[tauri::command]
 pub fn hwapex_sync_status(sync: SyncState<'_>) -> HwapexStatus {
@@ -1186,6 +1247,53 @@ mod tests {
         assert_eq!(callback_code(request, "state").unwrap(), "secret-code");
         assert!(callback_code(request, "other-state").is_err());
         assert!(callback_code("GET /favicon.ico HTTP/1.1\r\n\r\n", "state").is_err());
+    }
+
+    #[test]
+    fn activation_verification_normalizes_code_and_requires_unlocked_response() {
+        let server = MockServer::start(vec!["{\"unlocked\":true}", "{\"unlocked\":false}"]);
+        let temp = tempfile::tempdir().unwrap();
+        let sync = HwapexSync::load(
+            temp.path().join("review.sqlite"),
+            temp.path().join("credential.json"),
+            Some(server.origin.clone()),
+            || {},
+        )
+        .unwrap();
+
+        sync.verify_activation_code(" hwap-test-code ").unwrap();
+        assert_eq!(
+            sync.verify_activation_code("expired")
+                .unwrap_err()
+                .to_string(),
+            "认证码无效或已过期"
+        );
+        let requests = server.requests.lock().unwrap();
+        assert!(requests[0].starts_with("POST /api/desktop/v1/activation/verify"));
+        assert!(requests[0].contains("{\"code\":\"HWAP-TEST-CODE\"}"));
+    }
+
+    #[test]
+    fn stored_login_session_is_valid_for_legacy_unlock() {
+        let temp = tempfile::tempdir().unwrap();
+        let credential_path = temp.path().join("credential.json");
+        write_credential(
+            &credential_path,
+            &StoredCredential {
+                refresh_token: "refresh".into(),
+                profile: profile(),
+                accounts: vec![],
+            },
+        )
+        .unwrap();
+        let sync = HwapexSync::load(
+            temp.path().join("review.sqlite"),
+            credential_path,
+            Some("https://example.com".into()),
+            || {},
+        )
+        .unwrap();
+        assert!(sync.has_valid_session());
     }
 
     #[test]

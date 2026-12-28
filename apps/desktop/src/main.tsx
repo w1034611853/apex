@@ -74,9 +74,11 @@ import {
 import MatchEditModal from "./MatchEditModal";
 import SettingsPage from "./SettingsPage";
 import UpdateModal from "./UpdateModal";
+import CommunityActivationModal from "./CommunityActivationModal";
 import ShareCardModal from "./ShareCardModal";
 import HighlightClipper, { EventClipButton } from "./HighlightClipper";
 import InteractiveMapViewport from "./InteractiveMapViewport";
+import { RpTrendCard } from "./RpTrendCard";
 import {
   PlayableMask,
   isPlayableHeatPoint,
@@ -89,6 +91,7 @@ import {
   readAutoStartWatch,
   readMinimizeToTray,
 } from "./settings";
+import { useVersionGesture } from "./versionGesture";
 import "./style.css";
 const options = (values: string[]) =>
   values.map((value) => ({ value, label: value }));
@@ -128,67 +131,19 @@ const ALL_ACCOUNTS = "__all_accounts__";
 const ACCOUNT_PREFERENCE = "apex-replay.selected-account";
 const accountLabel = (name: string) => name || "未归类账号";
 const fail = (e: unknown) => message.error(String(e));
-function Trend({ rows }: { rows: Row[] }) {
-  let sum = 0;
-  const rp = rows
-    .slice()
-    .reverse()
-    .flatMap((r) =>
-      r.stats?.rp_delta != null ? [(sum += r.stats.rp_delta)] : [],
-    );
-  if (!rp.length) return <Empty />;
-  const max = Math.max(1, ...rp),
-    min = Math.min(0, ...rp);
-  const dots = [0, ...rp].map((v, i) => ({
-    x: 35 + (i * 530) / rp.length,
-    y: 150 - (115 * (v - min)) / (max - min),
-    v,
-  }));
-  const path = dots.map((p) => p.x + "," + p.y).join(" ");
-  return (
-    <svg viewBox="0 0 600 185" width="100%">
-      <defs>
-        <linearGradient id="fill" x2="0" y2="1">
-          <stop stopColor="#ff4545" stopOpacity=".4" />
-          <stop offset="1" stopColor="#ff4545" stopOpacity="0" />
-        </linearGradient>
-      </defs>
-      {[35, 73, 111, 150].map((y) => (
-        <path
-          key={y}
-          stroke="#303541"
-          strokeDasharray="4 5"
-          d={"M35 " + y + "H565"}
-        />
-      ))}
-      <polygon points={"35,160 " + path + " 565,160"} fill="url(#fill)" />
-      <polyline points={path} fill="none" stroke="#ff5151" strokeWidth="3" />
-      {dots.map(({ x, y, v }, i) => (
-        <g key={i}>
-          <circle cx={x} cy={y} r="4" fill="white">
-            <title>{v} RP</title>
-          </circle>
-          {(i % Math.ceil(dots.length / 8) === 0 || i === rp.length) && (
-            <text x={x} y={y - 12} fill="white" textAnchor="middle">
-              {signed(v)}
-            </text>
-          )}
-        </g>
-      ))}
-    </svg>
-  );
-}
 type Totals = ReturnType<typeof aggregate>;
 export function Overview({
   rows,
   open,
   edit,
   totals,
+  accountKey = ALL_ACCOUNTS,
 }: {
   rows: Row[];
   open: (id: string) => void;
   edit: (row: Row) => void;
   totals?: Totals;
+  accountKey?: string;
 }) {
   const a = totals ?? aggregate(rows);
   const valid = rows.some((r) => r.stats?.damage != null),
@@ -214,10 +169,9 @@ export function Overview({
         ))}
       </div>
       <div className="split">
-        <Card title="累计 RP 趋势">
-          <Trend rows={rows} />
-        </Card>
+        <RpTrendCard rows={rows} accountKey={accountKey} />
         <Card
+          className="match-distribution-card"
           title="对局分布"
           extra={
             <Segmented
@@ -227,19 +181,25 @@ export function Overview({
             />
           }
         >
-          {Object.entries(group === "传奇" ? a.legends : a.maps)
-            .sort((a, b) => b[1] - a[1])
-            .map(([name, n]) => (
-              <div key={name}>
-                {name}
-                <span style={{ float: "right" }}>{n} 场</span>
-                <Progress
-                  percent={(100 * n) / a.total}
-                  size="small"
-                  showInfo={false}
-                />
-              </div>
-            ))}
+          <div className="match-distribution-list">
+            {Object.entries(group === "传奇" ? a.legends : a.maps)
+              .sort((a, b) => b[1] - a[1])
+              .map(([name, n]) => (
+                <div className="match-distribution-item" key={name}>
+                  <div className="match-distribution-item-heading">
+                    <span>{name}</span>
+                    <span>{n} 场</span>
+                  </div>
+                  <Progress
+                    percent={(100 * n) / a.total}
+                    size="small"
+                    showInfo={false}
+                    strokeColor={{ from: "#8a3943", to: "#62b8b5" }}
+                    trailColor="#272c36"
+                  />
+                </div>
+              ))}
+          </div>
         </Card>
       </div>
       <Card
@@ -249,10 +209,11 @@ export function Overview({
         }
       >
         <Table<Row>
+          className="match-history-table"
           rowKey={(r) => r.game.id}
           dataSource={rows}
           pagination={{ pageSize: 8, hideOnSinglePage: true }}
-          scroll={{ x: 680 }}
+          scroll={{ x: "max-content" }}
           onRow={(r) => ({
             onClick: () => open(r.game.id),
             style: { cursor: "pointer" },
@@ -260,6 +221,7 @@ export function Overview({
           columns={[
             {
               title: "时间",
+              width: 220,
               render: (_, r) => (
                 <Space>
                   {new Date(r.game.started_at).toLocaleString("zh-CN")}
@@ -291,6 +253,7 @@ export function Overview({
             },
             ...(["map_name", "legend"] as const).map((key, i) => ({
               title: i ? "传奇" : "地图",
+              width: i ? 130 : 160,
               dataIndex: ["game", key],
               filters: Object.keys(i ? a.legends : a.maps).map((value) => ({
                 value,
@@ -300,6 +263,7 @@ export function Overview({
             })),
             {
               title: "排名",
+              width: 80,
               render: (_, r) => (
                 <Tag color={r.stats?.placement === 1 ? "gold" : undefined}>
                   {r.stats?.placement ? "#" + r.stats.placement : "—"}
@@ -308,19 +272,30 @@ export function Overview({
             },
             {
               title: "击杀 / 助攻",
+              width: 120,
               render: (_, r) =>
                 r.stats
                   ? (r.stats.kills ?? "—") + " / " + (r.stats.assists ?? "—")
                   : "—",
             },
-            { title: "伤害", render: (_, r) => r.stats?.damage ?? "—" },
+            {
+              title: "伤害",
+              width: 100,
+              render: (_, r) => r.stats?.damage ?? "—",
+            },
             {
               title: "段位",
+              width: 110,
               render: (_, r) => r.stats?.rank_tier ?? "—",
             },
-            { title: "总 RP", render: (_, r) => r.stats?.rank_points ?? "—" },
+            {
+              title: "总 RP",
+              width: 110,
+              render: (_, r) => r.stats?.rank_points ?? "—",
+            },
             {
               title: "排位分变化",
+              width: 120,
               render: (_, r) =>
                 r.stats?.rp_delta == null ? (
                   "—"
@@ -336,15 +311,17 @@ export function Overview({
             },
             {
               title: "操作",
+              width: 80,
               render: (_, r) => (
                 <Button
                   size="small"
+                  autoInsertSpace={false}
                   onClick={(event) => {
                     event.stopPropagation();
                     edit(r);
                   }}
                 >
-                  编辑 / 核对
+                  核对
                 </Button>
               ),
             },
@@ -1444,6 +1421,7 @@ function App() {
     [editing, setEditing] = useState<Row | null>(null),
     [shareOpen, setShareOpen] = useState(false),
     [updateOpen, setUpdateOpen] = useState(false),
+    [activationOpen, setActivationOpen] = useState(false),
     [recording, setRecording] = useState(false),
     [revision, setRevision] = useState(0),
     [id, choose] = useState(""),
@@ -1453,6 +1431,13 @@ function App() {
   const autoWatchAttempted = useRef(false);
   const updater = useUpdater(recording);
   const accountName = account === ALL_ACCOUNTS ? null : account;
+  const clickVersion = useVersionGesture(
+    () => openUpdates(),
+    () => {
+      if (settings.hwapex_unlocked) go("3");
+      else setActivationOpen(true);
+    },
+  );
   function openUpdates(runCheck = false) {
     setUpdateOpen(true);
     if (runCheck || !updater.state.update) void updater.check();
@@ -1627,7 +1612,7 @@ function App() {
               有新版本 v{updater.state.update.version}
             </Button>
           )}
-          <Button type="text" onClick={() => openUpdates()}>
+          <Button type="text" onClick={clickVersion}>
             v{updater.state.currentVersion} · 检查更新
           </Button>
         </div>
@@ -1696,6 +1681,15 @@ function App() {
           review={r}
           onClose={() => setShareOpen(false)}
         />
+        <CommunityActivationModal
+          open={activationOpen}
+          onClose={() => setActivationOpen(false)}
+          onUnlocked={() => {
+            configure((current) => ({ ...current, hwapex_unlocked: true }));
+            setActivationOpen(false);
+            go("3");
+          }}
+        />
         <UpdateModal
           open={updateOpen}
           close={() => setUpdateOpen(false)}
@@ -1737,6 +1731,7 @@ function App() {
             configure={configure}
             version={updater.state.currentVersion}
             checkUpdates={() => openUpdates(true)}
+            onVersionClick={clickVersion}
             checkingUpdates={updater.state.phase === "checking"}
             accounts={accounts}
           />
@@ -1747,7 +1742,13 @@ function App() {
             </Button>
           </Empty>
         ) : page === "0" ? (
-          <Overview rows={rows} open={open} edit={setEditing} totals={totals} />
+          <Overview
+            rows={rows}
+            open={open}
+            edit={setEditing}
+            totals={totals}
+            accountKey={account}
+          />
         ) : (
           <>
             <TacticalViewSwitcher

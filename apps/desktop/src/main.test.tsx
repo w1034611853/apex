@@ -8,14 +8,14 @@ import {
   pages,
   tacticalViewReducer,
 } from "./main";
-import { sample } from "./data";
+import { sample, type Row } from "./data";
 
 test("recording page keeps status without historical video import controls", () => {
   expect(pages[2]).toBe("录制与监控");
   const markup = renderToStaticMarkup(
     <RecordingStatusCard
       reload={() => {}}
-      version="0.5.0"
+      version="0.5.1"
       checkUpdates={() => {}}
       checkingUpdates={false}
     />,
@@ -76,10 +76,36 @@ test("match history renders account names and a muted unclassified fallback", ()
   );
   expect(markup).toContain("MisakaMikoto008");
   expect(markup).toContain("未归类");
+  expect(markup).toContain("RP 趋势");
+  expect(markup).toContain("暂未检测到总 RP，点击右上角可设初始段位分");
+  expect(markup).toContain("rp-trend-chart");
+  expect(markup).toContain("核对");
+  expect(markup).not.toContain("编辑 / 核对");
   const header = markup.slice(
     markup.indexOf("<thead"),
     markup.indexOf("</thead>"),
   );
   expect(header.indexOf(">时间<")).toBeLessThan(header.indexOf(">账号<"));
   expect(header.indexOf(">账号<")).toBeLessThan(header.indexOf(">地图<"));
+});
+
+test("overview renders an absolute RP route when a total RP anchor exists", () => {
+  const rows = structuredClone(sample.slice(0, 2)) as Row[];
+  rows[0].stats!.rank_points = 3100;
+  rows[1].stats!.rank_points = null;
+  const markup = renderToStaticMarkup(
+    <Overview
+      rows={rows}
+      accountKey="ranked-account"
+      open={() => {}}
+      edit={() => {}}
+    />,
+  );
+
+  expect(markup).toContain("RP 趋势");
+  expect(markup).toContain("初始");
+  expect(markup).toContain("当前");
+  expect(markup).toContain("净变化");
+  expect(markup).toContain("黄金");
+  expect(markup).not.toContain("设初始分");
 });

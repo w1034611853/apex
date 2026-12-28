@@ -43,6 +43,7 @@ export default function SettingsPage({
   checkUpdates,
   checkingUpdates,
   accounts = [],
+  onVersionClick,
 }: {
   settings: Preferences;
   loaded: boolean;
@@ -52,6 +53,7 @@ export default function SettingsPage({
   checkUpdates: () => void;
   checkingUpdates: boolean;
   accounts?: AccountSummary[];
+  onVersionClick: () => void;
 }) {
   const [autostart, setAutostart] = useState(false);
   const [autostartLoaded, setAutostartLoaded] = useState(false);
@@ -76,7 +78,9 @@ export default function SettingsPage({
       .then((enabled) => {
         if (live) setAutostart(enabled);
       })
-      .catch((error) => message.error(`读取开机自启动状态失败：${String(error)}`))
+      .catch((error) =>
+        message.error(`读取开机自启动状态失败：${String(error)}`),
+      )
       .finally(() => {
         if (live) setAutostartLoaded(true);
       });
@@ -135,9 +139,16 @@ export default function SettingsPage({
     }
   }
 
+  async function hideHwapex() {
+    await invoke("set_hwapex_unlocked", { unlocked: false });
+    configure((current) => ({ ...current, hwapex_unlocked: false }));
+  }
+
   return (
     <div className="settings-page">
-      <HwapexSyncCard accounts={accounts} />
+      {settings.hwapex_unlocked && (
+        <HwapexSyncCard accounts={accounts} onHide={hideHwapex} />
+      )}
       <Card title="启动与后台行为">
         <div className="settings-list">
           <div className="settings-row">
@@ -304,7 +315,9 @@ export default function SettingsPage({
       <Card title="版本与在线更新">
         <div className="settings-row">
           <Space wrap>
-            <Tag color="cyan">当前版本 v{version}</Tag>
+            <Tag color="cyan" onClick={onVersionClick}>
+              当前版本 v{version}
+            </Tag>
             <Typography.Text type="secondary">
               从 GitHub Releases 获取签名更新。
             </Typography.Text>

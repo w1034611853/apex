@@ -41,7 +41,10 @@ test("auto-start-watch preference persists and reads its real value", () => {
 
   expect(readAutoStartWatch(storage)).toBe(false);
   persistAutoStartWatch(true, storage);
-  expect(storage.setItem).toHaveBeenLastCalledWith(AUTO_START_WATCH_KEY, "true");
+  expect(storage.setItem).toHaveBeenLastCalledWith(
+    AUTO_START_WATCH_KEY,
+    "true",
+  );
   expect(readAutoStartWatch(storage)).toBe(true);
 
   persistAutoStartWatch(false, storage);
@@ -60,7 +63,10 @@ test("minimize-to-tray defaults on and persists the selected value", () => {
   };
   expect(readMinimizeToTray(storage)).toBe(true);
   persistMinimizeToTray(false, storage);
-  expect(storage.setItem).toHaveBeenLastCalledWith(MINIMIZE_TO_TRAY_KEY, "false");
+  expect(storage.setItem).toHaveBeenLastCalledWith(
+    MINIMIZE_TO_TRAY_KEY,
+    "false",
+  );
   expect(readMinimizeToTray(storage)).toBe(false);
   persistMinimizeToTray(true, storage);
   expect(readMinimizeToTray(storage)).toBe(true);
@@ -77,13 +83,14 @@ test("settings page exposes version, recording preferences, and update actions",
       loaded
       save={() => {}}
       configure={() => {}}
-      version="0.5.0"
+      version="0.5.1"
       checkUpdates={() => {}}
+      onVersionClick={() => {}}
       checkingUpdates={false}
     />,
   );
 
-  expect(markup).toContain("v0.5.0");
+  expect(markup).toContain("v0.5.1");
   expect(markup).toContain("启动与后台行为");
   expect(markup).toContain("启动后自动开启游戏监控");
   expect(markup).toContain("关闭窗口时最小化到系统托盘");
@@ -91,4 +98,5 @@ test("settings page exposes version, recording preferences, and update actions",
   expect(markup).toContain("21:9");
   expect(markup).toContain("检查更新");
   expect(markup).toContain("GitHub Releases");
+  expect(markup).not.toContain("HWAPEX");
 });

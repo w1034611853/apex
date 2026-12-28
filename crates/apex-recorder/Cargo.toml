@@ -16,6 +16,7 @@ tempfile.workspace = true
 serde.workspace = true
 apex-pipeline = {path="../apex-pipeline"}
 replayed-replay = {path="../replay"}
+
 [target.'cfg(windows)'.dependencies]
 replayed-capture = {path="../capture"}
 replayed-encoder = {path="../encoder"}

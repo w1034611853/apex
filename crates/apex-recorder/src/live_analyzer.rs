@@ -1063,8 +1063,7 @@ struct MapTracker {
     pack: Pack,
     tracker: minimap::Tracker,
     side: u32,
-    last: Option<(minimap::Fix, u32)>,
-    misses: u32,
+    last: Option<(minimap::Fix, u32, i64)>,
 }
 impl MapTracker {
     fn load(path: &Path) -> Option<Self> {
@@ -1083,7 +1082,6 @@ impl MapTracker {
             tracker: minimap::Tracker::new(&img),
             pack,
             last: None,
-            misses: 0,
         }
     }
     fn locate(
@@ -1091,21 +1089,23 @@ impl MapTracker {
         img: &GrayImage,
         geometry: FrameGeometry,
         locked: bool,
+        timestamp_ms: i64,
     ) -> Option<(minimap::Fix, u32)> {
         let tile = gray_roi(img, self.pack.minimap, geometry)?;
         let search = |side, prior| {
             self.tracker
                 .search(&imageops::resize(&tile, side, side, Triangle), prior)
         };
-        if locked && let Some((prev, side)) = self.last {
-            if let Some(f) = search(side, Some(prev)).filter(|f| f.confidence >= 0.38) {
-                self.misses = 0;
-                self.last = Some((f, side));
-                return self.last;
-            }
-            self.misses += 1;
-            if self.misses % 3 != 0 {
-                return None;
+        if locked && let Some((prev, side, previous_t)) = self.last {
+            let tile = imageops::resize(&tile, side, side, Triangle);
+            let local = self.tracker.search_local(
+                &tile,
+                prev,
+                timestamp_ms.saturating_sub(previous_t).max(0),
+            );
+            if let Some(f) = local.filter(|f| f.confidence >= 0.38) {
+                self.last = Some((f, side, timestamp_ms));
+                return Some((f, side));
             }
         }
         let extra: &[u32] = match self.pack.season.as_str() {
@@ -1128,8 +1128,7 @@ impl MapTracker {
             best = Some((f, 26));
         }
         if best.is_some_and(|v| v.0.confidence >= 0.38) {
-            self.last = best;
-            self.misses = 0;
+            self.last = best.map(|(fix, side)| (fix, side, timestamp_ms));
         }
         best
     }
@@ -1176,7 +1175,7 @@ fn scan_map(
             if locked.as_ref().is_some_and(|id| *id != m.pack.season) {
                 continue;
             }
-            if let Some((fix, side)) = m.locate(&gray, geometry, locked.is_some()) {
+            if let Some((fix, side)) = m.locate(&gray, geometry, locked.is_some(), t) {
                 if best.is_none_or(|v| fix.confidence > v.1.confidence) {
                     runner = best.map_or(0., |v| v.1.confidence);
                     best = Some((i, fix, side));
@@ -2355,7 +2354,6 @@ fn live_without_media() -> Result<()> {
             tracker,
             side: 80,
             last: None,
-            misses: 0,
         }]
     });
     let wait = |ready: &dyn Fn(&Snapshot) -> bool| {
@@ -2830,7 +2828,7 @@ fn embedded_e_district_locks_across_one_obscured_sample() {
     let mut frame = GrayImage::new(1920, 1080);
     imageops::replace(&mut frame, &image, 58, 60);
     let geo = FrameGeometry::new(1920, 1080, AspectMode::Auto);
-    let (fix, side) = tracker.locate(&frame, geo, false).unwrap();
+    let (fix, side) = tracker.locate(&frame, geo, false, 0).unwrap();
     assert!(fix.confidence >= 0.38);
     let mut snap = Snapshot::default();
     snap.record_fix(0, fix, &tracker.pack, side, false);
