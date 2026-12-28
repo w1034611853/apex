@@ -7,9 +7,9 @@ use crate::{
 use image::RgbImage;
 
 const RANK_PANEL: Roi = [0.015, 0.52, 0.36, 0.20];
-const RANK_TIER: Roi = [0.12, 0.625, 0.10, 0.03];
-const RANK_BADGE: Roi = [0.028, 0.64, 0.045, 0.06];
-const RANK_PROGRESS: Roi = [0.075, 0.655, 0.15, 0.04];
+const RANK_TIER: Roi = [0.29166666, 0.525, 0.2777778, 0.15];
+const RANK_BADGE: Roi = [0.03611111, 0.595, 0.125, 0.3];
+const RANK_PROGRESS: Roi = [0.16666667, 0.67, 0.41666666, 0.2];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LobbyRank {
@@ -21,14 +21,21 @@ fn division_bounds(tier: &str) -> Option<(i64, i64)> {
     apex_rank::bounds(tier)
 }
 
+fn panel_bounds(img: &RgbImage, [x, y, width, height]: Roi) -> Option<(u32, u32, u32, u32)> {
+    let left = (x * img.width() as f64).round().max(0.) as u32;
+    let top = (y * img.height() as f64).round().max(0.) as u32;
+    let right = ((x + width) * img.width() as f64).round().max(0.) as u32;
+    let bottom = ((y + height) * img.height() as f64).round().max(0.) as u32;
+    (right <= img.width() && bottom <= img.height() && left < right && top < bottom).then_some((
+        left,
+        top,
+        right - left,
+        bottom - top,
+    ))
+}
+
 fn badge_tier(img: &RgbImage, geometry: FrameGeometry, text: &str) -> Option<String> {
-    let rect = layout::bounds_anchored(
-        geometry.frame_width,
-        geometry.frame_height,
-        RANK_BADGE,
-        layout::Anchor::TopLeft,
-        geometry.horizontal_stretch_factor,
-    )?;
+    let rect = panel_bounds(img, RANK_BADGE)?;
     let (pixels, width, height) = unstretch_roi_rgb(
         img.as_raw(),
         img.width(),
@@ -73,10 +80,15 @@ pub fn parse_lobby_rank_text(text: &str) -> Option<LobbyRank> {
         });
     }
     static PROGRESS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)(\d{2,4}?)\s*(?:/|7)?\s*(500|750|1000)\s*(?:RP)?").unwrap()
+        regex::Regex::new(r"(?i)([\dG]{2,4}?)\s*(?:/|7)?\s*(500|750|1000)\s*(?:RP)?").unwrap()
     });
     let progress = PROGRESS.captures(text)?;
-    let local = progress.get(1)?.as_str().parse::<i64>().ok()?;
+    let local = progress
+        .get(1)?
+        .as_str()
+        .replace(['G', 'g'], "6")
+        .parse::<i64>()
+        .ok()?;
     let span = progress.get(2)?.as_str().parse::<i64>().ok()?;
     let major = apex_rank::major(&rank_tier)?;
     let floor = apex_rank::division_floor(&rank_tier)?;
@@ -103,6 +115,11 @@ pub fn rank_panel_roi(geometry: FrameGeometry) -> Option<(u32, u32, u32, u32)> {
 }
 
 pub fn read_lobby_rank_panel(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<LobbyRank> {
+    let geometry = FrameGeometry::new(
+        img.width(),
+        img.height(),
+        crate::geometry::AspectMode::Native,
+    );
     let mut boxes = ocr.recognize_layout(img, OcrLayout::LobbyPanel).ok()?;
     boxes.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
     let mut text = boxes
@@ -111,13 +128,7 @@ pub fn read_lobby_rank_panel(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<Lob
         .collect::<Vec<_>>()
         .join("\n");
     if summary_ocr::semantic(&text).rank_tier.is_none()
-        && let Some(rect) = layout::bounds_anchored(
-            geometry.frame_width,
-            geometry.frame_height,
-            RANK_TIER,
-            layout::Anchor::TopLeft,
-            geometry.horizontal_stretch_factor,
-        )
+        && let Some(rect) = panel_bounds(img, RANK_TIER)
     {
         let (pixels, width, height) = unstretch_roi_rgb(
             img.as_raw(),
@@ -152,13 +163,15 @@ pub fn read_lobby_rank_panel(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<Lob
     {
         text = format!("{tier}\n{text}");
     }
-    if let Some(rect) = layout::bounds_anchored(
-        geometry.frame_width,
-        geometry.frame_height,
-        RANK_PROGRESS,
-        layout::Anchor::TopLeft,
-        geometry.horizontal_stretch_factor,
-    ) {
+    let normalized = text.replace(' ', "").to_ascii_uppercase();
+    if ["TOTALRP", "总RP", "總RP", "总积分", "總積分"]
+        .iter()
+        .any(|label| normalized.contains(label))
+        && let Some(rank) = parse_lobby_rank_text(&text)
+    {
+        return Some(rank);
+    }
+    if let Some(rect) = panel_bounds(img, RANK_PROGRESS) {
         let (pixels, width, height) = unstretch_roi_rgb(
             img.as_raw(),
             img.width(),
@@ -176,15 +189,19 @@ pub fn read_lobby_rank_panel(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<Lob
                     || r > 120 && r > g.saturating_add(40) && r > b.saturating_add(30);
                 image::Luma([if text { 0 } else { 255 }])
             });
+            let tier_text = summary_ocr::semantic(&text).rank_tier.unwrap_or_default();
+            let mut readings = Vec::new();
             for masked in [gray.clone(), luminance, colored] {
+                let mut candidate_text = tier_text.clone();
                 if let Ok(raw) = ocr.read(&masked) {
-                    text.push('\n');
-                    text.push_str(&raw);
+                    candidate_text.push('\n');
+                    candidate_text.push_str(&raw);
                 }
-                if let Some(rank) = parse_lobby_rank_text(&text) {
-                    return Some(rank);
+                if let Some(rank) = parse_lobby_rank_text(&candidate_text) {
+                    readings.push(rank);
                 }
             }
+            return readings.last().cloned();
         }
     }
     parse_lobby_rank_text(&text)
@@ -332,6 +349,12 @@ mod tests {
             6217
         );
         assert_eq!(parse_lobby_rank_text("黄金 III 7750 283"), None);
+        assert_eq!(
+            parse_lobby_rank_text("黄金 III 4G7/750 A283RP")
+                .unwrap()
+                .rank_points,
+            6217
+        );
     }
 
     #[test]

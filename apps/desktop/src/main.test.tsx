@@ -16,7 +16,7 @@ test("recording page keeps status without historical video import controls", () 
   const markup = renderToStaticMarkup(
     <RecordingStatusCard
       reload={() => {}}
-      version="0.5.4"
+      version="0.5.5"
       checkUpdates={() => {}}
       checkingUpdates={false}
     />,
