@@ -399,51 +399,119 @@ fn summary_rois_accept_non_native_aspect_ratios() {
     }
 }
 
+fn rank_base(tier: &str) -> Option<i64> {
+    let normalized = tier.to_ascii_lowercase();
+    if ["菜鸟", "菜鳥", "rookie"]
+        .iter()
+        .any(|v| normalized.contains(v))
+    {
+        Some(0)
+    } else if ["青铜", "青銅", "bronze"]
+        .iter()
+        .any(|v| normalized.contains(v))
+    {
+        Some(1000)
+    } else if ["白银", "白銀", "silver"]
+        .iter()
+        .any(|v| normalized.contains(v))
+    {
+        Some(3000)
+    } else if ["黄金", "黃金", "gold"]
+        .iter()
+        .any(|v| normalized.contains(v))
+    {
+        Some(5000)
+    } else if ["白金", "铂金", "鉑金", "platinum"]
+        .iter()
+        .any(|v| normalized.contains(v))
+    {
+        Some(8000)
+    } else if ["钻石", "鑽石", "diamond"]
+        .iter()
+        .any(|v| normalized.contains(v))
+    {
+        Some(11000)
+    } else if ["大师", "大師", "猎杀", "獵殺", "master", "predator"]
+        .iter()
+        .any(|v| normalized.contains(v))
+    {
+        Some(15000)
+    } else {
+        None
+    }
+}
+
+fn rank_division_offset(tier: &str) -> Option<i64> {
+    let normalized = tier.to_ascii_uppercase();
+    if normalized.ends_with(" IV") || normalized.ends_with('Ⅳ') {
+        Some(0)
+    } else if normalized.ends_with(" III") || normalized.ends_with('Ⅲ') {
+        Some(1000)
+    } else if normalized.ends_with(" II") || normalized.ends_with('Ⅱ') {
+        Some(2000)
+    } else if normalized.ends_with(" I") || normalized.ends_with('Ⅰ') {
+        Some(3000)
+    } else {
+        None
+    }
+}
+
+fn previous_major_name(next: &str) -> Option<&'static str> {
+    let base = rank_base(next)?;
+    let english = next.is_ascii();
+    let traditional = next.chars().any(|c| "鳥銅黃鉑鑽師殺".contains(c));
+    Some(match (base, english, traditional) {
+        (1000, true, _) => "Rookie",
+        (1000, false, true) => "菜鳥",
+        (1000, false, false) => "菜鸟",
+        (3000, true, _) => "Bronze",
+        (3000, false, true) => "青銅",
+        (3000, false, false) => "青铜",
+        (5000, true, _) => "Silver",
+        (5000, false, true) => "白銀",
+        (5000, false, false) => "白银",
+        (8000, true, _) => "Gold",
+        (8000, false, true) => "黃金",
+        (8000, false, false) => "黄金",
+        (11000, true, _) => "Platinum",
+        (11000, false, true) => "鉑金",
+        (11000, false, false) => "白金",
+        (15000, true, _) => "Diamond",
+        (15000, false, true) => "鑽石",
+        (15000, false, false) => "钻石",
+        _ => return None,
+    })
+}
+
+pub(crate) fn previous_rank_tier(next: &str) -> Option<String> {
+    let base = rank_base(next)?;
+    if let Some(offset) = rank_division_offset(next) {
+        let (name, _) = next.rsplit_once(' ')?;
+        return Some(match offset {
+            0 if base == 1000 => previous_major_name(next)?.into(),
+            0 => format!("{} I", previous_major_name(next)?),
+            1000 => format!("{name} IV"),
+            2000 => format!("{name} III"),
+            3000 => format!("{name} II"),
+            _ => return None,
+        });
+    }
+    (base == 15000).then(|| format!("{} I", previous_major_name(next).unwrap()))
+}
+
+pub(crate) fn next_tier_threshold(next: &str) -> Option<i64> {
+    let base = rank_base(next)?;
+    rank_division_offset(next)
+        .map(|offset| base + offset)
+        .or_else(|| (base == 15000).then_some(base))
+}
+
 pub fn absolute_rank_points(tier: Option<&str>, points: Option<i64>) -> Option<i64> {
     let points = points.filter(|v| *v >= 0)?;
     let Some(tier) = tier else {
         return (points >= 1000).then_some(points);
     };
-    let normalized = tier.to_ascii_lowercase();
-    let minimum = if ["菜鸟", "菜鳥", "rookie"]
-        .iter()
-        .any(|v| normalized.contains(v))
-    {
-        0
-    } else if ["青铜", "青銅", "bronze"]
-        .iter()
-        .any(|v| normalized.contains(v))
-    {
-        1000
-    } else if ["白银", "白銀", "silver"]
-        .iter()
-        .any(|v| normalized.contains(v))
-    {
-        3000
-    } else if ["黄金", "黃金", "gold"]
-        .iter()
-        .any(|v| normalized.contains(v))
-    {
-        5000
-    } else if ["白金", "铂金", "鉑金", "platinum"]
-        .iter()
-        .any(|v| normalized.contains(v))
-    {
-        8000
-    } else if ["钻石", "鑽石", "diamond"]
-        .iter()
-        .any(|v| normalized.contains(v))
-    {
-        11000
-    } else if ["大师", "大師", "猎杀", "獵殺", "master", "predator"]
-        .iter()
-        .any(|v| normalized.contains(v))
-    {
-        15000
-    } else {
-        return None;
-    };
-    (points >= minimum).then_some(points)
+    (points >= rank_base(tier)?).then_some(points)
 }
 
 pub struct AutoOcrBackend;
@@ -599,7 +667,9 @@ pub struct SummaryStats {
     pub survival_secs: Option<i64>,
     pub rp_delta: Option<i64>,
     pub rank_tier: Option<String>,
+    pub next_tier: Option<String>,
     pub rank_points: Option<i64>,
+    pub breakdown_total_rp: Option<i64>,
     pub legend: Option<String>,
 }
 impl SummaryStats {
@@ -615,7 +685,9 @@ impl SummaryStats {
             survival_secs,
             rp_delta,
             rank_tier,
+            next_tier,
             rank_points,
+            breakdown_total_rp,
             legend
         );
     }
@@ -745,9 +817,9 @@ pub(crate) fn semantic(raw: &str) -> SummaryStats {
         "(菜鸟|菜鳥|青铜|青銅|白银|白銀|黄金|黃金|白金|铂金|鉑金|钻石|鑽石|大师|大師|猎杀|獵殺|Rookie|Bronze|Silver|Gold|Platinum|Diamond|Master|Predator)"
     ).map(|tier| {
         let rest = text.split_once(tier).unwrap().1.to_ascii_uppercase();
-        ["IV","III","II","I","Ⅱ","Ⅲ","Ⅳ"].into_iter()
+        ["IV","III","II","I","Ⅱ","Ⅲ","Ⅳ","川"].into_iter()
             .find(|v| rest.starts_with(v))
-            .map_or_else(||tier.to_owned(),|v|format!("{tier} {v}"))
+            .map_or_else(||tier.to_owned(),|v|format!("{tier} {}",if v=="川"{"III"}else{v}))
     });
     static SUBROW_RP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
@@ -816,8 +888,10 @@ pub(crate) fn semantic(raw: &str) -> SummaryStats {
         knocks: third.filter(|_| !participation),
         placement,
         rank_tier,
+        next_tier: None,
         rp_delta,
         rank_points,
+        breakdown_total_rp: None,
         survival_secs,
         legend,
         kills: kills.or_else(|| num(capture!(r"(?:击杀|擊殺|kills):?([0-9]+)"))),

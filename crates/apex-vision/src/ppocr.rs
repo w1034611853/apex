@@ -256,6 +256,9 @@ impl PpOcrBackend {
                 rect(0.28, 0.0, 0.44, 0.14),
                 rect(0.34, 0.14, 0.32, 0.28),
                 rect(0.02, 0.14, 0.60, 0.45),
+                rect(0.015, 0.565, 0.30, 0.065),
+                rect(0.35, 0.565, 0.30, 0.065),
+                rect(0.68, 0.565, 0.30, 0.065),
             ],
         };
         let mut boxes = Vec::new();
@@ -269,6 +272,14 @@ impl PpOcrBackend {
                 continue;
             }
             let region = imageops::crop_imm(img, x, y, width, height).to_image();
+            if y >= h / 2 {
+                boxes.retain(|old: &crate::summary_ocr::OcrBox| {
+                    let cx = (old.x + old.w / 2.0) * w as f32;
+                    let cy = (old.y + old.h / 2.0) * h as f32;
+                    !(x..x + width).contains(&(cx as u32))
+                        || !(y..y + height).contains(&(cy as u32))
+                });
+            }
             self.recognize_region(&region, (x, y), img.dimensions(), &mut boxes)?;
         }
         if layout == OcrLayout::Screen {
