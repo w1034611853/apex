@@ -267,6 +267,7 @@ fn analyze_candidates(
         name = Some(pack.name_zh.clone())
     }
     let mut game = Match {
+        capture: "import".into(),
         id,
         started_at: start,
         map_name: name.unwrap_or_else(|| "未知地图".into()),

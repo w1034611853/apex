@@ -292,7 +292,9 @@ fn read_strip(
             return Some([unknown, unknown, unknown, damage?]);
         }
     }
-    let mut boxes = ocr.recognize_boxes(&strip).ok()?;
+    let mut boxes = ocr
+        .recognize_layout(&strip, crate::ppocr::OcrLayout::HudStrip)
+        .ok()?;
     boxes.sort_by(|a, b| a.x.total_cmp(&b.x));
     // Reject ambiguous rows (e.g. remaining squads and player counts).
     for row in &boxes {

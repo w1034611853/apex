@@ -92,8 +92,10 @@ struct Snapshot {
     teammate_names: [Option<String>; 2],
     life_state: apex_vision::death::LifeState,
     spectating: bool,
-    spectated_actor: Option<Actor>,
-    trajectory: TrajectoryTracker,
+    frozen_at: std::collections::BTreeMap<i64, bool>,
+    spectator_at: std::collections::BTreeMap<i64, Actor>,
+    deaths: Vec<i64>,
+    respawns: Vec<i64>,
     legend: Option<&'static str>,
     pre_rank: Option<String>,
     named_player: bool,
@@ -226,11 +228,10 @@ impl Snapshot {
         }
     }
 
-    fn observe_spectator_name(&mut self, raw: &str) {
+    fn observe_spectator_name(&mut self, t: i64, raw: &str) {
         let Some(name) = spectator::clean_name(raw)
             .filter(|name| account_name_score(name, AccountNameSource::Summary).is_some())
         else {
-            self.spectated_actor = None;
             return;
         };
         if self
@@ -239,7 +240,6 @@ impl Snapshot {
             .or(self.player_name.as_deref())
             .is_some_and(|self_name| spectator::names_match(&name, self_name))
         {
-            self.spectated_actor = None;
             return;
         }
         let matches = self
@@ -254,32 +254,20 @@ impl Snapshot {
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
         if let [index] = matches.as_slice() {
-            self.spectated_actor = Some(if *index == 0 {
-                Actor::Teammate1
-            } else {
-                Actor::Teammate2
-            });
-            return;
+            self.spectator_at.insert(
+                t,
+                if *index == 0 {
+                    Actor::Teammate1
+                } else {
+                    Actor::Teammate2
+                },
+            );
         }
-        if self.teammate_names.iter().all(Option::is_some) {
-            self.spectated_actor = None;
-            return;
-        }
-        let index = self
-            .teammate_names
-            .iter()
-            .position(Option::is_none)
-            .unwrap();
-        self.teammate_names[index] = Some(name);
-        self.spectated_actor = Some(if index == 0 {
-            Actor::Teammate1
-        } else {
-            Actor::Teammate2
-        });
     }
 
     fn update_life(
         &mut self,
+        t: i64,
         state: apex_vision::death::LifeState,
         spectating: bool,
         death: Option<i64>,
@@ -289,15 +277,18 @@ impl Snapshot {
             self.life_state,
             LifeState::Eliminated | LifeState::Respawned
         );
+        let before = self.personal_frozen();
         self.life_state = state;
         self.spectating = spectating;
         if let Some(at) = death {
-            self.trajectory.rollback_death(at);
-            self.spectated_actor = None;
+            self.deaths.push(at);
         }
         if needs_respawn && state == LifeState::Alive && !spectating {
-            self.trajectory.respawn();
-            self.spectated_actor = None;
+            self.respawns.push(t);
+        }
+        if before != self.personal_frozen() || death.is_some() {
+            self.frozen_at
+                .insert(death.unwrap_or(t), self.personal_frozen());
         }
     }
 
@@ -310,18 +301,45 @@ impl Snapshot {
             )
     }
 
-    fn record_position(&mut self, t: i64, fix: minimap::Fix) {
-        let (x, y) = (fix.x as f64 / 512. * 1000., fix.y as f64 / 512. * 1000.);
-        let actor = if self.personal_frozen() {
-            self.spectated_actor
-                .or_else(|| self.trajectory.proximity_actor(t, x, y))
-        } else {
-            Some(Actor::SelfPlayer)
-        };
-        if let Some(actor) = actor {
-            self.trajectory
-                .observe(actor, t, x, y, fix.confidence.clamp(0., 1.).into());
+    fn frozen_at(&self, t: i64) -> bool {
+        self.frozen_at
+            .range(..=t)
+            .next_back()
+            .is_some_and(|(_, v)| *v)
+    }
+    // OCR and map matching finish independently. Join by capture timestamp once both drain.
+    fn tracks(&self) -> TrajectoryTracker {
+        let mut tracks = TrajectoryTracker::default();
+        let mut deaths = self.deaths.iter().copied().peekable();
+        let mut respawns = self.respawns.iter().copied().peekable();
+        for &(t, fix) in &self.path {
+            while let Some(d) = deaths.next_if(|d| *d <= t) {
+                tracks.rollback_death(d);
+            }
+            while respawns.next_if(|r| *r <= t).is_some() {
+                tracks.respawn();
+            }
+            let Some(fix) = fix else { continue };
+            let actor = if self.frozen_at(t) {
+                let Some(actor) = self.spectator_at.get(&t) else {
+                    continue;
+                };
+                *actor
+            } else {
+                Actor::SelfPlayer
+            };
+            tracks.observe(
+                actor,
+                t,
+                fix.x as f64 / 512. * 1000.,
+                fix.y as f64 / 512. * 1000.,
+                fix.confidence.clamp(0., 1.).into(),
+            );
         }
+        for d in deaths {
+            tracks.rollback_death(d);
+        }
+        tracks
     }
 }
 
@@ -433,9 +451,10 @@ impl HudTail {
         }
     }
 
-    fn take(&mut self) -> Vec<(i64, Option<[i64; 4]>)> {
+    fn take(&mut self, through: i64) -> Vec<(i64, Option<[i64; 4]>)> {
+        let len = self.frames.partition_point(|(t, _)| *t <= through);
         self.frames
-            .drain(..)
+            .drain(..len)
             .map(|(t, packed)| {
                 let pixels = packed
                     .into_iter()
@@ -449,11 +468,39 @@ impl HudTail {
     }
 }
 
-fn recover_tail(counters: &mut HudCounterTracker, tail: &Mutex<HudTail>, state: &Shared) {
-    let samples = tail.lock().unwrap().take();
+fn recover_tail(
+    counters: &mut HudCounterTracker,
+    tail: &Mutex<HudTail>,
+    state: &Shared,
+    through: i64,
+) {
+    let samples = tail.lock().unwrap().take(through);
     if samples.is_empty() {
         return;
     }
+    recover_personal_samples(counters, state, through, samples)
+}
+
+fn recover_personal_samples(
+    counters: &mut HudCounterTracker,
+    state: &Shared,
+    through: i64,
+    samples: Vec<(i64, Option<[i64; 4]>)>,
+) {
+    let samples = {
+        let s = state.lock().unwrap();
+        let last_respawn = s
+            .respawns
+            .iter()
+            .rev()
+            .find(|&&t| t <= through)
+            .copied()
+            .unwrap_or(0);
+        samples
+            .into_iter()
+            .filter(|(t, _)| *t >= last_respawn && *t <= through && !s.frozen_at(*t))
+            .collect::<Vec<_>>()
+    };
     let jumps = counters.recover_tail(samples);
     let mut snapshot = state.lock().unwrap();
     snapshot.deltas.extend(jumps);
@@ -919,6 +966,7 @@ impl Snapshot {
     fn review(self, start: i64, end: i64, video: &Path) -> Review {
         let counts = self.counts();
         let missing = self.missing();
+        let tracks = self.tracks();
         let s = self.summary;
         let (name, pack, side) = self
             .map
@@ -926,7 +974,7 @@ impl Snapshot {
         let track_points = if side == 0 {
             Vec::new()
         } else {
-            self.trajectory.points()
+            tracks.points()
         };
         let mut combat_events = self.events;
         combat_events.extend(self.extra);
@@ -975,6 +1023,8 @@ impl Snapshot {
                 needs_review: false,
                 review_note: None,
                 review_snapshot_path: None,
+                capture: "live".into(),
+                edited: false,
             },
             stats: Some(Stats {
                 placement: s.placement,
@@ -1231,9 +1281,7 @@ impl Snapshot {
                 same
             };
             self.path.push((t, same.then_some(fix)));
-            if same {
-                self.record_position(t, fix);
-            }
+
             return;
         }
 
@@ -1253,10 +1301,9 @@ impl Snapshot {
             self.map_candidate = Some((pack.season.clone(), side));
             self.map_hits = 0;
             self.path.clear();
-            self.trajectory = TrajectoryTracker::default();
         }
         self.path.push((t, Some(fix)));
-        self.record_position(t, fix);
+
         self.map_hits += 1;
         if self.map_hits >= if fallback { 5 } else { 3 } {
             self.map = Some((pack.name_zh.clone(), pack.season.clone(), side));
@@ -1271,65 +1318,29 @@ fn enemy_spectator_nameplate_is_rejected_and_respawn_reactivates_self() {
         teammate_names: [Some("AlphaOne".into()), Some("BravoTwo".into())],
         ..Default::default()
     };
-    state.record_position(
-        0,
-        minimap::Fix {
-            x: 51.2,
-            y: 51.2,
-            confidence: 0.9,
-        },
-    );
-    state.update_life(apex_vision::death::LifeState::Eliminated, true, Some(1000));
-    assert!(state.personal_frozen());
-    state.observe_spectator_name("EnemySquad");
-    state.record_position(
-        2000,
-        minimap::Fix {
-            x: 400.,
-            y: 400.,
-            confidence: 0.9,
-        },
-    );
-    assert_eq!(
-        state.trajectory.points().len(),
-        1,
-        "enemy movement must be dropped"
-    );
-
-    state.observe_spectator_name("alpha-one");
-    state.record_position(
-        3000,
-        minimap::Fix {
-            x: 102.4,
-            y: 102.4,
-            confidence: 0.9,
-        },
-    );
-    assert!(
-        state
-            .trajectory
-            .points()
-            .iter()
-            .any(|point| point.actor == "teammate_1")
-    );
-
-    state.update_life(apex_vision::death::LifeState::Alive, false, None);
-    assert!(!state.personal_frozen());
-    state.record_position(
-        20000,
-        minimap::Fix {
-            x: 60.,
-            y: 60.,
-            confidence: 0.9,
-        },
-    );
-    let self_points = state
-        .trajectory
-        .points_for(Actor::SelfPlayer)
-        .iter()
-        .map(|point| point.segment_id)
-        .collect::<Vec<_>>();
-    assert_eq!(self_points.last(), Some(&1));
+    use apex_vision::death::LifeState;
+    for t in [0, 2000, 3000, 20000] {
+        state.path.push((
+            t,
+            Some(minimap::Fix {
+                x: 51.2,
+                y: 51.2,
+                confidence: 0.9,
+            }),
+        ));
+    }
+    state.update_life(1000, LifeState::Eliminated, true, Some(1000));
+    state.update_life(20000, LifeState::Alive, false, None);
+    // Deliberately deliver nameplate OCR after the respawn.
+    state.teammate_names[1] = None;
+    state.observe_spectator_name(2000, "EnemySquad");
+    state.observe_spectator_name(3000, "alpha-one");
+    assert!(state.teammate_names[1].is_none());
+    let tracks = state.tracks();
+    assert_eq!(tracks.points().len(), 3);
+    assert_eq!(tracks.points_for(Actor::Teammate1)[0].timestamp_ms, 3000);
+    assert_eq!(tracks.points_for(Actor::SelfPlayer)[1].segment_id, 1);
+    assert!(state.frozen_at(3000) && !state.frozen_at(20000));
 }
 
 #[test]
@@ -1365,8 +1376,14 @@ fn short_fallback_run_does_not_preempt_primary_map() {
 // miss the native templates, so also try left-aligned logical thumbnails.
 fn hud_stretch(matcher: &apex_events::SceneMatcher, img: &RgbImage) -> Option<f32> {
     use apex_events::{cv::Image, layout::Layout};
-    let thumb = imageops::resize(&imageops::grayscale(img), 640, 360, Triangle);
+    let width = (img.width() as f32 * 360. / img.height() as f32).round() as u32;
+    let gray = imageops::resize(&imageops::grayscale(img), width.max(1), 360, Triangle);
+    let mut thumb = GrayImage::new(640, 360);
+    imageops::replace(&mut thumb, &gray, 0, 0);
     for factor in [1.0_f32, 10. / 9., 4. / 3.] {
+        if width != 640 && factor != 1. {
+            break;
+        }
         let logical = if factor == 1. {
             thumb.clone()
         } else {
@@ -1384,7 +1401,12 @@ fn hud_stretch(matcher: &apex_events::SceneMatcher, img: &RgbImage) -> Option<f3
             let border = ["minimap_border", "ranked_minimap"]
                 .into_iter()
                 .any(|key| scene.scores.get(key).is_some_and(|&v| v >= 0.6));
-            if !border {
+            if !border
+                || scene
+                    .scores
+                    .get("spectator_health")
+                    .is_some_and(|s| *s >= 0.6)
+            {
                 return None;
             }
             if factor == 1. {
@@ -1402,6 +1424,26 @@ fn hud_stretch(matcher: &apex_events::SceneMatcher, img: &RgbImage) -> Option<f3
         }
     }
     None
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SessionGeometry(Arc<Mutex<Option<FrameGeometry>>>);
+impl SessionGeometry {
+    pub(crate) fn get(&self, w: u32, h: u32, mode: AspectMode) -> FrameGeometry {
+        if mode == AspectMode::Auto
+            && let Some(g) = *self.0.lock().unwrap()
+            && (g.frame_width, g.frame_height) == (w, h)
+        {
+            return g;
+        }
+        FrameGeometry::new(w, h, mode)
+    }
+    fn confirm(&self, w: u32, h: u32, factor: f32) {
+        *self.0.lock().unwrap() = Some(FrameGeometry {
+            horizontal_stretch_factor: factor,
+            ..FrameGeometry::new(w, h, AspectMode::Auto)
+        });
+    }
 }
 
 #[derive(Default)]
@@ -1475,11 +1517,13 @@ pub(crate) struct LiveMatchAnalyzer {
     state: Shared,
     start: i64,
 }
-pub(crate) fn save_review_snapshot(
-    review: &mut Review,
-    snapshot: Option<&RgbImage>,
-    db: &Path,
-) -> Result<()> {
+pub(crate) fn save_review_snapshot(review: &mut Review, snapshot: Option<&RgbImage>, db: &Path) {
+    if let Err(err) = write_snapshot(review, snapshot, db) {
+        review.game.review_snapshot_path = None;
+        eprintln!("待核对快照写入失败，继续保存对局: {err:#}");
+    }
+}
+fn write_snapshot(review: &mut Review, snapshot: Option<&RgbImage>, db: &Path) -> Result<()> {
     if review.game.needs_review
         && let Some(image) = snapshot
     {
@@ -1500,14 +1544,14 @@ pub(crate) fn save_finalized_review(
     snapshot: Option<&RgbImage>,
     db: &Path,
 ) -> Result<()> {
-    save_review_snapshot(review, snapshot, db)?;
+    save_review_snapshot(review, snapshot, db);
     Store::open(db)?.save(review)?;
     Ok(())
 }
 
 impl LiveMatchAnalyzer {
     #[cfg(windows)]
-    pub fn new(start: i64, aspect_mode: AspectMode) -> Self {
+    pub fn new(start: i64, aspect_mode: AspectMode, session: SessionGeometry) -> Self {
         Self::launch(
             start,
             summary_ocr::default_ocr_backend(),
@@ -1519,6 +1563,7 @@ impl LiveMatchAnalyzer {
             false,
             None,
             aspect_mode,
+            session,
         )
     }
     #[cfg(test)]
@@ -1534,6 +1579,7 @@ impl LiveMatchAnalyzer {
             false,
             Some(name.into()),
             AspectMode::Auto,
+            Default::default(),
         )
     }
     #[cfg(test)]
@@ -1557,7 +1603,15 @@ impl LiveMatchAnalyzer {
         load: impl FnOnce() -> Vec<MapTracker> + Send + 'static,
         aspect_mode: AspectMode,
     ) -> Self {
-        Self::launch(start, ocr, load, false, None, aspect_mode)
+        Self::launch(
+            start,
+            ocr,
+            load,
+            false,
+            None,
+            aspect_mode,
+            Default::default(),
+        )
     }
     pub(crate) fn replay(
         hint: Option<String>,
@@ -1571,6 +1625,7 @@ impl LiveMatchAnalyzer {
             true,
             hint,
             aspect_mode,
+            Default::default(),
         )
     }
     pub(crate) fn push(&self, t: i64, img: RgbImage, post: bool) -> Result<()> {
@@ -1623,6 +1678,7 @@ impl LiveMatchAnalyzer {
         replay: bool,
         hint: Option<String>,
         aspect_mode: AspectMode,
+        session: SessionGeometry,
     ) -> Self {
         fn enqueue<T>(tx: &SyncSender<T>, v: T, replay: bool) -> bool {
             if replay {
@@ -1693,9 +1749,8 @@ impl LiveMatchAnalyzer {
                     &normalized
                 };
                 if spec && !post {
-                    data.lock().unwrap().spectated_actor = None;
                     if let Some(name) = spectator::read_nameplate(&source, geometry, &ocr) {
-                        data.lock().unwrap().observe_spectator_name(&name);
+                        data.lock().unwrap().observe_spectator_name(t, &name);
                     }
                 }
                 // Green 2026 summary tab stays visible across recap, stats and RP.
@@ -1723,7 +1778,7 @@ impl LiveMatchAnalyzer {
                     retain_review_snapshot(&data, img);
                 }
                 if post || spec || recap {
-                    recover_tail(&mut counters, &ocr_tail, &data);
+                    recover_tail(&mut counters, &ocr_tail, &data, t);
                 }
                 let reading = post.then(|| rp_delta(&source, geometry, &ocr)).flatten();
                 let (placement, kills, assists) = {
@@ -1833,7 +1888,10 @@ impl LiveMatchAnalyzer {
                     parsed.get_or_insert_with(Default::default);
                     template = shape.unwrap_or_default();
                     let lines = summary_ocr::player_card_image(img)
-                        .and_then(|card| ocr.recognize_boxes(&card).ok())
+                        .and_then(|card| {
+                            ocr.recognize_layout(&card, apex_vision::ppocr::OcrLayout::Card)
+                                .ok()
+                        })
                         .unwrap_or_default();
                     let row = |lo, hi| {
                         lines
@@ -1895,7 +1953,8 @@ impl LiveMatchAnalyzer {
                     }
                 }
             }
-            recover_tail(&mut counters, &ocr_tail, &data);
+            tail_worker.join().expect("HUD tail worker panicked");
+            recover_tail(&mut counters, &ocr_tail, &data, i64::MAX);
         });
         let data = state.clone();
         let event_tail = tail.clone();
@@ -1916,16 +1975,13 @@ impl LiveMatchAnalyzer {
             let mut next_map = 0;
             let mut previous = None;
             let mut wipe = -5000;
-            let matcher = (aspect_mode == AspectMode::Auto)
-                .then(crate::session::bundled_matcher)
-                .and_then(Result::ok);
+            let matcher = crate::session::bundled_matcher().ok();
             let mut votes = StretchVotes::default();
             let mut size = (0, 0);
             for (t, read, post) in rx {
                 let Ok(img) = read() else { continue };
                 let img = Arc::new(img);
-                let mut tail_geometry = FrameGeometry::new(img.width(), img.height(), aspect_mode);
-                tail_geometry.horizontal_stretch_factor = votes.confirmed().unwrap_or(1.);
+                let tail_geometry = session.get(img.width(), img.height(), aspect_mode);
                 let post = post || summary_tabs(&img, tail_geometry);
                 if replay {
                     event_tail
@@ -1947,6 +2003,27 @@ impl LiveMatchAnalyzer {
                     resolved = Some((frame, icon.kind.as_deref() == Some("squad_wipe")));
                 }
                 let cue = apex_vision::death::signal(&img);
+                // A frozen writer must still see fresh personal HUD evidence to resume.
+                if post || spec {
+                    alive_hud = false;
+                }
+                if t >= next {
+                    if size != img.dimensions() {
+                        size = img.dimensions();
+                        votes = StretchVotes::default();
+                    }
+                    let observed = matcher
+                        .as_ref()
+                        .filter(|_| !post && !spec)
+                        .and_then(|m| hud_stretch(m, &img));
+                    alive_hud = observed.is_some();
+                    if aspect_mode == AspectMode::Auto && votes.confirmed().is_none() {
+                        votes.vote(observed);
+                        if let Some(f) = votes.confirmed() {
+                            session.confirm(size.0, size.1, f);
+                        }
+                    }
+                }
                 let update = life.feed(t, cue, spec, post, alive_hud);
                 let frozen = spec
                     || matches!(
@@ -1956,7 +2033,7 @@ impl LiveMatchAnalyzer {
                     );
                 {
                     let mut snapshot = data.lock().unwrap();
-                    snapshot.update_life(life.state(), spec, update.death);
+                    snapshot.update_life(t, life.state(), spec, update.death);
                     if let Some(at) = update.downed {
                         snapshot.extra(at, "self_downed");
                     }
@@ -1975,28 +2052,7 @@ impl LiveMatchAnalyzer {
                 }
                 if t >= next || post {
                     next = (t / 1000 + 1) * 1000;
-                    let mut geometry = FrameGeometry::new(img.width(), img.height(), aspect_mode);
-                    if let Some(matcher) = &matcher {
-                        if img.dimensions() != size {
-                            size = img.dimensions();
-                            votes = StretchVotes::default();
-                        }
-                        if votes.confirmed().is_none() && size.0 as u64 * 9 == size.1 as u64 * 16 {
-                            votes.vote(if post || spec {
-                                None
-                            } else {
-                                hud_stretch(matcher, &img)
-                            });
-                        }
-                        geometry.horizontal_stretch_factor = votes.confirmed().unwrap_or(1.);
-                    }
-                    alive_hud = !post
-                        && !frozen
-                        && if matcher.is_some() {
-                            votes.candidate.is_some()
-                        } else {
-                            true
-                        };
+                    let geometry = session.get(img.width(), img.height(), aspect_mode);
                     if enqueue(&map_tx, (t, img.clone(), t >= next_map, geometry), replay)
                         && t >= next_map
                     {
@@ -2028,7 +2084,7 @@ impl LiveMatchAnalyzer {
             tail_tx,
             state,
             start,
-            workers: vec![event_worker, maps_worker, tail_worker, ocr_worker],
+            workers: vec![event_worker, maps_worker, ocr_worker],
         }
     }
     pub fn submit_tail(&self, t: i64, read: ReadTail) -> bool {
@@ -2144,7 +2200,11 @@ fn hud_tail_is_bounded_and_rejects_blank_frames() {
         .map(|(_, frame)| frame.len())
         .sum::<usize>();
     assert!(bytes <= 1_200_000, "{bytes}");
-    assert!(tail.take().into_iter().all(|(_, read)| read.is_none()));
+    assert!(
+        tail.take(i64::MAX)
+            .into_iter()
+            .all(|(_, read)| read.is_none())
+    );
     assert!(tail.frames.is_empty());
 }
 
@@ -2247,10 +2307,15 @@ fn stretched_frame_feeds_minimap_and_hud_extraction() -> Result<()> {
         fn read(&self, _: &image::GrayImage) -> std::io::Result<String> {
             Ok(String::new())
         }
-        fn recognize_boxes(&self, img: &RgbImage) -> std::io::Result<Vec<summary_ocr::OcrBox>> {
+        fn recognize_layout(
+            &self,
+            img: &RgbImage,
+            layout: apex_vision::ppocr::OcrLayout,
+        ) -> std::io::Result<Vec<summary_ocr::OcrBox>> {
             if img.height() != 43 {
                 return Ok(vec![]);
             }
+            assert_eq!(layout, apex_vision::ppocr::OcrLayout::HudStrip);
             assert_eq!(img.width(), 173);
             Ok(["3", "2", "500"]
                 .into_iter()
@@ -3073,4 +3138,173 @@ fn complete_settlement_does_not_need_review() {
     let review = state.review(1000, 2000, Path::new("match.mp4"));
     assert!(!review.game.needs_review);
     assert_eq!(review.game.review_note, None);
+}
+
+#[test]
+fn session_geometry_preserves_manual_and_matches_resolution() {
+    let shared = SessionGeometry::default();
+    shared.confirm(1920, 1080, 4. / 3.);
+    assert_eq!(
+        shared
+            .clone()
+            .get(1920, 1080, AspectMode::Auto)
+            .horizontal_stretch_factor,
+        4. / 3.
+    );
+    assert_eq!(
+        shared
+            .get(1280, 720, AspectMode::Auto)
+            .horizontal_stretch_factor,
+        1.
+    );
+    for mode in [AspectMode::Stretch16x10, AspectMode::Native] {
+        assert_eq!(
+            shared.get(1920, 1080, mode),
+            FrameGeometry::new(1920, 1080, mode)
+        );
+    }
+}
+
+#[test]
+fn actual_worker_resumes_after_respawn_on_native_aspects() -> Result<()> {
+    for width in [1152, 1680] {
+        let mut hud = RgbImage::new(width / 2, 360);
+        for (bytes, x, y) in [
+            (
+                include_bytes!("../../../templates/apex/scene/ranked_minimap.png").as_slice(),
+                12,
+                12,
+            ),
+            (
+                include_bytes!("../../../templates/apex/scene/ranked_health.png").as_slice(),
+                36,
+                316,
+            ),
+        ] {
+            imageops::replace(&mut hud, &image::load_from_memory(bytes)?.to_rgb8(), x, y);
+        }
+        let hud = imageops::resize(&hud, width, 720, imageops::Nearest);
+        let mut dead = RgbImage::new(width, 720);
+        for y in 220..265 {
+            for x in width / 2 - 400..width / 2 + 400 {
+                dead.put_pixel(
+                    x,
+                    y,
+                    image::Rgb(if x.abs_diff(width / 2) < 70 {
+                        [255; 3]
+                    } else {
+                        [0, 220, 0]
+                    }),
+                );
+            }
+        }
+        let engine = LiveMatchAnalyzer::spawn_empty(0);
+        for t in [
+            25000, 26000, 26250, 27000, 28000, 29000, 30000, 31000, 31250,
+        ] {
+            engine.push(
+                t,
+                if matches!(t, 26000 | 26250 | 31000 | 31250) {
+                    dead.clone()
+                } else {
+                    hud.clone()
+                },
+                false,
+            )?;
+        }
+        let snap = engine.drain(0, 32000, Path::new("life.mp4"))?;
+        assert_eq!(
+            snap.review
+                .combat_events
+                .iter()
+                .filter(|e| e.kind == "death")
+                .count(),
+            2,
+            "{width}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn snapshot_failure_does_not_lose_review() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("snapshots"), "blocked")?;
+    let db = dir.path().join("test.db");
+    let mut review = Snapshot::default().review(0, 3000, Path::new("test.mp4"));
+    review.game.needs_review = true;
+    save_finalized_review(&mut review, Some(&RgbImage::new(16, 16)), &db)?;
+    assert!(
+        Store::open(&db)?
+            .review(&review.game.id)?
+            .unwrap()
+            .game
+            .review_snapshot_path
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn spectator_ticks_cannot_increment_personal_tail() {
+    use apex_vision::death::LifeState;
+    let data = Shared::default();
+    let mut counters = HudCounterTracker::default();
+    data.lock()
+        .unwrap()
+        .update_life(1000, LifeState::Eliminated, true, Some(1000));
+    data.lock()
+        .unwrap()
+        .update_life(6000, LifeState::Alive, false, None);
+    let sample = |t, k| (t, Some([k, 0, 0, 100]));
+    recover_personal_samples(
+        &mut counters,
+        &data,
+        2000,
+        vec![sample(900, 2), sample(1100, 3), sample(6000, 4)],
+    );
+    assert_eq!(counters.elims(), Some(2));
+    recover_personal_samples(
+        &mut counters,
+        &data,
+        6500,
+        vec![sample(950, 4), sample(3500, 3), sample(6100, 2)],
+    );
+    assert_eq!(counters.elims(), Some(2));
+}
+
+#[test]
+fn cropped_card_requests_local_layout_through_worker() -> Result<()> {
+    use apex_vision::ppocr::OcrLayout;
+    struct Card;
+    impl summary_ocr::OcrBackend for Card {
+        fn read(&self, _: &GrayImage) -> std::io::Result<String> {
+            Ok(String::new())
+        }
+        fn recognize_layout(
+            &self,
+            img: &RgbImage,
+            layout: OcrLayout,
+        ) -> std::io::Result<Vec<summary_ocr::OcrBox>> {
+            let (text, y) = if img.dimensions() == (640, 360) {
+                assert_eq!(layout, OcrLayout::Screen);
+                ("Time survived", 0.3)
+            } else {
+                assert_eq!(layout, OcrLayout::Card);
+                ("13:08", 0.80)
+            };
+            Ok(vec![summary_ocr::OcrBox {
+                text: text.into(),
+                x: 0.03,
+                y,
+                w: 0.12,
+                h: 0.03,
+            }])
+        }
+    }
+    let engine = LiveMatchAnalyzer::spawn(0, Card, Vec::new);
+    engine.push(0, RgbImage::new(640, 360), true)?;
+    let snap = engine.drain(0, 2000, Path::new("summary.mp4"))?;
+    assert_eq!(snap.summary.survival_secs, Some(788));
+    Ok(())
 }

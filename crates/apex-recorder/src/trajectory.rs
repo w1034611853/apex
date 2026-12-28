@@ -139,6 +139,7 @@ impl TrajectoryTracker {
         });
     }
 
+    #[cfg(test)]
     pub(crate) fn proximity_actor(
         &self,
         timestamp_ms: i64,

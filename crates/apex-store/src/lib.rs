@@ -26,6 +26,10 @@ pub struct Match {
     pub review_note: Option<String>,
     #[serde(default)]
     pub review_snapshot_path: Option<String>,
+    #[serde(default)]
+    pub capture: String,
+    #[serde(default)]
+    pub edited: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MatchDetails {
@@ -47,7 +51,7 @@ where
 {
     Ok(String::deserialize(deserializer)?.trim().to_owned())
 }
-const MATCH_SELECT: &str = "SELECT id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, TRIM(COALESCE(account_name, '')), teammate_1_name, teammate_2_name, needs_review, review_note, review_snapshot_path FROM matches";
+const MATCH_SELECT: &str = "SELECT id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, TRIM(COALESCE(account_name, '')), teammate_1_name, teammate_2_name, needs_review, review_note, review_snapshot_path, capture, edited FROM matches";
 fn decode_match(row: &rusqlite::Row) -> Result<Match> {
     Ok(Match {
         id: row.get(0)?,
@@ -65,6 +69,8 @@ fn decode_match(row: &rusqlite::Row) -> Result<Match> {
         needs_review: row.get(12)?,
         review_note: row.get(13)?,
         review_snapshot_path: row.get(14)?,
+        capture: row.get(15)?,
+        edited: row.get(16)?,
     })
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -221,7 +227,7 @@ impl Store {
                 tx.execute_batch(include_str!("002.sql"))?
             }
             1 => tx.execute_batch(include_str!("002.sql"))?,
-            2 | 3 | 4 | 5 | 6 | 7 => (),
+            2 | 3 | 4 | 5 | 6 | 7 | 8 => (),
             v => {
                 return Err(rusqlite::Error::InvalidParameterName(format!(
                     "unsupported schema version {v}"
@@ -242,6 +248,9 @@ impl Store {
         }
         if version < 7 {
             tx.execute_batch(include_str!("007.sql"))?;
+        }
+        if version < 8 {
+            tx.execute_batch(include_str!("008.sql"))?;
         }
         tx.commit()?;
         Ok(Self(db))
@@ -267,8 +276,8 @@ impl Store {
         tx.execute("DELETE FROM matches WHERE id=?", [&m.id])?;
         tx.execute(
             "INSERT INTO matches
-                (id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, account_name, teammate_1_name, teammate_2_name, needs_review, review_note, review_snapshot_path)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, account_name, teammate_1_name, teammate_2_name, needs_review, review_note, review_snapshot_path,capture,edited)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 m.id,
                 m.started_at,
@@ -284,7 +293,7 @@ impl Store {
                 m.teammate_2_name,
                 m.needs_review,
                 m.review_note,
-                m.review_snapshot_path
+                m.review_snapshot_path, if m.id.starts_with("demo-") {"demo"} else {&m.capture}, m.edited
             ],
         )?;
         {
@@ -391,6 +400,9 @@ impl Store {
         account_name: Option<&str>,
     ) -> Result<bool> {
         let tx = self.0.transaction()?;
+        if is_edited(&tx, id)? {
+            return Ok(false);
+        }
         let current = read_stats(&tx, id)?.unwrap_or_default();
         let effective_tier = rank_tier.or(current.rank_tier.as_deref());
         let rank_points = rank_points.filter(|v| *v >= minimum_rank_points(effective_tier));
@@ -433,7 +445,7 @@ impl Store {
         let tx = self.0.transaction()?;
         let changed = tx.execute(
             "UPDATE matches SET map_name=?2, legend=?3, account_name=?4,
-                needs_review=0, review_note=NULL WHERE id=?1",
+                edited=1, needs_review=0, review_note=NULL WHERE id=?1",
             params![
                 id,
                 details.map_name.trim(),
@@ -445,6 +457,14 @@ impl Store {
             return Ok(false);
         }
         let current = read_stats(&tx, id)?.unwrap_or_default();
+        if details
+            .rank_points
+            .is_some_and(|p| p < minimum_rank_points(details.rank_tier.as_deref()))
+        {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "总 RP 低于所选段位下限，低于 1000 请明确选择菜鸟段位".into(),
+            ));
+        }
         let stats = Stats {
             placement: details.placement,
             kills: details.kills,
@@ -462,6 +482,12 @@ impl Store {
             ..current
         }
         .sanitized();
+        if stats.rp_delta != details.rp_delta {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "RP 变化与排名和击杀数据冲突".into(),
+            ));
+        }
+        hwapex::cancel_pending(&tx, id)?;
         tx.execute(
             "INSERT INTO match_stats
                 (match_id,placement,kills,assists,knocks,damage,rank_tier,rank_points,rp_delta)
@@ -486,6 +512,11 @@ impl Store {
         Ok(true)
     }
 
+    pub fn attach_review_snapshot(&self, id: &str, path: &str) -> Result<()> {
+        self.0.execute("UPDATE matches SET review_snapshot_path=?2 WHERE id=?1 AND needs_review=1 AND review_snapshot_path IS NULL",params![id,path])?;
+        Ok(())
+    }
+
     pub fn apply_lobby_differential(
         &mut self,
         id: &str,
@@ -495,6 +526,14 @@ impl Store {
     ) -> Result<bool> {
         let tx = self.0.transaction()?;
         let current = read_stats(&tx, id)?.unwrap_or_default();
+        if is_edited(&tx, id)?
+            || (diff == 0
+                && current.rank_tier.is_none()
+                && current.rank_points.is_none()
+                && current.rp_delta.is_none())
+        {
+            return Ok(false);
+        }
         let tier = current.rank_tier.is_none().then_some(rank_tier);
         let points = (current.rank_points != Some(rank_points)).then_some(rank_points);
         let mismatch = current
@@ -509,18 +548,28 @@ impl Store {
              WHERE match_id=?1 AND (?2 IS NOT NULL OR ?3 IS NOT NULL OR ?4 IS NOT NULL)",
             params![id, tier, points, delta],
         )? > 0;
+        let prior: Option<String> = tx
+            .query_row("SELECT review_note FROM matches WHERE id=?", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten();
+        let rp_note = "排位分待核对";
+        let mut notes: Vec<_> = prior
+            .as_deref()
+            .unwrap_or("")
+            .split('；')
+            .filter(|s| !s.is_empty() && *s != rp_note)
+            .collect();
         if mismatch {
-            tx.execute(
-                "UPDATE matches SET needs_review=1, review_note='排位分待核对' WHERE id=?1",
-                [id],
-            )?;
-        } else {
-            tx.execute(
-                "UPDATE matches SET needs_review=0, review_note=NULL
-                 WHERE id=?1 AND review_note='排位分待核对'",
-                [id],
-            )?;
+            notes.push(rp_note);
         }
+        let note = (!notes.is_empty()).then(|| notes.join("；"));
+        let note_changed=tx.execute(
+            "UPDATE matches SET needs_review=?2,review_note=?3 WHERE id=?1 AND review_note IS NOT ?3",
+            params![id,note.is_some(),note],
+        )?>0;
+        let changed = changed || note_changed;
         if changed || mismatch {
             tx.execute("UPDATE matches SET mode='Ranked' WHERE id=?1", [id])?;
         }
@@ -538,7 +587,7 @@ impl Store {
         let mut enqueued = false;
         for id in ids {
             changed += tx.execute(
-                "UPDATE matches SET account_name=?2 WHERE id=?1 AND account_name IS NOT ?2",
+                "UPDATE matches SET account_name=?2 WHERE id=?1 AND edited=0 AND account_name IS NOT ?2",
                 params![id, account_name.trim()],
             )?;
             enqueued |= hwapex::enqueue_for_match(&tx, id)?;
@@ -551,7 +600,11 @@ impl Store {
     }
 
     pub fn delete(&self, id: &str) -> Result<bool> {
-        Ok(self.0.execute("DELETE FROM matches WHERE id=?", [id])? > 0)
+        let tx = self.0.unchecked_transaction()?;
+        hwapex::cancel_pending(&tx, id)?;
+        let deleted = tx.execute("DELETE FROM matches WHERE id=?", [id])? > 0;
+        tx.commit()?;
+        Ok(deleted)
     }
 
     pub fn has_video_path(&self, path: &str) -> Result<bool> {
@@ -619,6 +672,7 @@ impl Store {
     pub fn delete_account(&self, account_name: &str) -> Result<u64> {
         let tx = self.0.unchecked_transaction()?;
         let account_name = account_name.trim();
+        hwapex::forget_account(&tx, account_name)?;
         for table in ["combat_events", "track_points", "ring_zones", "match_stats"] {
             tx.execute(
                 &format!(
@@ -643,8 +697,12 @@ impl Store {
             ));
         }
         let tx = self.0.unchecked_transaction()?;
+        if old_name.trim() == new_name {
+            return Ok(0);
+        }
+        hwapex::forget_account(&tx, old_name.trim())?;
         let renamed = tx.execute(
-            "UPDATE matches SET account_name=?2 WHERE TRIM(COALESCE(account_name,''))=?1",
+            "UPDATE matches SET account_name=?2,edited=1 WHERE TRIM(COALESCE(account_name,''))=?1",
             params![old_name.trim(), new_name],
         )?;
         tx.commit()?;
@@ -807,6 +865,13 @@ mod video_path_tests {
         assert!(!store.has_video_path("/videos/other.mp4")?);
         Ok(())
     }
+}
+
+fn is_edited(db: &Connection, id: &str) -> Result<bool> {
+    Ok(db
+        .query_row("SELECT edited FROM matches WHERE id=?", [id], |r| r.get(0))
+        .optional()?
+        .unwrap_or(false))
 }
 
 fn read_stats(db: &Connection, id: &str) -> Result<Option<Stats>> {

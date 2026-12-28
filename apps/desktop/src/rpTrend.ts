@@ -1,12 +1,13 @@
 import type { Row } from "./data";
 
 export const rankTiers = [
-  { name: "青铜", rp: 0, color: "#b58b67" },
-  { name: "白银", rp: 1200, color: "#b8c4d2" },
-  { name: "黄金", rp: 2800, color: "#e8bd62" },
-  { name: "白金", rp: 5400, color: "#63c7c5" },
-  { name: "钻石", rp: 8200, color: "#879ceb" },
-  { name: "大师", rp: 12000, color: "#b58ce2" },
+  { name: "菜鸟", rp: 0, color: "#95ac9b" },
+  { name: "青铜", rp: 1000, color: "#b58b67" },
+  { name: "白银", rp: 3000, color: "#b8c4d2" },
+  { name: "黄金", rp: 5000, color: "#e8bd62" },
+  { name: "白金", rp: 8000, color: "#63c7c5" },
+  { name: "钻石", rp: 11000, color: "#879ceb" },
+  { name: "大师", rp: 15000, color: "#b58ce2" },
 ] as const;
 
 export type RpTrendPoint = {
@@ -24,8 +25,10 @@ export type RpTrend = {
   mode: "detected" | "manual" | "relative";
 };
 
-export function rankForRp(rp: number) {
-  return [...rankTiers].reverse().find((tier) => rp >= tier.rp) ?? rankTiers[0];
+export function rankForRp(rp: number, raw?: string | null) {
+  const inferred =
+    [...rankTiers].reverse().find((tier) => rp >= tier.rp) ?? rankTiers[0];
+  return raw?.trim() ? { ...inferred, name: raw.trim() } : inferred;
 }
 
 export function buildRpTrend(
@@ -39,7 +42,9 @@ export function buildRpTrend(
         a.row.game.started_at - b.row.game.started_at || a.index - b.index,
     )
     .map(({ row }) => row);
-  const anchor = matches.findIndex((row) => row.stats?.rank_points != null);
+  const total = (row: Row) =>
+    row.game.needs_review ? null : row.stats?.rank_points;
+  const anchor = matches.findIndex((row) => total(row) != null);
   const hasTotalRp = anchor >= 0;
   const hasManualInitial =
     savedInitialRp != null && Number.isFinite(savedInitialRp);
@@ -50,11 +55,13 @@ export function buildRpTrend(
     for (let i = anchor; i >= 0; i--)
       values[i] = values[i + 1] - (matches[i].stats?.rp_delta ?? 0);
     for (let i = anchor + 1; i < matches.length; i++)
-      values[i + 1] = values[i] + (matches[i].stats?.rp_delta ?? 0);
+      values[i + 1] =
+        total(matches[i]) ?? values[i] + (matches[i].stats?.rp_delta ?? 0);
   } else {
     values[0] = hasManualInitial ? savedInitialRp : 0;
     for (let i = 0; i < matches.length; i++)
-      values[i + 1] = values[i] + (matches[i].stats?.rp_delta ?? 0);
+      values[i + 1] =
+        total(matches[i]) ?? values[i] + (matches[i].stats?.rp_delta ?? 0);
   }
 
   return {

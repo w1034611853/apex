@@ -14,6 +14,7 @@ export type Preferences = {
 };
 
 export const DEFAULT_PREFERENCES: Preferences = {
+  microphone: false,
   output_dir: "",
   auto_analyze: true,
   overlay_enabled: true,
@@ -80,4 +81,29 @@ export function persistMinimizeToTray(
   storage: Pick<Storage, "setItem"> | undefined = browserStorage(),
 ) {
   storage?.setItem(MINIMIZE_TO_TRAY_KEY, String(enabled));
+}
+
+// Each account request owns all its results, including the totals.
+export function refreshSequence() {
+  let latest = 0;
+  return () => {
+    const id = ++latest;
+    return () => latest === id;
+  };
+}
+
+export function onboardingDecision() {
+  let decided = false;
+  return (state: Parameters<typeof shouldAutoOpenOnboarding>[0]) => {
+    if (
+      decided ||
+      !state.isDesktop ||
+      !state.preferencesLoaded ||
+      !state.matchesLoaded
+    )
+      return;
+    decided = true;
+    if (shouldAutoOpenOnboarding(state)) return "open";
+    if (!state.onboardingCompleted && state.matchCount > 0) return "migrate";
+  };
 }

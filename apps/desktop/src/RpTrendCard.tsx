@@ -27,7 +27,9 @@ export function RpTrendCard({
   const trend = useMemo(() => buildRpTrend(rows, initialRp), [rows, initialRp]);
   const absolute = trend.mode !== "relative";
   const initialTier = absolute ? rankForRp(trend.initialRp) : null;
-  const currentTier = absolute ? rankForRp(trend.currentRp) : null;
+  const currentTier = absolute
+    ? rankForRp(trend.currentRp, trend.points.at(-1)?.row?.stats?.rank_tier)
+    : null;
 
   useEffect(() => {
     setInitialRp(loadInitialRp(accountKey));

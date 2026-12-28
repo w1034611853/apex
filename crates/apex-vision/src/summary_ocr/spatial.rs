@@ -7,6 +7,37 @@ pub struct OcrBox {
     pub w: f32,
     pub h: f32,
 }
+// Screen slot tests use the centered 16:9 canvas. Sub-image coordinates stay local.
+pub(crate) fn reference_boxes(boxes: &mut [OcrBox], (w, h): (u32, u32)) {
+    if h == 0 || w * 9 == h * 16 {
+        return;
+    }
+    let scale = w as f32 * 9. / (h as f32 * 16.);
+    for b in boxes {
+        b.x = 0.5 + (b.x - 0.5) * scale;
+        b.w *= scale;
+    }
+}
+#[test]
+fn progress_slots_after_unstretch() {
+    for w in [1440, 1728, 1920, 2560] {
+        let mut boxes = [
+            OcrBox::normalized(
+                "+28".into(),
+                [w as f32 / 2. - 118., 210., 108., 34.],
+                (w, 1080),
+            ),
+            OcrBox::normalized(
+                "10128RP".into(),
+                [w as f32 / 2. - 115., 294., 100., 23.],
+                (w, 1080),
+            ),
+        ];
+        reference_boxes(&mut boxes, (w, 1080));
+        assert!(ranked_progress(&boxes));
+        assert_eq!(parse_spatial_summary(&boxes, None).rank_points, Some(10128));
+    }
+}
 impl OcrBox {
     pub(crate) fn normalized(
         text: String,
@@ -948,4 +979,26 @@ fn pre_match_loading_rp_is_never_a_match_result() {
         parse_spatial_summary(&loading, None),
         SummaryStats::default()
     );
+}
+
+#[test]
+fn fallback_tsv_keeps_three_distinct_player_columns() {
+    let mut tsv_rows = String::new();
+    for (col, name, damage) in [
+        (100, "Alpha", "340"),
+        (400, "Bravo", "1800"),
+        (700, "Charlie", "500"),
+    ] {
+        for (y, text) in [(300, name), (400, "Damage dealt"), (460, damage)] {
+            tsv_rows += &format!("5\t1\t{col}\t1\t{y}\t1\t{col}\t{y}\t80\t20\t99\t{text}\n");
+        }
+    }
+    let boxes = tsv(&tsv_rows, (1000, 1000));
+    assert_eq!(boxes.len(), 9);
+    for (hint, damage) in [("Alpha", 340), ("Bravo", 1800), ("Charlie", 500)] {
+        assert_eq!(
+            parse_spatial_summary(&boxes, Some(hint)).damage,
+            Some(damage)
+        );
+    }
 }

@@ -201,6 +201,7 @@ fn seed_demo_data(app: AppHandle) -> Result<()> {
     run(&app, |db, _| {
         for mut r in serde_json::from_str::<Vec<Review>>(include_str!("../../src/demo.json"))? {
             r.game.account_name = "演示账号".into();
+            r.game.capture = "demo".into();
             db.save(&r)?;
         }
         Ok(())
@@ -225,6 +226,7 @@ async fn analyze_match(app: AppHandle, req: Request) -> Result<String> {
             let id = format!("local-{}", now.as_nanos());
             let game = Match {
                 id: id.clone(),
+                capture: "import".into(),
                 started_at: now.as_millis() as i64,
                 map_name: req.map_name,
                 legend: req.legend,

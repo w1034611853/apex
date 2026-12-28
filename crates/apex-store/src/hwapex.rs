@@ -57,7 +57,7 @@ struct RankPayload<'a> {
     rank_points: Option<i64>,
     rp_delta: Option<i64>,
     revision: i64,
-    capture: &'static str,
+    capture: &'a str,
     edited: bool,
     needs_review: bool,
 }
@@ -124,8 +124,8 @@ fn payload(game: &Match, stats: &Stats, revision: i64) -> (String, String) {
         rank_points: stats.rank_points,
         rp_delta: stats.rp_delta,
         revision,
-        capture: "live",
-        edited: false,
+        capture: &game.capture,
+        edited: game.edited,
         needs_review: game.needs_review,
     })
     .unwrap();
@@ -141,8 +141,31 @@ fn payload(game: &Match, stats: &Stats, revision: i64) -> (String, String) {
     )
 }
 
+pub(super) fn cancel_pending(tx: &Connection, id: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM hwapex_rank_outbox WHERE local_match_id=? AND status!='synced'",
+        [id],
+    )?;
+    Ok(())
+}
+
+pub(super) fn forget_account(tx: &Connection, name: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM hwapex_rank_outbox WHERE status!='synced' AND local_match_id IN
+        (SELECT id FROM matches WHERE TRIM(account_name)=?)",
+        [name],
+    )?;
+    tx.execute(
+        "DELETE FROM hwapex_bindings WHERE local_account_name=?",
+        [name],
+    )?;
+    Ok(())
+}
+
 fn eligible(game: &Match, stats: Option<&Stats>) -> bool {
-    !game.id.starts_with("demo-")
+    game.capture == "live"
+        && !game.edited
+        && !game.id.starts_with("demo-")
         && game.status == "complete"
         && game.mode.eq_ignore_ascii_case("ranked")
         && !game.account_name.trim().is_empty()
@@ -165,10 +188,12 @@ pub(crate) fn enqueue_for_match(tx: &Connection, id: &str) -> Result<bool> {
         )
         .optional()?
     else {
+        cancel_pending(tx, id)?;
         return Ok(false);
     };
     let stats = read_stats(tx, id)?;
     if !eligible(&game, stats.as_ref()) {
+        cancel_pending(tx, id)?;
         return Ok(false);
     }
     let stats = stats.unwrap();
@@ -188,16 +213,17 @@ pub(crate) fn enqueue_for_match(tx: &Connection, id: &str) -> Result<bool> {
         )
         .optional()?
     else {
+        cancel_pending(tx, id)?;
         return Ok(false);
     };
     let existing = tx
         .query_row(
-            "SELECT revision,payload_digest FROM hwapex_rank_outbox WHERE local_match_id=?",
+            "SELECT revision,payload_digest,origin,user_id,remote_account_id FROM hwapex_rank_outbox WHERE local_match_id=?",
             [id],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?)),
         )
         .optional()?;
-    let revision = if let Some((revision, _)) = existing.as_ref() {
+    let revision = if let Some((revision, ..)) = existing.as_ref() {
         revision + 1
     } else {
         tx.query_row(
@@ -208,10 +234,9 @@ pub(crate) fn enqueue_for_match(tx: &Connection, id: &str) -> Result<bool> {
         )?
     };
     let (payload_json, digest) = payload(&game, &stats, revision);
-    if existing
-        .as_ref()
-        .is_some_and(|(_, previous)| previous == &digest)
-    {
+    if existing.as_ref().is_some_and(|(_, previous, o, u, r)| {
+        previous == &digest && (o, u, r) == (&origin, &user_id, &remote_account_id)
+    }) {
         return Ok(false);
     }
     let client_match_uuid = Uuid::new_v5(
@@ -227,11 +252,11 @@ pub(crate) fn enqueue_for_match(tx: &Connection, id: &str) -> Result<bool> {
         )?;
     } else {
         tx.execute(
-            "UPDATE hwapex_rank_outbox SET origin=?,user_id=?,remote_account_id=?,revision=?,
+            "UPDATE hwapex_rank_outbox SET client_match_uuid=?,origin=?,user_id=?,remote_account_id=?,revision=?,
                 payload_json=?,payload_digest=?,status='pending',attempts=0,next_retry_at=0,
                 last_error=NULL,synced_at=NULL WHERE local_match_id=?",
             params![
-                origin,
+                client_match_uuid.to_string(),origin,
                 user_id,
                 remote_account_id,
                 revision,
@@ -254,6 +279,12 @@ impl Store {
 
     pub fn upsert_hwapex_binding(&mut self, binding: &HwapexBinding) -> Result<()> {
         let tx = self.0.transaction()?;
+        // One local account has one current sync destination. A stale
+        // credential from another login must not win the enqueue lookup.
+        tx.execute(
+            "UPDATE hwapex_bindings SET sync_rank=0 WHERE local_account_name=? AND (origin!=? OR user_id!=?)",
+            params![binding.local_account_name.trim(),binding.origin,binding.user_id],
+        )?;
         tx.execute(
             "INSERT INTO hwapex_bindings
                 (origin,user_id,local_account_name,remote_account_id,remote_account_name,sync_rank,is_primary,is_published,updated_at)
@@ -274,12 +305,18 @@ impl Store {
                 now_unix_ms(),
             ],
         )?;
-        if !binding.sync_rank {
-            tx.execute(
-                "DELETE FROM hwapex_rank_outbox WHERE origin=? AND user_id=? AND remote_account_id=? AND status!='synced'",
-                params![binding.origin, binding.user_id, binding.remote_account_id],
-            )?;
-        }
+        tx.execute(
+            "DELETE FROM hwapex_rank_outbox WHERE status!='synced'
+            AND local_match_id IN (SELECT id FROM matches WHERE TRIM(account_name)=?3)
+            AND (origin!=?1 OR user_id!=?2 OR remote_account_id!=?4 OR ?5=0)",
+            params![
+                binding.origin,
+                binding.user_id,
+                binding.local_account_name.trim(),
+                binding.remote_account_id,
+                binding.sync_rank
+            ],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -351,7 +388,13 @@ impl Store {
             .query_row(
                 "SELECT local_match_id,origin,user_id,remote_account_id,client_match_uuid,revision,
                     payload_json,payload_digest,status,attempts,next_retry_at,last_error,synced_at
-                 FROM hwapex_rank_outbox WHERE origin=? AND user_id=? AND status='pending' AND next_retry_at<=?
+                 FROM hwapex_rank_outbox AS q WHERE origin=? AND user_id=? AND status='pending' AND next_retry_at<=?
+                 AND EXISTS (SELECT 1 FROM matches m JOIN match_stats s ON s.match_id=m.id
+                    JOIN hwapex_bindings b ON b.local_account_name=TRIM(m.account_name)
+                    WHERE m.id=q.local_match_id AND m.capture='live' AND NOT m.edited AND NOT m.needs_review
+                    AND m.status='complete' AND LOWER(m.mode)='ranked'
+                    AND (s.rank_points IS NOT NULL OR LENGTH(TRIM(s.rank_tier))>0)
+                    AND b.origin=q.origin AND b.user_id=q.user_id AND b.remote_account_id=q.remote_account_id AND b.sync_rank=1)
                  ORDER BY next_retry_at,rowid LIMIT 1",
                 params![origin, user_id, now],
                 |row| {
@@ -378,8 +421,8 @@ impl Store {
     pub fn mark_hwapex_synced(&self, job: &HwapexOutboxJob, now: i64) -> Result<bool> {
         Ok(self.0.execute(
             "UPDATE hwapex_rank_outbox SET status='synced',last_error=NULL,synced_at=?,next_retry_at=0
-             WHERE local_match_id=? AND payload_digest=? AND status='pending'",
-            params![now, job.local_match_id, job.payload_digest],
+             WHERE local_match_id=? AND origin=? AND user_id=? AND remote_account_id=? AND revision=? AND payload_digest=? AND status='pending'",
+            params![now, job.local_match_id,job.origin,job.user_id,job.remote_account_id,job.revision, job.payload_digest],
         )? > 0)
     }
 
@@ -391,8 +434,8 @@ impl Store {
     ) -> Result<()> {
         self.0.execute(
             "UPDATE hwapex_rank_outbox SET attempts=attempts+1,next_retry_at=?,last_error=?
-             WHERE local_match_id=? AND payload_digest=? AND status='pending'",
-            params![next_retry_at, error, job.local_match_id, job.payload_digest],
+             WHERE local_match_id=? AND origin=? AND user_id=? AND remote_account_id=? AND revision=? AND payload_digest=? AND status='pending'",
+            params![next_retry_at, error, job.local_match_id,job.origin,job.user_id,job.remote_account_id,job.revision, job.payload_digest],
         )?;
         Ok(())
     }
@@ -402,12 +445,12 @@ impl Store {
         payload["revision"] = serde_json::Value::Number((current_revision + 1).into());
         self.0.execute(
             "UPDATE hwapex_rank_outbox SET revision=?,payload_json=?,attempts=attempts+1,next_retry_at=0,
-                last_error=? WHERE local_match_id=? AND payload_digest=? AND status='pending'",
+                last_error=? WHERE local_match_id=? AND origin=? AND user_id=? AND remote_account_id=? AND revision=? AND payload_digest=? AND status='pending'",
             params![
                 current_revision + 1,
                 serde_json::to_string(&payload).unwrap(),
                 format!("已按云端 revision {} 重新排队", current_revision),
-                job.local_match_id,
+                job.local_match_id,job.origin,job.user_id,job.remote_account_id,job.revision,
                 job.payload_digest,
             ],
         )?;
@@ -417,8 +460,8 @@ impl Store {
     pub fn quarantine_hwapex_job(&self, job: &HwapexOutboxJob, error: &str) -> Result<()> {
         self.0.execute(
             "UPDATE hwapex_rank_outbox SET status='conflict',last_error=?,attempts=attempts+1
-             WHERE local_match_id=? AND payload_digest=?",
-            params![error, job.local_match_id, job.payload_digest],
+             WHERE local_match_id=? AND origin=? AND user_id=? AND remote_account_id=? AND revision=? AND payload_digest=? AND status='pending'",
+            params![error, job.local_match_id,job.origin,job.user_id,job.remote_account_id,job.revision, job.payload_digest],
         )?;
         Ok(())
     }

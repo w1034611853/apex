@@ -4,10 +4,7 @@ use crate::mf_writer::Recording;
 use crate::*;
 use anyhow::{Context, Result};
 use apex_events::cv::Image;
-use apex_vision::{
-    geometry::{AspectMode, FrameGeometry},
-    hud_counter,
-};
+use apex_vision::{geometry::AspectMode, hud_counter};
 use replayed_capture::{
     AudioBackend, CaptureBackend as Video, GpuTexture, platform, target::CaptureTarget,
     wgc::WgcCapture,
@@ -42,6 +39,7 @@ pub struct NativeSink {
     pub dir: PathBuf,
     pub epoch: i64,
     aspect_mode: AspectMode,
+    pub(crate) geometry: crate::live_analyzer::SessionGeometry,
     analysis: Rc<RefCell<AnalysisSlot>>,
     lobby: Rc<RefCell<Option<LobbyTail>>>,
     active: Rc<RefCell<Option<(PathBuf, Recording)>>>,
@@ -106,6 +104,7 @@ impl RecordingSink for NativeSink {
                 active: Some(LiveMatchAnalyzer::new(
                     self.epoch + t as i64,
                     self.aspect_mode,
+                    self.geometry.clone(),
                 )),
                 ..Default::default()
             };
@@ -255,8 +254,11 @@ impl LiveCapture {
                     // Readbacks run on the analyzer worker; limit GPU stalls shared with WGC and MFT.
                     if tail_sample_due(ms, &mut a.next_tail)
                         && let Some(gpu) = frame.texture.clone()
-                        && let Some(region) =
-                            hud_counter::tail_roi(FrameGeometry::new(w, h, self.sink.aspect_mode))
+                        && let Some(region) = hud_counter::tail_roi(self.sink.geometry.get(
+                            w,
+                            h,
+                            self.sink.aspect_mode,
+                        ))
                         && let Some(engine) = &a.active
                     {
                         engine.submit_tail(

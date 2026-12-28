@@ -3,6 +3,7 @@ import { ReactElement, act } from "react";
 import { createRoot, Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
+import { enable, disable, isEnabled } from "@tauri-apps/plugin-autostart";
 import OnboardingModal from "./OnboardingModal";
 import SettingsPage from "./SettingsPage";
 import {
@@ -10,6 +11,8 @@ import {
   DEFAULT_PREFERENCES,
   MINIMIZE_TO_TRAY_KEY,
   shouldAutoOpenOnboarding,
+  refreshSequence,
+  onboardingDecision,
 } from "./settings";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -97,7 +100,9 @@ beforeEach(() => {
   (
     globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
   ).IS_REACT_ACT_ENVIRONMENT = true;
-  vi.mocked(invoke).mockImplementation(() => Promise.resolve(undefined));
+  vi.mocked(invoke).mockImplementation(async (command) =>
+    command === "get_recorder_status" ? { state: "idle" } : undefined,
+  );
 });
 
 afterEach(async () => {
@@ -160,10 +165,13 @@ test("three steps save all preferences and start monitoring", async () => {
   expect(invoke).toHaveBeenCalledWith("save_recording_preferences", {
     outputDir: "D:\\ApexReplay",
     autoAnalyze: true,
+    microphone: true,
     aspectMode: "auto",
   });
   expect(invoke).toHaveBeenCalledWith("set_overlay_enabled", { enabled: true });
-  expect(invoke).toHaveBeenCalledWith("set_minimize_to_tray", { enabled: true });
+  expect(invoke).toHaveBeenCalledWith("set_minimize_to_tray", {
+    enabled: true,
+  });
   expect(invoke).toHaveBeenCalledWith("set_onboarding_completed", {
     completed: true,
   });
@@ -197,7 +205,10 @@ test("skip persists completion without saving draft settings or starting monitor
     "save_recording_preferences",
     expect.anything(),
   );
-  expect(invoke).not.toHaveBeenCalledWith("start_auto_watch", expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith(
+    "start_auto_watch",
+    expect.anything(),
+  );
   expect(onSaved).toHaveBeenCalledWith(
     expect.objectContaining({ onboarding_completed: true }),
   );
@@ -221,4 +232,46 @@ test("settings page reopens the guide on demand", async () => {
   );
   await click(button("重新查看新手引导"));
   expect(openOnboarding).toHaveBeenCalledOnce();
+});
+
+test("old account replies and a later empty library cannot reopen setup", () => {
+  const next = refreshSequence();
+  const a = next();
+  const b = next();
+  expect(a()).toBe(false);
+  expect(b()).toBe(true);
+  for (const flag of ["preferencesLoaded", "matchesLoaded"]) {
+    const decide = onboardingDecision();
+    expect(decide({ ...loadedEmptyLibrary, [flag]: false })).toBeUndefined();
+    expect(decide({ ...loadedEmptyLibrary, matchCount: 12 })).toBe("migrate");
+    expect(decide(loadedEmptyLibrary)).toBeUndefined();
+  }
+});
+test.each(["save_recording_preferences", "set_onboarding_completed"])(
+  "failed %s does not enable future monitoring",
+  async (failure) => {
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === failure) throw new Error("disk");
+    });
+    const { onSaved } = await renderWizard();
+    await click(button("下一步"));
+    await click(button("下一步"));
+    await click(button("完成并立即开启监控"));
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(localStorage.getItem(AUTO_START_WATCH_KEY)).toBeNull();
+    expect(invoke).not.toHaveBeenCalledWith(
+      "start_auto_watch",
+      expect.anything(),
+    );
+  },
+);
+test("unknown autostart is left untouched", async () => {
+  vi.mocked(isEnabled).mockRejectedValueOnce(new Error("unknown"));
+  const { onSaved } = await renderWizard();
+  await click(button("下一步"));
+  await click(button("下一步"));
+  await click(button("完成并立即开启监控"));
+  expect(onSaved).toHaveBeenCalledOnce();
+  expect(enable).not.toHaveBeenCalled();
+  expect(disable).not.toHaveBeenCalled();
 });

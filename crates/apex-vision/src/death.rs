@@ -14,8 +14,10 @@ pub enum Signal {
 }
 
 fn sample(img: &RgbImage, x: u32, y: u32) -> [u8; 3] {
-    img.get_pixel(x * img.width() / 1920, y * img.height() / 1080)
-        .0
+    // Result banners use a centered height-scaled canvas, including on ultrawide.
+    let col = img.width() as i64 / 2 + (x as i64 - 960) * img.height() as i64 / 1080;
+    img.get_pixel_checked(col as u32, y * img.height() / 1080)
+        .map_or([0; 3], |p| p.0)
 }
 
 fn waiting(img: &RgbImage) -> bool {
@@ -31,7 +33,9 @@ fn waiting(img: &RgbImage) -> bool {
 }
 
 fn post_chrome(img: &RgbImage) -> bool {
-    let [r, g, b] = sample(img, 30, 45);
+    let [r, g, b] = img
+        .get_pixel_checked(30 * img.height() / 1080, 45 * img.height() / 1080)
+        .map_or([0; 3], |p| p.0);
     g > r.saturating_add(25) && g > b && b > r && (65..130).contains(&g)
 }
 
@@ -91,7 +95,7 @@ fn modern_recap(img: &RgbImage) -> bool {
 }
 
 pub fn signal(img: &RgbImage) -> Option<Signal> {
-    if img.width() * 9 != img.height() * 16 {
+    if img.width() == 0 || img.height() == 0 {
         return None;
     }
     if img.height() >= 720 {
@@ -110,10 +114,7 @@ pub fn signal(img: &RgbImage) -> Option<Signal> {
     }
     // SC recap: red damage header between two dark player cards,
     // with a second red header over the killer card.
-    let sample640 = |x: u32, y: u32| {
-        img.get_pixel(x * img.width() / 640, y * img.height() / 360)
-            .0
-    };
+    let sample640 = |x: u32, y: u32| sample(img, x * 3, y * 3);
     let red = |[r, g, b]: [u8; 3]| r > 65 && r > g.saturating_add(45) && r > b.saturating_add(35);
     if (69..=72).any(|y| (262..379).filter(|&x| red(sample640(x, y))).count() > 75)
         && (465..525).filter(|&x| red(sample640(x, 73))).count() > 40

@@ -91,7 +91,8 @@ import {
   Preferences,
   readAutoStartWatch,
   readMinimizeToTray,
-  shouldAutoOpenOnboarding,
+  refreshSequence,
+  onboardingDecision,
 } from "./settings";
 import { useVersionGesture } from "./versionGesture";
 import "./style.css";
@@ -148,6 +149,8 @@ export function Overview({
   accountKey?: string;
 }) {
   const a = totals ?? aggregate(rows);
+  const multiple = new Set(rows.map((r) => r.game.account_name)).size > 1;
+  const trendKey = rows[0]?.game.account_name ?? accountKey;
   const valid = rows.some((r) => r.stats?.damage != null),
     rated = rows.some((r) => r.stats?.placement != null);
   const [group, set] = useState("传奇");
@@ -161,9 +164,10 @@ export function Overview({
           "K/D": rows.some((r) => r.stats?.kills != null)
             ? a.kd.toFixed(2)
             : "—",
-          排位分净变化: rows.some((r) => r.stats?.rp_delta != null)
-            ? signed(a.rp)
-            : "—",
+          排位分净变化:
+            !multiple && rows.some((r) => r.stats?.rp_delta != null)
+              ? signed(a.rp)
+              : "—",
         }).map(([title, value]) => (
           <Card key={title}>
             <Statistic title={title} value={value} formatter={() => value} />
@@ -171,7 +175,11 @@ export function Overview({
         ))}
       </div>
       <div className="split">
-        <RpTrendCard rows={rows} accountKey={accountKey} />
+        {multiple ? (
+          <Card title="RP 趋势">请选择单个账号查看 RP 趋势</Card>
+        ) : (
+          <RpTrendCard key={trendKey} rows={rows} accountKey={trendKey} />
+        )}
         <Card
           className="match-distribution-card"
           title="对局分布"
@@ -1155,9 +1163,7 @@ function RecorderPanel({
               <Switch
                 disabled={!loaded || active}
                 checked={settings.microphone ?? false}
-                onChange={(microphone) =>
-                  configure({ ...settings, microphone })
-                }
+                onChange={(microphone) => save({ ...settings, microphone })}
               />
               混入麦克风（本次会话）
             </Space>
@@ -1432,6 +1438,10 @@ function App() {
     [preferencesLoaded, markPreferencesLoaded] = useState(!desktop),
     [matchesLoaded, setMatchesLoaded] = useState(false),
     [onboardingOpen, setOnboardingOpen] = useState(false);
+  const nextRequest = useRef(refreshSequence());
+  const decideGuide = useRef(onboardingDecision());
+  const [preferenceError, setPreferenceError] = useState(false);
+  const [settingsRevision, setSettingsRevision] = useState(0);
   const autoWatchAttempted = useRef(false);
   const updater = useUpdater(recording);
   const accountName = account === ALL_ACCOUNTS ? null : account;
@@ -1460,7 +1470,12 @@ function App() {
   }, [updater.check]);
   function selectAccount(next: string) {
     localStorage.setItem(ACCOUNT_PREFERENCE, next);
-    setAccount(next);
+    if (next !== account) {
+      nextRequest.current();
+      set([]);
+      setTotals(undefined);
+      setAccount(next);
+    }
   }
   function savePreferences(next: Preferences) {
     configure(next);
@@ -1468,32 +1483,50 @@ function App() {
       invoke("save_recording_preferences", {
         outputDir: next.output_dir,
         autoAnalyze: next.auto_analyze,
+        microphone: next.microphone ?? false,
         aspectMode: next.aspect_mode,
       }).catch(fail);
   }
+  function loadPreferences() {
+    setPreferenceError(false);
+    invoke<Preferences>("get_preferences")
+      .then((value) => {
+        configure(value);
+        markPreferencesLoaded(true);
+        void invoke("set_minimize_to_tray", {
+          enabled: readMinimizeToTray(),
+        }).catch(fail);
+      })
+      .catch((error) => {
+        setPreferenceError(true);
+        fail(error);
+      });
+  }
   useEffect(() => {
-    if (desktop) {
-      invoke("set_minimize_to_tray", {
-        enabled: readMinimizeToTray(),
-      }).catch(fail);
-      invoke<Preferences>("get_preferences")
-        .then(configure)
-        .catch(fail)
-        .finally(() => markPreferencesLoaded(true));
-    }
+    if (desktop) loadPreferences();
   }, []);
   useEffect(() => {
-    if (
-      shouldAutoOpenOnboarding({
-        isDesktop: desktop,
-        preferencesLoaded,
-        matchesLoaded,
-        onboardingCompleted: settings.onboarding_completed,
-        matchCount: accounts.reduce((total, item) => total + item.match_count, 0),
-      })
-    )
-      setOnboardingOpen(true);
-  }, [preferencesLoaded, matchesLoaded, settings.onboarding_completed, accounts]);
+    const action = decideGuide.current({
+      isDesktop: desktop,
+      preferencesLoaded,
+      matchesLoaded,
+      onboardingCompleted: settings.onboarding_completed,
+      matchCount: accounts.reduce((total, item) => total + item.match_count, 0),
+    });
+    if (action === "open") setOnboardingOpen(true);
+    if (action === "migrate") {
+      invoke("set_onboarding_completed", { completed: true })
+        .then(() =>
+          configure((current) => ({ ...current, onboarding_completed: true })),
+        )
+        .catch(fail);
+    }
+  }, [
+    preferencesLoaded,
+    matchesLoaded,
+    settings.onboarding_completed,
+    accounts,
+  ]);
   useEffect(() => {
     if (
       !desktop ||
@@ -1519,8 +1552,7 @@ function App() {
         ? invoke<Totals>("get_stats_overview", { accountName: name })
         : undefined,
     ]);
-    setTotals(summary || undefined);
-    return data;
+    return { data, summary };
   }
   async function refresh(
     ready?: string,
@@ -1528,9 +1560,10 @@ function App() {
     savedAccount?: string,
     selected = account,
   ) {
+    const current = nextRequest.current();
     try {
       const accountList = await listAccounts();
-      setAccounts(accountList);
+      if (!current()) return;
       const fallback =
         accountList.find((a) => a.account_name)?.account_name ?? ALL_ACCOUNTS;
       const valid =
@@ -1541,10 +1574,13 @@ function App() {
         localStorage.getItem(ACCOUNT_PREFERENCE) === null &&
         accountList.some((a) => a.account_name);
       const nextAccount = !valid || useDefault ? fallback : selected;
-      if (nextAccount !== selected) selectAccount(nextAccount);
-      const data = await loadRows(
+      const { data, summary } = await loadRows(
         nextAccount === ALL_ACCOUNTS ? null : nextAccount,
       );
+      if (!current()) return;
+      if (nextAccount !== selected) selectAccount(nextAccount);
+      setAccounts(accountList);
+      setTotals(summary || undefined);
       set(data);
       setMatchesLoaded(true);
       setRevision((value) => value + 1);
@@ -1575,7 +1611,7 @@ function App() {
         });
       }
     } catch (e) {
-      fail(e);
+      if (current()) fail(e);
     }
   }
   function reload(id?: string) {
@@ -1707,10 +1743,16 @@ function App() {
             go("3");
           }}
         />
+        {preferenceError && (
+          <Button onClick={loadPreferences}>重试读取偏好设置</Button>
+        )}
         <OnboardingModal
           open={onboardingOpen}
           settings={settings}
-          onSaved={configure}
+          onSaved={(next) => {
+            configure(next);
+            setSettingsRevision((n) => n + 1);
+          }}
           onClose={() => setOnboardingOpen(false)}
         />
         <UpdateModal
@@ -1748,6 +1790,7 @@ function App() {
           />
         ) : page === "3" ? (
           <SettingsPage
+            key={settingsRevision}
             settings={settings}
             loaded={preferencesLoaded}
             save={savePreferences}

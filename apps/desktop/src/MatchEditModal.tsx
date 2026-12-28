@@ -59,7 +59,15 @@ export default function MatchEditModal({
       message.success("对局数据已更新并标记为已核对");
       onClose();
     } catch (error) {
-      message.error(`保存对局失败：${String(error)}`);
+      const reason = String(error);
+      if (reason.includes("总 RP") || reason.includes("RP 变化")) {
+        form.setFields([
+          {
+            name: reason.includes("总 RP") ? "rank_points" : "rp_delta",
+            errors: [reason],
+          },
+        ]);
+      } else message.error(`保存对局失败：${reason}`);
     } finally {
       setSaving(false);
     }
@@ -122,7 +130,11 @@ export default function MatchEditModal({
       >
         <GridRow gutter={16}>
           <Col span={12}>
-            <Form.Item name="map_name" label="地图" rules={[{ required: true }]}>
+            <Form.Item
+              name="map_name"
+              label="地图"
+              rules={[{ required: true }]}
+            >
               <Input />
             </Form.Item>
           </Col>
@@ -141,7 +153,10 @@ export default function MatchEditModal({
             ["rp_delta", "RP 变化", -1000, 1000],
           ].map(([name, label, min, max]) => (
             <Col span={8} key={String(name)}>
-              <Form.Item name={name as keyof MatchDetails} label={String(label)}>
+              <Form.Item
+                name={name as keyof MatchDetails}
+                label={String(label)}
+              >
                 <InputNumber
                   aria-label={String(label)}
                   min={Number(min)}

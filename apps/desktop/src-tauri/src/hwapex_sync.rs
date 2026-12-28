@@ -209,13 +209,40 @@ impl HwapexSync {
         Url::parse(&origin).context("HWAPEX origin 无效")?;
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let stored = read_credential(&credential_path)?;
-        let session = stored.map_or_else(Session::default, |stored| Session {
-            refresh_token: Some(stored.refresh_token),
-            profile: Some(stored.profile),
-            accounts: stored.accounts,
-            ..Default::default()
-        });
+        // A failed DPAPI unseal (e.g. a migrated Windows profile) must not
+        // prevent local recording. A logout marker overrides stale credentials.
+        let mut unreadable = false;
+        let stored = if credential_path
+            .with_extension("logged-out")
+            .try_exists()
+            .unwrap_or(true)
+        {
+            None
+        } else {
+            match read_credential(&credential_path) {
+                Ok(value) => value.filter(|c| !c.refresh_token.trim().is_empty()),
+                Err(_) => {
+                    unreadable = true;
+                    let _ = std::fs::rename(
+                        &credential_path,
+                        credential_path.with_extension("invalid"),
+                    );
+                    None
+                }
+            }
+        };
+        let session = stored.map_or_else(
+            || Session {
+                last_error: unreadable.then(|| "本地凭据无法读取，请重新登录".into()),
+                ..Default::default()
+            },
+            |stored| Session {
+                refresh_token: Some(stored.refresh_token),
+                profile: Some(stored.profile),
+                accounts: stored.accounts,
+                ..Default::default()
+            },
+        );
         let inner = Arc::new(Inner {
             origin,
             db_path,
@@ -339,9 +366,29 @@ impl HwapexSync {
         }
     }
 
-    pub fn login_start(&self) -> Result<HwapexStatus> {
-        {
+    pub(crate) fn hide(&self, save: impl FnOnce() -> CommandResult<()>) -> CommandResult<()> {
+        let mut session = self.inner.session.lock().unwrap();
+        if session.refresh_token.is_some() {
+            return Err("请先退出登录后再隐藏入口".into());
+        }
+        session.login_epoch += 1;
+        session.login_waiting = false;
+        save()
+    }
+
+    fn check_login(&self, epoch: u64) -> Result<()> {
+        let session = self.inner.session.lock().unwrap();
+        if session.login_epoch != epoch || !session.login_waiting {
+            bail!("已取消浏览器登录");
+        }
+        Ok(())
+    }
+    pub fn login_start(&self, unlocked: impl FnOnce() -> bool) -> Result<HwapexStatus> {
+        let epoch = {
             let mut session = self.inner.session.lock().unwrap();
+            if !unlocked() {
+                bail!("入口尚未开启");
+            }
             if session.login_waiting {
                 drop(session);
                 return Ok(self.status());
@@ -349,7 +396,8 @@ impl HwapexSync {
             session.login_epoch += 1;
             session.login_waiting = true;
             session.last_error = None;
-        }
+            session.login_epoch
+        };
         let result = (|| {
             let pkce = Pkce::generate();
             let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -366,6 +414,7 @@ impl HwapexSync {
                 .append_pair("code_challenge_method", "S256")
                 .append_pair("state", &pkce.state)
                 .append_pair("scope", SCOPE);
+            self.check_login(epoch)?;
             open_browser(authorize.as_str())?;
             Ok((pkce, listener, redirect_uri))
         })();
@@ -373,6 +422,9 @@ impl HwapexSync {
             Ok(value) => value,
             Err(error) => {
                 let mut session = self.inner.session.lock().unwrap();
+                if session.login_epoch != epoch {
+                    return Err(error);
+                }
                 session.login_waiting = false;
                 session.last_error = Some(format!("{error:#}"));
                 drop(session);
@@ -381,7 +433,6 @@ impl HwapexSync {
             }
         };
         let sync = self.clone();
-        let epoch = self.inner.session.lock().unwrap().login_epoch;
         let spawn = thread::Builder::new()
             .name("hwapex-loopback-login".into())
             .spawn(move || {
@@ -399,6 +450,9 @@ impl HwapexSync {
             });
         if let Err(error) = spawn {
             let mut session = self.inner.session.lock().unwrap();
+            if session.login_epoch != epoch {
+                return Err(error.into());
+            }
             session.login_waiting = false;
             session.last_error = Some(error.to_string());
             drop(session);
@@ -460,6 +514,7 @@ impl HwapexSync {
         };
         drop(stream);
         drop(listener);
+        self.check_login(epoch)?;
         let tokens: TokenResponse = self
             .inner
             .client
@@ -474,6 +529,7 @@ impl HwapexSync {
             .send()?
             .error_for_status()?
             .json()?;
+        self.check_login(epoch)?;
         let profile: HwapexProfile = self
             .inner
             .client
@@ -482,6 +538,7 @@ impl HwapexSync {
             .send()?
             .error_for_status()?
             .json()?;
+        self.check_login(epoch)?;
         let accounts: Vec<HwapexAccount> = self
             .inner
             .client
@@ -496,10 +553,16 @@ impl HwapexSync {
             accounts: accounts.clone(),
         };
         let mut session = self.inner.session.lock().unwrap();
-        if session.login_epoch != epoch {
+        if session.login_epoch != epoch || !session.login_waiting {
             bail!("登录完成后授权已取消");
         }
         write_credential(&self.inner.credential_path, &credential)?;
+        if let Err(err) =
+            std::fs::remove_file(self.inner.credential_path.with_extension("logged-out"))
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(err.into());
+        }
         session.access_token = Some(tokens.access_token);
         session.refresh_token = Some(tokens.refresh_token);
         session.profile = Some(profile);
@@ -512,16 +575,18 @@ impl HwapexSync {
         format!("{}/api/desktop/v1/{path}", self.inner.origin)
     }
 
-    fn refresh(&self) -> Result<String> {
+    fn refresh(&self, epoch: u64) -> Result<String> {
         let _refresh = self.inner.refresh_lock.lock().unwrap();
-        let refresh_token = self
-            .inner
-            .session
-            .lock()
-            .unwrap()
-            .refresh_token
-            .clone()
-            .ok_or_else(|| anyhow!("尚未登录 HWAPEX"))?;
+        let refresh_token = {
+            let session = self.inner.session.lock().unwrap();
+            if session.login_epoch != epoch {
+                bail!("登录状态已更改");
+            }
+            session
+                .refresh_token
+                .clone()
+                .ok_or_else(|| anyhow!("尚未登录 HWAPEX"))?
+        };
         let tokens: TokenResponse = self
             .inner
             .client
@@ -533,22 +598,25 @@ impl HwapexSync {
             .send()?
             .error_for_status()?
             .json()?;
-        let (profile, accounts) = {
-            let mut session = self.inner.session.lock().unwrap();
-            session.access_token = Some(tokens.access_token.clone());
-            session.refresh_token = Some(tokens.refresh_token.clone());
-            (session.profile.clone(), session.accounts.clone())
-        };
-        if let Some(profile) = profile {
-            write_credential(
-                &self.inner.credential_path,
-                &StoredCredential {
-                    refresh_token: tokens.refresh_token,
-                    profile,
-                    accounts,
-                },
-            )?;
+        self.commit_refresh(epoch, &refresh_token, tokens)
+    }
+
+    fn commit_refresh(&self, epoch: u64, original: &str, tokens: TokenResponse) -> Result<String> {
+        let mut session = self.inner.session.lock().unwrap();
+        if session.login_epoch != epoch || session.refresh_token.as_deref() != Some(original) {
+            bail!("登录状态已更改");
         }
+        let profile = session.profile.clone().context("尚未登录")?;
+        write_credential(
+            &self.inner.credential_path,
+            &StoredCredential {
+                refresh_token: tokens.refresh_token.clone(),
+                profile,
+                accounts: session.accounts.clone(),
+            },
+        )?;
+        session.access_token = Some(tokens.access_token.clone());
+        session.refresh_token = Some(tokens.refresh_token);
         Ok(tokens.access_token)
     }
 
@@ -557,44 +625,93 @@ impl HwapexSync {
         method: Method,
         path: &str,
         body: Option<serde_json::Value>,
+        job: Option<&HwapexOutboxJob>,
     ) -> Result<Response> {
-        let access = self.inner.session.lock().unwrap().access_token.clone();
-        let send = |access: String| {
+        let (epoch, access) = {
+            let session = self.inner.session.lock().unwrap();
+            if session.refresh_token.is_none() {
+                bail!("尚未登录");
+            }
+            (session.login_epoch, session.access_token.clone())
+        };
+        let send = |access: String| -> Result<Response> {
+            // A 401 refresh may take seconds. Revalidate both the principal
+            // and the queued revision before using the new access token.
+            if let Some(job) = job {
+                let session = self.inner.session.lock().unwrap();
+                if session.login_epoch != epoch
+                    || session
+                        .profile
+                        .as_ref()
+                        .is_none_or(|p| p.user_id.to_string().trim_matches('"') != job.user_id)
+                {
+                    bail!("同步账号已变更");
+                }
+                drop(session);
+                if self
+                    .store()?
+                    .next_hwapex_outbox_job(&job.origin, &job.user_id, now_unix_ms())?
+                    .as_ref()
+                    != Some(job)
+                {
+                    bail!("同步记录已变更");
+                }
+            }
             let request = self
                 .inner
                 .client
                 .request(method.clone(), self.endpoint(path))
                 .bearer_auth(access);
-            match body.clone() {
-                Some(body) => request.json(&body).send(),
-                None => request.send(),
-            }
+            Ok(match body.clone() {
+                Some(body) => request.json(&body).send()?,
+                None => request.send()?,
+            })
         };
         let response = send(access.unwrap_or_default())?;
         if response.status() != StatusCode::UNAUTHORIZED {
             return Ok(response);
         }
-        let access = self.refresh()?;
-        Ok(send(access)?)
+        let access = self.refresh(epoch)?;
+        send(access)
     }
 
     pub fn logout(&self) -> HwapexStatus {
-        let _ = self.authorized(Method::POST, "logout", None);
-        if let Some((origin, user_id)) = self.identity() {
-            if let Ok(store) = self.store() {
-                let _ = store.clear_hwapex_session(&origin, &user_id);
+        let access = {
+            let _refresh = self.inner.refresh_lock.lock().unwrap();
+            let mut session = self.inner.session.lock().unwrap();
+            let old = std::mem::take(&mut *session);
+            session.login_epoch = old.login_epoch + 1;
+            let path = &self.inner.credential_path;
+            let marked = std::fs::write(path.with_extension("logged-out"), b"1").is_ok();
+            if let Err(err) = std::fs::remove_file(path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                session.last_error = Some(
+                    if marked {
+                        "已注销，旧凭据文件无法删除，已阻止重新加载"
+                    } else {
+                        "无法清除本地登录凭据，请检查目录权限"
+                    }
+                    .into(),
+                );
             }
-        }
-        let mut session = self.inner.session.lock().unwrap();
-        *session = Session {
-            login_epoch: session.login_epoch + 1,
-            ..Default::default()
+            if let Some(profile) = old.profile
+                && let Ok(store) = self.store()
+            {
+                let _ = store.clear_hwapex_session(
+                    &self.inner.origin,
+                    profile.user_id.to_string().trim_matches('"'),
+                );
+            }
+            old.access_token
         };
-        drop(session);
-        match std::fs::remove_file(&self.inner.credential_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => {}
+        if let Some(access) = access {
+            let _ = self
+                .inner
+                .client
+                .post(self.endpoint("logout"))
+                .bearer_auth(access)
+                .send();
         }
         self.emit();
         self.status()
@@ -647,6 +764,7 @@ impl HwapexSync {
                     Some(
                         serde_json::json!({"account_name":local_account_name,"platform":platform}),
                     ),
+                    None,
                 )?
                 .error_for_status()?;
             response.json()?
@@ -707,6 +825,7 @@ impl HwapexSync {
                     Method::PATCH,
                     &format!("accounts/{}", binding.remote_account_id),
                     Some(serde_json::Value::Object(patch)),
+                    None,
                 )?
                 .error_for_status()?
                 .json()?;
@@ -816,7 +935,7 @@ impl HwapexSync {
             "accounts/{}/ranks/{}",
             job.remote_account_id, job.client_match_uuid
         );
-        match self.authorized(Method::PUT, &path, Some(payload)) {
+        match self.authorized(Method::PUT, &path, Some(payload), Some(&job)) {
             Ok(response) if matches!(response.status(), StatusCode::OK | StatusCode::CREATED) => {
                 self.store()?.mark_hwapex_synced(&job, now_unix_ms())?;
             }
@@ -975,8 +1094,14 @@ pub fn setup(app: &AppHandle) -> Result<HwapexSync> {
             let _ = handle.emit("hwapex-sync-updated", ());
         },
     )?;
-    if sync.has_valid_session() {
-        crate::desktop::set_hwapex_unlocked_setting(app, true).map_err(|error| anyhow!(error))?;
+    if sync.has_valid_session()
+        && !crate::desktop::get_preferences(app.clone()).is_ok_and(|p| p.hwapex_unlocked)
+    {
+        if let Err(error) = crate::desktop::set_hwapex_unlocked_setting(app, true) {
+            // Keep local history available even when legacy migration cannot be saved.
+            eprintln!("{error}");
+            *sync.inner.session.lock().unwrap() = Session::default();
+        }
     }
     sync.spawn_worker();
     Ok(sync)
@@ -1007,8 +1132,9 @@ pub fn hwapex_sync_status(sync: SyncState<'_>) -> HwapexStatus {
 }
 
 #[tauri::command]
-pub fn hwapex_login_start(sync: SyncState<'_>) -> CommandResult<HwapexStatus> {
-    sync.login_start().map_err(|error| format!("{error:#}"))
+pub fn hwapex_login_start(app: AppHandle, sync: SyncState<'_>) -> CommandResult<HwapexStatus> {
+    sync.login_start(|| crate::desktop::get_preferences(app).is_ok_and(|p| p.hwapex_unlocked))
+        .map_err(|error| format!("{error:#}"))
 }
 
 #[tauri::command]
@@ -1101,12 +1227,32 @@ mod tests {
                             stream
                                 .set_read_timeout(Some(Duration::from_secs(1)))
                                 .unwrap();
-                            let mut bytes = [0; 65536];
-                            let size = stream.read(&mut bytes).unwrap_or(0);
-                            captured
-                                .lock()
-                                .unwrap()
-                                .push(String::from_utf8_lossy(&bytes[..size]).into_owned());
+                            // Accept can inherit nonblocking mode. TCP may split a
+                            // PUT into headers and body even on the loopback interface.
+                            stream.set_nonblocking(false).unwrap();
+                            let mut request = String::new();
+                            let mut reader = std::io::BufReader::new(&stream);
+                            let mut length = 0;
+                            loop {
+                                let mut line = String::new();
+                                if std::io::BufRead::read_line(&mut reader, &mut line).unwrap() == 0
+                                {
+                                    break;
+                                }
+                                request.push_str(&line);
+                                if line == "\r\n" {
+                                    break;
+                                }
+                                if let Some((name, value)) = line.split_once(':')
+                                    && name.eq_ignore_ascii_case("content-length")
+                                {
+                                    length = value.trim().parse::<usize>().unwrap();
+                                }
+                            }
+                            let mut bytes = vec![0; length];
+                            reader.read_exact(&mut bytes).unwrap();
+                            request.push_str(&String::from_utf8_lossy(&bytes));
+                            captured.lock().unwrap().push(request);
                             let body = responses.get(next).map(String::as_str).unwrap_or("{}");
                             next += 1;
                             let status = if body == "401" {
@@ -1190,6 +1336,7 @@ mod tests {
             .save(&Review {
                 game: Match {
                     id: "live-ranked".into(),
+                    capture: "live".into(),
                     started_at: 1_700_000_000_000,
                     ended_at: Some(1_700_000_100_000),
                     mode: "Ranked".into(),
@@ -1324,7 +1471,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let sync = sync_with_job(&server, temp.path());
         assert!(sync.sync_next_once().unwrap());
-        assert_eq!(sync.status().pending_count, 0);
+        let status = sync.status();
+        assert_eq!(status.pending_count, 0, "{:?}", status.last_error);
     }
 
     #[test]
@@ -1397,6 +1545,73 @@ mod tests {
         )
         .unwrap();
         assert!(!sync.sync_next_once().unwrap());
+        assert!(server.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn hidden_cancels_callback_and_corrupt_credentials_stay_local() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("credential.json");
+        std::fs::write(&file, b"not a credential").unwrap();
+        let sync = HwapexSync::load(root.path().join("db"), file.clone(), None, || {}).unwrap();
+        assert!(!sync.has_valid_session());
+        assert!(file.with_extension("invalid").exists());
+        assert!(sync.status().last_error.is_some());
+        sync.inner.session.lock().unwrap().login_waiting = true;
+        sync.hide(|| Ok(())).unwrap();
+        assert!(sync.check_login(0).is_err());
+        assert!(!sync.status().login_waiting);
+        assert!(sync.login_start(|| false).is_err());
+    }
+
+    #[test]
+    fn logout_rejects_stale_refresh_and_stale_file() {
+        let root = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![r#"{}"#]);
+        let sync = sync_with_job(&server, root.path());
+        let tokens = || TokenResponse {
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+        };
+        assert!(sync.commit_refresh(0, "other", tokens()).is_err());
+        assert!(sync.hide(|| Ok(())).is_err());
+        sync.logout();
+        assert!(sync.commit_refresh(0, "old-refresh", tokens()).is_err());
+        let file = &sync.inner.credential_path;
+        write_credential(
+            file,
+            &StoredCredential {
+                profile: profile(),
+                refresh_token: "stale".into(),
+                accounts: vec![],
+            },
+        )
+        .unwrap();
+        assert!(
+            !HwapexSync::load(root.path().join("db"), file.clone(), None, || {})
+                .unwrap()
+                .has_valid_session()
+        );
+    }
+
+    #[test]
+    fn stale_job_is_not_sent_after_a_binding_change() {
+        let root = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![]);
+        let sync = sync_with_job(&server, root.path());
+        let (origin, user) = sync.identity().unwrap();
+        let mut db = sync.store().unwrap();
+        let job = db
+            .next_hwapex_outbox_job(&origin, &user, now_unix_ms())
+            .unwrap()
+            .unwrap();
+        let mut binding = db.hwapex_bindings(&origin, &user).unwrap().remove(0);
+        binding.remote_account_id = "replacement".into();
+        db.upsert_hwapex_binding(&binding).unwrap();
+        assert!(
+            sync.authorized(Method::PUT, "test", None, Some(&job))
+                .is_err()
+        );
         assert!(server.requests.lock().unwrap().is_empty());
     }
 }

@@ -200,10 +200,14 @@ impl RecorderStatus {
     }
 }
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct LobbyRpTracker {
     last: Option<apex_vision::lobby::LobbyRank>,
     pending_match: Option<String>,
+    active: Option<String>,
+    owner: Option<String>,
+    after_ms: i64,
+    image: Option<(Instant, std::sync::Arc<image::RgbImage>)>,
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -215,7 +219,39 @@ struct LobbyBackfill {
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 impl LobbyRpTracker {
+    fn begin(&mut self, id: String) {
+        if self.active.is_some() || self.pending_match.is_some() {
+            self.last = None;
+        }
+        self.pending_match = None;
+        self.active = Some(id);
+        self.image = None;
+    }
+    fn saved(&mut self, id: String, account: String, end: i64, image: Option<image::RgbImage>) {
+        if self.owner.as_ref().is_some_and(|prev| prev != &account) {
+            self.last = None;
+        }
+        self.owner = Some(account);
+        self.active = None;
+        self.pending_match = Some(id);
+        self.after_ms = end;
+        self.image = image.map(|img| (Instant::now(), std::sync::Arc::new(img)));
+    }
+    fn expire_image(&mut self) {
+        if self
+            .image
+            .as_ref()
+            .is_some_and(|(when, _)| when.elapsed() > Duration::from_secs(60))
+        {
+            self.image = None;
+        }
+    }
+    fn accepts(&self, ms: i64) -> bool {
+        self.active.is_none() && ms >= self.after_ms
+    }
+
     fn observe(&mut self, rank: apex_vision::lobby::LobbyRank) -> Option<LobbyBackfill> {
+        self.image = None;
         let previous = self.last.replace(rank.clone());
         let match_id = self.pending_match.take()?;
         let diff = rank.rank_points - previous?.rank_points;
@@ -463,6 +499,13 @@ fn begin(s: &Shared, path: PathBuf, start: Instant) {
     i.status.live_summary_detected = false;
     i.status.analysis = "实时识别中".into();
     i.start = Some(start);
+    i.lobby_rp.begin(
+        path.file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    );
+    i.lobby_save_in_progress = false;
     i.status.output = Some(path);
     i.status.bookmark_count = 0;
     i.marks.clear();
@@ -695,6 +738,9 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         s.clone(),
         apex_vision::summary_ocr::default_ocr_backend(),
         c.aspect_mode,
+        sink.geometry.clone(),
+        ts,
+        pid,
     ));
 
     let matcher = session.take_matcher();
@@ -748,6 +794,8 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
                         s.clone(),
                         apex_vision::summary_ocr::default_ocr_backend(),
                         Some(saved_rx),
+                        sink.geometry.clone(),
+                        aspect_mode,
                     ),
                 );
                 set_ranked_watching(s, true);
@@ -844,6 +892,8 @@ fn ranked_worker(
     shared: Shared,
     ocr: impl apex_vision::summary_ocr::OcrBackend + Send + 'static,
     saved: Option<std::sync::mpsc::Receiver<bool>>,
+    session: crate::live_analyzer::SessionGeometry,
+    aspect_mode: apex_vision::geometry::AspectMode,
 ) -> std::sync::mpsc::SyncSender<(i64, crate::live_analyzer::ReadFrame)> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<(i64, crate::live_analyzer::ReadFrame)>(1);
     thread::spawn(move || {
@@ -856,8 +906,21 @@ fn ranked_worker(
         let mut saved = apex_vision::summary_ocr::SummaryStats::default();
         for (t, read) in rx {
             let Ok(img) = read() else { continue };
-            let (post_match, placement, kills, assists) = {
+            let (post_match, placement, kills, assists, account_name) = {
                 let guard = shared.lock().unwrap();
+                if guard
+                    .lobby_rp
+                    .active
+                    .as_ref()
+                    .is_some_and(|current| current != &id)
+                    || guard
+                        .status
+                        .last_saved_match_id
+                        .as_ref()
+                        .is_some_and(|saved| saved != &id)
+                {
+                    break;
+                }
                 let post_match = matches!(
                     guard.status.match_state.as_str(),
                     "" | "idle" | "tentative_end"
@@ -867,14 +930,10 @@ fn ranked_worker(
                     guard.status.live_placement,
                     Some(guard.status.live_kills),
                     Some(guard.status.live_assists),
+                    guard.status.last_saved_account_name.clone(),
                 )
             };
-            let geometry = apex_vision::geometry::FrameGeometry::from_frame(
-                img.as_raw(),
-                img.width(),
-                img.height(),
-                apex_vision::geometry::AspectMode::Auto,
-            );
+            let geometry = session.get(img.width(), img.height(), aspect_mode);
             let Some(stats) = observer.observe_for_match(
                 t, &img, geometry, &ocr, post_match, placement, kills, assists,
             ) else {
@@ -885,7 +944,6 @@ fn ranked_worker(
             if next == saved {
                 continue;
             }
-            let account_name = shared.lock().unwrap().status.live_player_name.clone();
             let result = apex_store::Store::open(&db).and_then(|mut store| {
                 store.update_match_ranked_stats_for_account(
                     &id,
@@ -909,10 +967,10 @@ fn ranked_worker(
                 continue;
             }
             status.ranked_revision += 1;
-            if let Some(tier) = &saved.rank_tier
-                && (status.last_saved_match_id.as_ref() == Some(&id)
-                    || status.live_rank_tier.is_none())
-            {
+            if status.state == "recording" || status.last_saved_match_id.as_ref() != Some(&id) {
+                continue;
+            }
+            if let Some(tier) = &saved.rank_tier {
                 status.live_rank_tier = Some(tier.clone());
             }
             if status.last_saved_match_id.as_ref() == Some(&id) && status.state != "recording" {
@@ -945,43 +1003,104 @@ fn lobby_worker(
     shared: Shared,
     ocr: impl apex_vision::summary_ocr::OcrBackend + Send + 'static,
     aspect_mode: apex_vision::geometry::AspectMode,
+    session: crate::live_analyzer::SessionGeometry,
+    epoch: i64,
+    pid: Option<u32>,
 ) -> std::sync::mpsc::SyncSender<(i64, crate::live_analyzer::ReadFrame)> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<(i64, crate::live_analyzer::ReadFrame)>(1);
     thread::spawn(move || {
         #[cfg(windows)]
         let _runtime = apex_pipeline::decode::Runtime::start().ok();
         let mut stabilizer = apex_vision::lobby::LobbyRankStabilizer::default();
-        for (t, read) in rx {
-            let Ok(img) = read() else { continue };
-            let geometry =
-                apex_vision::geometry::FrameGeometry::new(img.width(), img.height(), aspect_mode);
-            let reading = apex_vision::lobby::read_lobby_rank(&img, geometry, &ocr);
-            let Some(rank) = stabilizer.observe(t, reading) else {
-                continue;
-            };
-            let backfill = {
-                let mut guard = shared.lock().unwrap();
-                if guard.lobby_save_in_progress || guard.status.match_state != "idle" {
+        loop {
+            let (t, read) = match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(frame) => frame,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(_) => {
+                    shared.lock().unwrap().lobby_rp.expire_image();
                     continue;
                 }
-                guard.lobby_rp.observe(rank)
             };
-            let Some(backfill) = backfill else {
-                continue;
+            let Ok(img) = read() else { continue };
+            let geometry = session.get(img.width(), img.height(), aspect_mode);
+            let reading = apex_vision::lobby::read_lobby_rank(&img, geometry, &ocr);
+            let (next, backfill, image) = {
+                let mut guard = shared.lock().unwrap();
+                guard.lobby_rp.expire_image();
+                if guard.session_account_pid != pid {
+                    break;
+                }
+                if guard.lobby_save_in_progress
+                    || guard.status.match_state != "idle"
+                    || !guard.lobby_rp.accepts(epoch + t)
+                {
+                    stabilizer = Default::default();
+                    continue;
+                }
+                let Some(rank) = stabilizer.observe(t, reading) else {
+                    continue;
+                };
+                let mut next = guard.lobby_rp.clone();
+                // A late return to a ranked lobby is only a fresh baseline.
+                if next.pending_match.is_some() && epoch + t - next.after_ms > 60_000 {
+                    next.last = None;
+                }
+                let image = next.image.take();
+                let backfill = next.observe(rank);
+                next.owner = guard.session_account_name.clone();
+                let Some(backfill) = backfill else {
+                    guard.lobby_rp = next;
+                    continue;
+                };
+                (next, backfill, image)
             };
             let result = apex_store::Store::open(&db).and_then(|mut store| {
-                store.apply_lobby_differential(
-                    &backfill.match_id,
-                    &backfill.rank.rank_tier,
-                    backfill.rank.rank_points,
-                    backfill.diff,
-                )
+                store
+                    .apply_lobby_differential(
+                        &backfill.match_id,
+                        &backfill.rank.rank_tier,
+                        backfill.rank.rank_points,
+                        backfill.diff,
+                    )
+                    .map(|changed| {
+                        if changed
+                            && let Some((when, img)) = image
+                            && when.elapsed() <= Duration::from_secs(60)
+                            && let Ok(Some(mut review)) = store.review(&backfill.match_id)
+                            && review.game.needs_review
+                            && review.game.review_snapshot_path.is_none()
+                        {
+                            crate::live_analyzer::save_review_snapshot(
+                                &mut review,
+                                Some(&img),
+                                &db,
+                            );
+                            if let Some(path) = review.game.review_snapshot_path
+                                && let Err(error) =
+                                    store.attach_review_snapshot(&backfill.match_id, &path)
+                            {
+                                eprintln!("待核对快照关联失败: {error}");
+                            }
+                        }
+                        changed
+                    })
             });
             let mut guard = shared.lock().unwrap();
+            if matches!(result, Ok(true)) {
+                guard.status.ranked_revision += 1;
+            }
+            if guard.session_account_pid != pid
+                || guard.lobby_rp.pending_match.as_ref() != Some(&backfill.match_id)
+            {
+                continue;
+            }
+            if result.is_ok() {
+                guard.lobby_rp = next;
+            }
             let status = &mut guard.status;
             match result {
-                Ok(true) => status.ranked_revision += 1,
-                Ok(false) => {}
+                Ok(true) => {}
+                Ok(false) => continue,
                 Err(error) => {
                     status.last_live_error = Some(format!("大厅排位分校对失败: {error}"));
                     continue;
@@ -1086,7 +1205,23 @@ fn persist(
                 guard.session_account_quality = account_quality;
             }
             guard.session_match_ids.push(review.game.id.clone());
-            guard.lobby_rp.pending_match = Some(review.game.id.clone());
+            status.saved_matches_count += 1;
+            status.last_saved_match_id = Some(review.game.id.clone());
+            status.last_saved_account_name = Some(account_name.clone());
+            // The sink path is the recording generation, independent of the DB id.
+            if status
+                .output
+                .as_deref()
+                .is_some_and(|current| current != path)
+            {
+                return Some(review.game.id);
+            }
+            guard.lobby_rp.saved(
+                review.game.id.clone(),
+                account_name,
+                end,
+                snapshot.review_image,
+            );
             guard.lobby_save_in_progress = false;
             if let Some(name) = snapshot.player_name {
                 status.live_player_name = Some(name);
@@ -1137,9 +1272,6 @@ fn persist(
                     status.live_ranked_captured = true;
                 }
             }
-            status.saved_matches_count += 1;
-            status.last_saved_match_id = Some(review.game.id);
-            status.last_saved_account_name = Some(account_name);
             status.last_live_error = None;
             status.analysis = "复盘已就绪".into();
             status.toast("analysis_ready", "复盘已就绪", parts.join(" · "));
@@ -1147,6 +1279,9 @@ fn persist(
             status.last_saved_match_id.clone()
         }
         Err(e) => {
+            if status.output.as_deref().is_some_and(|p| p != path) {
+                return None;
+            }
             guard.lobby_save_in_progress = false;
             status.last_live_error = Some(format!("{e:#}"));
             status.analysis = "保存失败".into();
@@ -1427,6 +1562,8 @@ fn continuous_live_matches_update_counts_finalize_and_persist() -> Result<()> {
         shared.clone(),
         Ranked,
         None,
+        Default::default(),
+        Default::default(),
     );
     for (t, v) in [(0, 0), (500, 1), (1000, 2), (1500, 2)] {
         tx.send((
@@ -1863,6 +2000,8 @@ fn recorder_status_tracks_live_identity_prompts_and_resets_per_match_cleanly() -
         shared.clone(),
         RankedPage,
         None,
+        Default::default(),
+        Default::default(),
     );
     for t in [0, 500] {
         tx.send((t, Box::new(|| Ok(image::RgbImage::new(640, 360)))))
@@ -1990,5 +2129,121 @@ fn lobby_differential_corrects_wildly_different_ocr_delta() -> Result<()> {
     let game = store.review("match")?.unwrap().game;
     assert!(game.needs_review);
     assert_eq!(game.review_note.as_deref(), Some("排位分待核对"));
+    Ok(())
+}
+
+#[test]
+fn lobby_baseline_cannot_span_two_games_or_accounts() {
+    let mut rp = LobbyRpTracker::default();
+    rp.observe(lobby_rank(10000));
+    rp.begin("a".into());
+    rp.saved("a".into(), "one".into(), 100, None);
+    assert!(!rp.accepts(99));
+    let mut attempt = rp.clone();
+    assert_eq!(attempt.observe(lobby_rank(10010)).unwrap().diff, 10);
+    // Dropping an unsuccessful attempt leaves the original pending.
+    assert_eq!(rp.pending_match.as_deref(), Some("a"));
+    rp.begin("b".into());
+    rp.saved("b".into(), "one".into(), 200, None);
+    assert!(rp.observe(lobby_rank(10025)).is_none());
+    rp.begin("c".into());
+    rp.saved("c".into(), "two".into(), 300, None);
+    assert!(rp.observe(lobby_rank(10100)).is_none());
+}
+
+#[test]
+fn late_save_keeps_current_recording_live_fields() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = RecorderConfig {
+        db_path: dir.path().join("rec.db"),
+        ..Default::default()
+    };
+    let shared = Shared::default();
+    begin(&shared, "apex-1.mp4".into(), Instant::now());
+    begin(&shared, "apex-2.mp4".into(), Instant::now());
+    persist(
+        Some(crate::live_analyzer::LiveMatchAnalyzer::spawn_named(
+            1, "Previous",
+        )),
+        &cfg,
+        &shared,
+        std::path::Path::new("apex-1.mp4"),
+        2,
+    );
+    let guard = shared.lock().unwrap();
+    assert_eq!(guard.status.saved_matches_count, 1);
+    assert!(guard.status.live_player_name.is_none());
+    assert_eq!(guard.status.analysis, "实时识别中");
+    assert_eq!(guard.lobby_rp.active.as_deref(), Some("apex-2"));
+    Ok(())
+}
+
+#[test]
+fn lobby_worker_retries_database_failure_then_attaches_candidate() -> Result<()> {
+    struct Panel;
+    impl apex_vision::summary_ocr::OcrBackend for Panel {
+        fn read(&self, _: &image::GrayImage) -> std::io::Result<String> {
+            Ok("Platinum II Total RP 10,450".into())
+        }
+    }
+    let temp = tempfile::tempdir()?;
+    let db = temp.path().join("missing/review.db");
+    let shared = Shared::default();
+    bind_session_pid(&shared, 7);
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.status.match_state = "idle".into();
+        guard.lobby_rp.observe(lobby_rank(10400));
+        guard.lobby_rp.saved(
+            "a".into(),
+            "One".into(),
+            100,
+            Some(image::RgbImage::new(16, 16)),
+        );
+    }
+    let tx = lobby_worker(
+        db.clone(),
+        shared.clone(),
+        Panel,
+        Default::default(),
+        Default::default(),
+        0,
+        Some(7),
+    );
+    let send = |t| {
+        tx.send((t, Box::new(|| Ok(image::RgbImage::new(640, 360)))))
+            .unwrap()
+    };
+    let wait = |done: fn(&Inner) -> bool| {
+        let start = Instant::now();
+        while !done(&shared.lock().unwrap()) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    send(500);
+    send(1000);
+    wait(|s| s.status.last_live_error.is_some());
+    assert!(shared.lock().unwrap().lobby_rp.pending_match.is_some());
+    fs::create_dir_all(db.parent().unwrap())?;
+    let mut store = apex_store::Store::open(&db)?;
+    store.save(&apex_store::Review {
+        game: apex_store::Match {
+            id: "a".into(),
+            account_name: "One".into(),
+            ..Default::default()
+        },
+        stats: Some(apex_store::Stats {
+            rp_delta: Some(10),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })?;
+    send(1500);
+    wait(|s| s.lobby_rp.pending_match.is_none());
+    let row = store.review("a")?.unwrap();
+    assert_eq!(row.stats.unwrap().rp_delta, Some(50));
+    assert!(row.game.needs_review);
+    assert!(PathBuf::from(row.game.review_snapshot_path.unwrap()).is_file());
     Ok(())
 }

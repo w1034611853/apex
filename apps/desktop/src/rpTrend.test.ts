@@ -34,6 +34,22 @@ describe("buildRpTrend", () => {
     expect(trend.points[2].row?.game.id).toBe("match-2");
   });
 
+  test("new trusted totals reset drift, flagged totals do not", () => {
+    const flagged = match(3, 20, 13000);
+    flagged.game.needs_review = true;
+    expect(
+      buildRpTrend([
+        match(1, 30, 10200),
+        match(2, null, 10450),
+        flagged,
+        match(4, 10),
+      ]).points.map((p) => p.rp),
+    ).toEqual([10170, 10200, 10450, 10470, 10480]);
+    expect(rankForRp(10450).name).toBe("白金");
+    expect(rankForRp(10450, "白金 II").name).toBe("白金 II");
+    expect(rankForRp(14999).name).toBe("钻石");
+  });
+
   test("uses a persisted manual initial RP only when no total RP exists", () => {
     const values = new Map<string, string>();
     const storage = {
@@ -61,9 +77,9 @@ describe("buildRpTrend", () => {
   });
 
   test("maps RP boundaries to Apex rank names and colors", () => {
-    expect(rankForRp(1199).name).toBe("青铜");
-    expect(rankForRp(1200).name).toBe("白银");
-    expect(rankForRp(8200).name).toBe("钻石");
-    expect(rankForRp(12000)).toMatchObject({ name: "大师", color: "#b58ce2" });
+    expect(rankForRp(2999).name).toBe("青铜");
+    expect(rankForRp(3000).name).toBe("白银");
+    expect(rankForRp(11000).name).toBe("钻石");
+    expect(rankForRp(15000)).toMatchObject({ name: "大师", color: "#b58ce2" });
   });
 });

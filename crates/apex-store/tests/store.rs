@@ -3,6 +3,7 @@ fn sample(id: &str, map: &str) -> Review {
     Review {
         game: Match {
             id: id.into(),
+            capture: "live".into(),
             map_name: map.into(),
             legend: "Ash".into(),
             mode: "ranked".into(),
@@ -238,7 +239,7 @@ fn account_migration_is_safe_for_fresh_and_v3_databases() -> rusqlite::Result<()
     let raw = rusqlite::Connection::open(&fresh)?;
     assert_eq!(
         raw.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-        7
+        8
     );
     assert_eq!(
         raw.query_row(
@@ -790,6 +791,154 @@ fn hwapex_outbox_waits_for_binding_rank_and_live_eligibility() -> rusqlite::Resu
     let mut demo = sample("demo-1", "Olympus");
     demo.game.account_name = "MisakaMikoto6606".into();
     db.save(&demo)?;
-    assert_eq!(db.hwapex_outbox_summary("http://localhost:18080", "7")?.pending_count, 1);
+    assert_eq!(
+        db.hwapex_outbox_summary("http://localhost:18080", "7")?
+            .pending_count,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn outbox_rechecks_provenance_binding_and_revision() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let mut binding = hwapex_binding("Local");
+    let mut review = sample("m", "map");
+    review.game.account_name = "Local".into();
+    db.upsert_hwapex_binding(&binding)?;
+    let next = |db: &Store| db.next_hwapex_outbox_job("http://localhost:18080", "7", 0);
+    for capture in ["import", "demo", "unknown"] {
+        review.game.capture = capture.into();
+        db.save(&review)?;
+        assert!(next(&db)?.is_none());
+    }
+    review.game.capture = "live".into();
+    db.save(&review)?;
+    let old = next(&db)?.unwrap();
+    db.reconcile_hwapex_job(&old, 22)?;
+    assert!(!db.mark_hwapex_synced(&old, 1)?);
+    binding.remote_account_id = "another".into();
+    db.upsert_hwapex_binding(&binding)?;
+    assert!(next(&db)?.is_none());
+    db.save(&review)?;
+    assert!(!db.mark_hwapex_synced(&old, 1)?);
+    assert_eq!(next(&db)?.unwrap().remote_account_id, "another");
+    db.apply_lobby_differential("m", "Platinum II", 10450, 128)?;
+    assert!(next(&db)?.is_none());
+    db.save(&review)?;
+    db.delete_account("Local")?;
+    assert!(next(&db)?.is_none());
+    assert!(
+        db.hwapex_bindings("http://localhost:18080", "7")?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn manual_review_is_authoritative_and_preserves_other_notes() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let mut r = sample("manual", "map");
+    r.game.account_name = "A".into();
+    r.game.needs_review = true;
+    r.game.review_note = Some("缺少伤害".into());
+    db.save(&r)?;
+    db.apply_lobby_differential("manual", "白金 II", 10450, 128)?;
+    assert_eq!(
+        db.review("manual")?.unwrap().game.review_note.as_deref(),
+        Some("缺少伤害；排位分待核对")
+    );
+    db.apply_lobby_differential("manual", "白金 II", 10450, 128)?;
+    assert_eq!(
+        db.review("manual")?.unwrap().game.review_note.as_deref(),
+        Some("缺少伤害")
+    );
+    db.upsert_hwapex_binding(&hwapex_binding("A"))?;
+    r.game.needs_review = false;
+    db.save(&r)?;
+    let mut details = MatchDetails {
+        map_name: "map".into(),
+        legend: "Ash".into(),
+        placement: None,
+        kills: None,
+        assists: None,
+        knocks: None,
+        damage: None,
+        rank_tier: Some("白金 II".into()),
+        rank_points: Some(800),
+        rp_delta: Some(10),
+        account_name: "B".into(),
+    };
+    assert!(db.update_match_details("manual", &details).is_err());
+    details.rank_points = Some(10450);
+    db.update_match_details("manual", &details)?;
+    assert!(
+        db.next_hwapex_outbox_job("http://localhost:18080", "7", 0)?
+            .is_none()
+    );
+    assert!(!db.apply_lobby_differential("manual", "白金 II", 10480, 30)?);
+    assert!(!db.update_match_ranked_stats("manual", None, None, Some(32))?);
+    db.backfill_session_account(&["manual".into()], "C")?;
+    let saved = db.review("manual")?.unwrap();
+    assert!(saved.game.edited);
+    assert_eq!(saved.game.account_name, "B");
+    assert_eq!(saved.stats.unwrap().rp_delta, Some(10));
+    Ok(())
+}
+
+#[test]
+fn unchanged_lobby_total_is_not_ranked_evidence() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let mut r = sample("casual", "map");
+    r.game.mode = "unknown".into();
+    r.stats = Some(Stats::default());
+    db.save(&r)?;
+    assert!(!db.apply_lobby_differential("casual", "Platinum II", 10450, 0)?);
+    let saved = db.review("casual")?.unwrap();
+    assert_eq!(saved.game.mode, "unknown");
+    assert!(saved.stats.unwrap().rp_delta.is_none());
+    Ok(())
+}
+
+#[test]
+fn rename_and_delete_revoke_pending_jobs() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    db.upsert_hwapex_binding(&hwapex_binding("A"))?;
+    let mut r = sample("local", "map");
+    r.game.account_name = "A".into();
+    db.save(&r)?;
+    let origin = "http://localhost:18080";
+    let first = db.next_hwapex_outbox_job(origin, "7", 0)?.unwrap();
+    db.delete("local")?;
+    assert_eq!(db.hwapex_outbox_summary(origin, "7")?.pending_count, 0);
+    assert!(!db.mark_hwapex_synced(&first, 1)?);
+    db.save(&r)?;
+    db.rename_account("A", "B")?;
+    assert_eq!(db.hwapex_outbox_summary(origin, "7")?.pending_count, 0);
+    assert!(db.review("local")?.unwrap().game.edited);
+    Ok(())
+}
+
+#[test]
+fn new_principal_is_the_only_destination_for_local_account() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let mut binding = hwapex_binding("Local");
+    db.upsert_hwapex_binding(&binding)?;
+    let mut r = sample("acct", "map");
+    r.game.account_name = "Local".into();
+    db.save(&r)?;
+    let old = db.next_hwapex_outbox_job(&binding.origin, "7", 0)?.unwrap();
+    binding.user_id = "8".into();
+    db.upsert_hwapex_binding(&binding)?;
+    assert!(
+        db.next_hwapex_outbox_job(&binding.origin, "7", 0)?
+            .is_none()
+    );
+    db.save(&r)?;
+    assert!(!db.mark_hwapex_synced(&old, 1)?);
+    assert!(
+        db.next_hwapex_outbox_job(&binding.origin, "8", 0)?
+            .is_some()
+    );
     Ok(())
 }

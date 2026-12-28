@@ -108,9 +108,14 @@ export function chartOption(trend: RpTrend): EChartsCoreOption {
     const item = Array.isArray(items) ? items[0] : items;
     const point = trend.points[item?.dataIndex ?? 0];
     if (!point) return "";
-    const tier = trend.mode === "relative" ? null : rankForRp(point.rp);
+    const tier =
+      trend.mode === "relative"
+        ? null
+        : rankForRp(point.rp, point.row?.stats?.rank_tier);
     const total = `<div class="rp-tooltip-total">${number.format(point.rp)} RP${
-      tier ? ` <span style="color:${tier.color}">${tier.name}</span>` : ""
+      tier
+        ? ` <span style="color:${tier.color}">${escapeHtml(tier.name)}</span>`
+        : ""
     }</div>`;
     if (!point.row)
       return `<div class="rp-tooltip-title">初始段位分</div>${total}`;

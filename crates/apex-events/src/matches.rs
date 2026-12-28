@@ -1,5 +1,5 @@
 use crate::scene::SceneFrame;
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Match {
@@ -153,10 +153,7 @@ impl MatchTracker {
         match scene.kind {
             "pre_match" => {
                 let select = scene.scores.get("legend_select") == Some(&1.);
-                if select
-                    && self.active.is_some()
-                    && (self.selecting || !self.post_match)
-                {
+                if select && self.active.is_some() && (self.selecting || !self.post_match) {
                     // Repeated picks and false squad rails during live gameplay stay in this match.
                     self.pre_last = Some(t);
                 } else if select {
@@ -167,9 +164,10 @@ impl MatchTracker {
                     if self.active.is_some() {
                         self.end(t, "next_match");
                     }
-                    self.pending = None;
+                    // NativeSink already armed the writer and analyzer at this timestamp.
+                    let start = self.pending.take().unwrap_or(t);
                     self.hud_resume_allowed = true;
-                    self.start(t, "legend_select");
+                    self.start(start, "legend_select");
                     self.selecting = true;
                 } else if self.selecting && self.end_pending.is_none() {
                     // Repeated picks, gaps during animation and the loading footer all

@@ -153,6 +153,9 @@ export default function HwapexSyncCard({
     >
       {!status.logged_in ? (
         <div className="hwapex-login-panel">
+          {status.last_error && (
+            <Alert type="warning" showIcon message={status.last_error} />
+          )}
           <div>
             <Typography.Text strong>把排位进度带到榜单</Typography.Text>
             <Typography.Text type="secondary" className="settings-description">

@@ -187,13 +187,14 @@ impl Segment {
         }
         // The workbench seeks in the original, untrimmed video.
         review.game.id = id.to_string();
+        review.game.capture = "import".into();
         if let Some(store) = db {
             let _write_guard = req.db_write_lock.as_ref().map(|lock| lock.lock().unwrap());
             crate::live_analyzer::save_review_snapshot(
                 &mut review,
                 snapshot.review_image.as_ref(),
                 req.db_path.as_deref().unwrap(),
-            )?;
+            );
             store.save(&review)?;
         }
         let mut counts = EventCounts::default();
@@ -505,6 +506,7 @@ fn replay_png_sequence() -> Result<()> {
     let review = Store::open(db)?
         .review(&m.match_id.unwrap().to_string())?
         .unwrap();
+    assert_eq!(review.game.capture, "import");
     assert_eq!(review.track_points.len(), m.track_points_count);
     assert_eq!(
         review.game.video_path.as_deref(),

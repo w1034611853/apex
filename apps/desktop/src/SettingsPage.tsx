@@ -57,18 +57,13 @@ export default function SettingsPage({
   onVersionClick: () => void;
   openOnboarding: () => void;
 }) {
-  const [autostart, setAutostart] = useState(false);
+  const [autostart, setAutostart] = useState<boolean | null>(
+    desktop ? null : false,
+  );
   const [autostartLoaded, setAutostartLoaded] = useState(false);
   const [autostartBusy, setAutostartBusy] = useState(false);
   const [autoStartWatch, setAutoStartWatch] = useState(readAutoStartWatch);
   const [minimizeToTray, setMinimizeToTray] = useState(readMinimizeToTray);
-
-  useEffect(() => {
-    if (desktop)
-      invoke("set_minimize_to_tray", { enabled: readMinimizeToTray() }).catch(
-        (error) => message.error(`同步托盘设置失败：${String(error)}`),
-      );
-  }, []);
 
   useEffect(() => {
     let live = true;
@@ -165,7 +160,8 @@ export default function SettingsPage({
             </div>
             <Switch
               aria-label="开机自启动"
-              checked={autostart}
+              checked={autostart ?? false}
+              disabled={autostart === null}
               loading={autostartBusy || !autostartLoaded}
               onChange={(enabled) => void toggleAutostart(enabled)}
             />
@@ -287,9 +283,7 @@ export default function SettingsPage({
               aria-label="设置混入麦克风"
               disabled={!loaded}
               checked={settings.microphone ?? false}
-              onChange={(microphone) =>
-                configure((current) => ({ ...current, microphone }))
-              }
+              onChange={(microphone) => save({ ...settings, microphone })}
             />
           </div>
           <div className="settings-row">
@@ -343,7 +337,7 @@ export default function SettingsPage({
               复查游戏内设置，或重新配置存档目录与后台行为。
             </Typography.Text>
           </div>
-          <Button type="text" onClick={openOnboarding}>
+          <Button type="text" disabled={!loaded} onClick={openOnboarding}>
             重新查看新手引导
           </Button>
         </div>

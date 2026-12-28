@@ -50,14 +50,15 @@ impl OcrBackend for Tesseract {
             &["--psm", "13", "-l", "eng"],
         )
     }
-    fn recognize_boxes(&self, img: &RgbImage) -> io::Result<Vec<OcrBox>> {
+    fn recognize_layout(&self, img: &RgbImage, layout: OcrLayout) -> io::Result<Vec<OcrBox>> {
         let gray = imageops::grayscale(img);
         let read = |g: &image::DynamicImage| {
             run_tesseract(g, &["--psm", "6", "-l", "chi_sim+eng", "tsv"])
                 .map(|s| spatial::tsv(&s, img.dimensions()))
         };
         let mut boxes = read(&image::DynamicImage::ImageRgb8(img.clone()))?;
-        if classify_ocr_screen(&boxes) == OcrScreenKind::Summary
+        if layout == OcrLayout::Screen
+            && classify_ocr_screen(&boxes) == OcrScreenKind::Summary
             && parse_spatial_summary(&boxes, None).placement.is_none()
         {
             // Recover bright headings on gradient banners across the entire top band.
@@ -71,6 +72,9 @@ impl OcrBackend for Tesseract {
             if let Ok(extra) = read(&image::DynamicImage::ImageLuma8(header)) {
                 boxes.extend(extra)
             }
+        }
+        if layout == OcrLayout::Screen {
+            spatial::reference_boxes(&mut boxes, img.dimensions());
         }
         Ok(boxes)
     }
@@ -517,8 +521,12 @@ pub struct WindowsOcrBackend;
 
 #[cfg(windows)]
 impl OcrBackend for WindowsOcrBackend {
-    fn recognize_boxes(&self, img: &RgbImage) -> io::Result<Vec<OcrBox>> {
-        windows_lines(&imageops::grayscale(img))
+    fn recognize_layout(&self, img: &RgbImage, layout: OcrLayout) -> io::Result<Vec<OcrBox>> {
+        let mut boxes = windows_lines(&imageops::grayscale(img))?;
+        if layout == OcrLayout::Screen {
+            spatial::reference_boxes(&mut boxes, img.dimensions());
+        }
+        Ok(boxes)
     }
     fn read(&self, img: &GrayImage) -> io::Result<String> {
         Ok(windows_lines(img)?

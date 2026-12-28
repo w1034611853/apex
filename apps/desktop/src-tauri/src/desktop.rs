@@ -6,13 +6,15 @@ use tauri::{WebviewUrl, WebviewWindowBuilder};
 pub struct Preferences {
     output_dir: String,
     auto_analyze: bool,
+    #[serde(default)]
+    microphone: bool,
     overlay_enabled: bool,
     #[serde(default)]
     aspect_mode: apex_vision::geometry::AspectMode,
     #[serde(default = "default_minimize_to_tray")]
     minimize_to_tray: bool,
     #[serde(default)]
-    hwapex_unlocked: bool,
+    pub(crate) hwapex_unlocked: bool,
     #[serde(default)]
     onboarding_completed: bool,
 }
@@ -24,8 +26,22 @@ struct Settings {
     current: Mutex<Preferences>,
 }
 impl Settings {
-    fn update(&self, change: impl FnOnce(&mut Preferences)) -> Result<()> {
+    // An absent preferences file is normal on first run. A failed read must
+    // never authorize a later write of fresh-install defaults over an old file.
+    fn load(&self) -> Result<std::sync::MutexGuard<'_, Preferences>> {
         let mut current = self.current.lock().unwrap();
+        match fs::read(&self.file) {
+            Ok(bytes) => {
+                *current =
+                    serde_json::from_slice(&bytes).map_err(|e| format!("读取偏好设置失败: {e}"))?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("读取偏好设置失败: {e}")),
+        }
+        Ok(current)
+    }
+    fn update(&self, change: impl FnOnce(&mut Preferences)) -> Result<()> {
+        let mut current = self.load()?;
         let mut next = current.clone();
         change(&mut next);
         let tmp = self.file.with_extension("tmp");
@@ -46,6 +62,7 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
         .unwrap_or(Preferences {
             output_dir: dir.join("recordings").to_string_lossy().into_owned(),
             auto_analyze: true,
+            microphone: false,
             overlay_enabled: true,
             aspect_mode: Default::default(),
             minimize_to_tray: true,
@@ -139,8 +156,8 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
     Ok(())
 }
 #[tauri::command]
-pub fn get_preferences(app: AppHandle) -> Preferences {
-    app.state::<Settings>().current.lock().unwrap().clone()
+pub fn get_preferences(app: AppHandle) -> Result<Preferences> {
+    Ok(app.state::<Settings>().load()?.clone())
 }
 pub(crate) fn output_dir(app: &AppHandle) -> PathBuf {
     let configured = app
@@ -164,11 +181,13 @@ pub fn save_recording_preferences(
     app: AppHandle,
     output_dir: String,
     auto_analyze: bool,
+    microphone: bool,
     aspect_mode: apex_vision::geometry::AspectMode,
 ) -> Result<()> {
     app.state::<Settings>().update(|p| {
         p.output_dir = output_dir;
         p.auto_analyze = auto_analyze;
+        p.microphone = microphone;
         p.aspect_mode = aspect_mode;
     })
 }
@@ -192,14 +211,11 @@ pub fn set_onboarding_completed(app: AppHandle, completed: bool) -> Result<()> {
 
 #[tauri::command]
 pub fn set_hwapex_unlocked(app: AppHandle, unlocked: bool) -> Result<()> {
-    if !unlocked
-        && app
-            .state::<crate::hwapex_sync::HwapexSync>()
-            .has_valid_session()
-    {
-        return Err("请先退出登录后再隐藏入口".into());
+    if unlocked {
+        return Err("请先完成认证".into());
     }
-    set_hwapex_unlocked_setting(&app, unlocked)
+    app.state::<crate::hwapex_sync::HwapexSync>()
+        .hide(|| set_hwapex_unlocked_setting(&app, false))
 }
 
 pub(crate) fn set_hwapex_unlocked_setting(app: &AppHandle, unlocked: bool) -> Result<()> {
@@ -214,6 +230,16 @@ fn legacy_preferences_leave_onboarding_incomplete() {
     )
     .unwrap();
     assert!(!preferences.onboarding_completed);
+    assert!(!preferences.microphone);
+    let next = Preferences {
+        microphone: true,
+        ..preferences.clone()
+    };
+    assert!(
+        serde_json::from_slice::<Preferences>(&serde_json::to_vec(&next).unwrap())
+            .unwrap()
+            .microphone
+    );
     assert!(preferences.minimize_to_tray);
 }
 
@@ -229,10 +255,11 @@ pub fn toggle_auto_watch(app: &AppHandle) -> Result<()> {
     let recorder = app.state::<RecorderController>();
     let status = recorder.status();
     if status.state == "idle" {
-        let preferences = app.state::<Settings>().current.lock().unwrap().clone();
+        let preferences = app.state::<Settings>().load()?.clone();
         let settings = RecorderConfig {
             output_dir: preferences.output_dir.into(),
             auto_analyze: preferences.auto_analyze,
+            microphone: preferences.microphone,
             aspect_mode: preferences.aspect_mode,
             ..Default::default()
         };
@@ -338,4 +365,24 @@ pub async fn analyze_match_auto(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[test]
+fn unreadable_preferences_require_a_successful_retry_before_saving() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("preferences.json");
+    let valid =
+        br#"{"output_dir":"saved","auto_analyze":true,"overlay_enabled":true,"microphone":true}"#;
+    let settings = Settings {
+        file: file.clone(),
+        current: Mutex::new(serde_json::from_slice(valid).unwrap()),
+    };
+    fs::write(&file, "{").unwrap();
+    assert!(settings.load().is_err());
+    assert!(settings.update(|p| p.onboarding_completed = true).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "{");
+    fs::write(&file, valid).unwrap();
+    settings.update(|p| p.onboarding_completed = true).unwrap();
+    let prefs = settings.load().unwrap();
+    assert!(prefs.microphone && prefs.onboarding_completed);
 }

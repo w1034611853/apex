@@ -130,11 +130,12 @@ impl Engine {
                 plans.insert(bucket, model);
             }
         }
-        let output = plans
+        let plan = plans
             .get(&bucket)
             .ok_or_else(|| io::Error::other("missing OCR plan"))?
-            .run(tvec!(tensor))
-            .map_err(io::Error::other)?;
+            .clone();
+        drop(plans);
+        let output = plan.run(tvec!(tensor)).map_err(io::Error::other)?;
         if output.len() != 1 {
             return Err(io::Error::other(
                 "PP-OCRv5 returned an unexpected output count",
@@ -196,7 +197,7 @@ fn engine() -> io::Result<&'static Engine> {
 }
 
 pub fn available() -> bool {
-    !MODEL_BYTES.is_empty()
+    !MODEL_BYTES.is_empty() && engine().is_ok()
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -285,8 +286,11 @@ impl PpOcrBackend {
                     boxes.push(item);
                 }
             }
+            crate::summary_ocr::reference_boxes(&mut boxes, img.dimensions());
             if !crate::summary_ocr::ranked_progress(&boxes) {
+                let start = boxes.len();
                 self.recognize_summary_cards(img, &mut boxes)?;
+                crate::summary_ocr::reference_boxes(&mut boxes[start..], img.dimensions());
             }
         }
         boxes.sort_by(|a, b| {

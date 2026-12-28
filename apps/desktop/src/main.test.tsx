@@ -77,8 +77,12 @@ test("match history renders account names and a muted unclassified fallback", ()
   expect(markup).toContain("MisakaMikoto008");
   expect(markup).toContain("未归类");
   expect(markup).toContain("RP 趋势");
-  expect(markup).toContain("暂未检测到总 RP，点击右上角可设初始段位分");
-  expect(markup).toContain("rp-trend-chart");
+  expect(markup).toContain("请选择单个账号");
+  expect(markup).not.toContain("rp-trend-chart");
+  const single = renderToStaticMarkup(
+    <Overview rows={[named]} open={() => {}} edit={() => {}} />,
+  );
+  expect(single).toContain("rp-trend-chart");
   expect(markup).toContain("核对");
   expect(markup).not.toContain("编辑 / 核对");
   const header = markup.slice(
@@ -106,6 +110,6 @@ test("overview renders an absolute RP route when a total RP anchor exists", () =
   expect(markup).toContain("初始");
   expect(markup).toContain("当前");
   expect(markup).toContain("净变化");
-  expect(markup).toContain("黄金");
+  expect(markup).toContain("白银");
   expect(markup).not.toContain("设初始分");
 });

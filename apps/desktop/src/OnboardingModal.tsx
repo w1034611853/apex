@@ -26,6 +26,8 @@ import {
 import { desktop } from "./data";
 import {
   Preferences,
+  AUTO_START_WATCH_KEY,
+  MINIMIZE_TO_TRAY_KEY,
   persistAutoStartWatch,
   persistMinimizeToTray,
   readAutoStartWatch,
@@ -37,7 +39,7 @@ export type OnboardingConfiguration = {
   settings: Preferences;
   autoStartWatch: boolean;
   minimizeToTray: boolean;
-  autostart: boolean;
+  autostart: boolean | null;
 };
 
 async function saveConfiguration(configuration: OnboardingConfiguration) {
@@ -50,12 +52,14 @@ async function saveConfiguration(configuration: OnboardingConfiguration) {
             invoke("save_recording_preferences", {
               outputDir: next.output_dir,
               autoAnalyze: next.auto_analyze,
+              microphone: next.microphone ?? false,
               aspectMode: next.aspect_mode,
             }),
         ],
         [
           "保存局内悬浮窗设置",
-          () => invoke("set_overlay_enabled", { enabled: next.overlay_enabled }),
+          () =>
+            invoke("set_overlay_enabled", { enabled: next.overlay_enabled }),
         ],
         [
           "保存托盘行为",
@@ -66,16 +70,13 @@ async function saveConfiguration(configuration: OnboardingConfiguration) {
         ],
         [
           "同步开机自启动",
-          () => setAutostartEnabled(configuration.autostart),
+          async () => {
+            if (configuration.autostart !== null)
+              await setAutostartEnabled(configuration.autostart);
+          },
         ],
       ]
     : [];
-  try {
-    persistAutoStartWatch(configuration.autoStartWatch);
-    persistMinimizeToTray(configuration.minimizeToTray);
-  } catch (error) {
-    throw new Error(`保存启动偏好失败：${String(error)}`);
-  }
   for (const [label, operation] of operations) {
     try {
       await operation();
@@ -83,12 +84,19 @@ async function saveConfiguration(configuration: OnboardingConfiguration) {
       throw new Error(`${label}失败：${String(error)}`);
     }
   }
-  if (desktop) {
-    try {
-      await invoke("set_onboarding_completed", { completed: true });
-    } catch (error) {
-      throw new Error(`标记新手引导完成失败：${String(error)}`);
+  const previous = [AUTO_START_WATCH_KEY, MINIMIZE_TO_TRAY_KEY].map(
+    (key) => [key, localStorage.getItem(key)] as const,
+  );
+  try {
+    persistMinimizeToTray(configuration.minimizeToTray);
+    persistAutoStartWatch(configuration.autoStartWatch);
+    if (desktop) await invoke("set_onboarding_completed", { completed: true });
+  } catch (error) {
+    for (const [key, value] of previous) {
+      if (value === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, value);
     }
+    throw new Error("保存启动偏好或标记新手引导完成失败：" + String(error));
   }
   return next;
 }
@@ -99,12 +107,14 @@ function PreferenceToggle({
   checked,
   onChange,
   loading = false,
+  disabled = false,
 }: {
   label: string;
   description: string;
   checked: boolean;
   onChange: (enabled: boolean) => void;
   loading?: boolean;
+  disabled?: boolean;
 }) {
   return (
     <div className="onboarding-preference">
@@ -116,6 +126,7 @@ function PreferenceToggle({
         aria-label={label}
         checked={checked}
         loading={loading}
+        disabled={disabled}
         onChange={onChange}
       />
     </div>
@@ -158,7 +169,7 @@ export default function OnboardingModal({
   const [draft, setDraft] = useState(settings);
   const [autoStartWatch, setAutoStartWatch] = useState(true);
   const [minimizeToTray, setMinimizeToTray] = useState(true);
-  const [autostart, setAutostart] = useState(false);
+  const [autostart, setAutostart] = useState<boolean | null>(null);
   const [autostartLoaded, setAutostartLoaded] = useState(!desktop);
   const [busy, setBusy] = useState(false);
   const [picking, setPicking] = useState(false);
@@ -168,11 +179,13 @@ export default function OnboardingModal({
     setStep(0);
     setDraft({ ...settings });
     setAutoStartWatch(
-      settings.onboarding_completed ? readAutoStartWatch() : true,
+      !settings.onboarding_completed &&
+        localStorage.getItem(AUTO_START_WATCH_KEY) === null
+        ? true
+        : readAutoStartWatch(),
     );
-    setMinimizeToTray(
-      settings.onboarding_completed ? readMinimizeToTray() : true,
-    );
+    setMinimizeToTray(readMinimizeToTray());
+    setAutostart(null);
     setAutostartLoaded(!desktop);
     if (!desktop) return;
     let live = true;
@@ -217,13 +230,22 @@ export default function OnboardingModal({
       onSaved(next);
       if (startWatch && desktop) {
         try {
-          await invoke("start_auto_watch", { settings: next });
+          const status = await invoke<{ state: string; auto: boolean }>(
+            "get_recorder_status",
+            { passive: true },
+          );
+          if (status?.state === "idle")
+            await invoke("start_auto_watch", { settings: next });
+          else if (!status?.auto)
+            throw new Error("已有录制任务或暂时无法读取监控状态");
         } catch (error) {
           message.error(`配置已保存，但开启游戏监控失败：${String(error)}`);
           return;
         }
       }
-      message.success(startWatch ? "配置已保存，游戏监控已开启" : "引导配置已保存");
+      message.success(
+        startWatch ? "配置已保存，游戏监控已开启" : "引导配置已保存",
+      );
       onClose();
     } catch (error) {
       message.error(String(error));
@@ -236,7 +258,8 @@ export default function OnboardingModal({
     setBusy(true);
     const next = { ...settings, onboarding_completed: true };
     try {
-      if (desktop) await invoke("set_onboarding_completed", { completed: true });
+      if (desktop)
+        await invoke("set_onboarding_completed", { completed: true });
       onSaved(next);
       onClose();
     } catch (error) {
@@ -327,7 +350,11 @@ export default function OnboardingModal({
             </Typography.Paragraph>
             <div className="onboarding-checks">
               {gameChecks.map(({ icon: Icon, title, description, tag }) => (
-                <Card key={title} size="small" className="onboarding-check-card">
+                <Card
+                  key={title}
+                  size="small"
+                  className="onboarding-check-card"
+                >
                   <div className="onboarding-check-icon">
                     <Icon size={20} />
                   </div>
@@ -346,8 +373,8 @@ export default function OnboardingModal({
             <div className="onboarding-assurance">
               <Crosshair size={18} />
               <Typography.Text type="secondary">
-                已自动适配 720p / 1080p / 2K 及 16:9・16:10・4:3
-                拉伸屏。100% 本地纯视觉分析，零游戏注入。
+                已自动适配 720p / 1080p / 2K 及 16:9・16:10・4:3 拉伸屏。100%
+                本地纯视觉分析，零游戏注入。
               </Typography.Text>
             </div>
           </>
@@ -382,7 +409,8 @@ export default function OnboardingModal({
               <PreferenceToggle
                 label="开机自启"
                 description="登录系统后自动启动 Apex Replay。"
-                checked={autostart}
+                checked={autostart ?? false}
+                disabled={autostart === null}
                 loading={!autostartLoaded}
                 onChange={setAutostart}
               />
@@ -433,7 +461,8 @@ export default function OnboardingModal({
                 {
                   key: "autostart",
                   label: "开机自启",
-                  children: enabled(autostart),
+                  children:
+                    autostart === null ? "保持原设置" : enabled(autostart),
                 },
                 {
                   key: "watch",

@@ -263,6 +263,45 @@ impl<S> Drop for Session<S> {
 }
 
 #[test]
+fn armed_loading_then_select_keeps_one_native_path() -> Result<()> {
+    #[derive(Default)]
+    struct Strict(Option<u64>);
+    impl RecordingSink for Strict {
+        fn arm(&mut self, t: u64) -> Result<()> {
+            self.start(t)
+        }
+        fn start(&mut self, t: u64) -> Result<()> {
+            ensure!(*self.0.get_or_insert(t) == t, "overlapping recordings");
+            Ok(())
+        }
+        fn finish(&mut self, _: u64) -> Result<PathBuf> {
+            Ok(self.0.take().unwrap().to_string().into())
+        }
+    }
+    let mut session = Session::live(Strict::default(), 10000)?;
+    for (i, scene) in [
+        SceneFrame::new("lobby"),
+        SceneFrame::new("pre_match"),
+        SceneFrame::legend_select(),
+        SceneFrame::new("in_match_hud"),
+        SceneFrame::new("lobby"),
+        SceneFrame::new("lobby"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(session.feed(i as u64 * 1000, scene, None)?.is_none());
+    }
+    let job = session
+        .feed(6000, &SceneFrame::new("lobby"), None)?
+        .unwrap();
+    assert_eq!(
+        (job.path, job.started_at, job.ended_at),
+        (PathBuf::from("1000"), 11000, 14000)
+    );
+    Ok(())
+}
+#[test]
 #[ignore = "requires APEX_SCENE_JPEG"]
 fn real_gameplay_false_select_does_not_split_match() -> Result<()> {
     let mut rgb = image::open(std::env::var("APEX_SCENE_JPEG")?)?.to_rgb8();
