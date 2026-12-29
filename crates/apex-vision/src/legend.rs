@@ -529,13 +529,11 @@ pub fn select_rows(img: &RgbImage, g: FrameGeometry) -> Vec<SelectRow> {
                     sx / 75.,
                     row.sy / 75.,
                 );
-                if row.local || row.legend.is_some() {
-                    rows.push(row);
-                    if rows.len() == 3 {
-                        return rows;
-                    }
-                    break;
+                rows.push(row);
+                if rows.len() == 3 {
+                    return rows;
                 }
+                break;
             }
         }
     }
@@ -548,6 +546,14 @@ pub fn self_row(img: &RgbImage, g: FrameGeometry) -> Option<SelectRow> {
         .filter(|row| row.local && row.central_select_card(img));
     let row = local.next()?;
     local.next().is_none().then_some(row)
+}
+
+pub fn local_squad_card_count(img: &RgbImage, g: FrameGeometry) -> Option<usize> {
+    let rows = select_rows(img, g);
+    let mut local = rows
+        .iter()
+        .filter(|row| row.local && row.central_select_card(img));
+    (local.next().is_some() && local.next().is_none()).then_some(rows.len())
 }
 
 /// The large heading can describe somebody else's turn. Only use an exact
@@ -666,6 +672,7 @@ mod tests {
             for i in 0..count {
                 let img = squad(count, Some(i));
                 let g = FrameGeometry::new(720, 540, AspectMode::Native);
+                assert_eq!(local_squad_card_count(&img, g), Some(count as usize));
                 let row = self_row(&img, g).unwrap();
                 assert_eq!(row.y as u32, 30 + i * 144);
                 assert_eq!(row.legend, None);

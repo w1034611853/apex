@@ -12,19 +12,25 @@ pub(crate) fn bundled_matcher() -> Result<SceneMatcher> {
     SceneMatcher::new(None)
 }
 
+fn corroborated_select(scene: &SceneFrame, cards: usize) -> bool {
+    let chevron = ["mode_chevron", "ranked_chevron"]
+        .into_iter()
+        .any(|key| scene.scores.get(key).is_some_and(|score| *score >= 0.75));
+    cards >= 2 && chevron
+}
+
 pub(crate) fn check_select(
     scene: &mut SceneFrame,
     rgb: &image::RgbImage,
     mode: apex_vision::geometry::AspectMode,
 ) {
     use apex_vision::{geometry::FrameGeometry, legend};
-    if matches!(scene.kind, "other" | "pre_match")
-        && !scene.blank
-        && !scene.match_context
-        // The amber local-name rail identifies Legend Select even when the
-        // default or animated portrait does not match a roster template.
-        && legend::self_row(rgb, FrameGeometry::new(rgb.width(), rgb.height(), mode)).is_some()
-    {
+    if !matches!(scene.kind, "other" | "pre_match") || scene.blank || scene.match_context {
+        return;
+    }
+    let geometry = FrameGeometry::new(rgb.width(), rgb.height(), mode);
+    let cards = legend::local_squad_card_count(rgb, geometry).unwrap_or(0);
+    if corroborated_select(scene, cards) {
         *scene = SceneFrame::legend_select();
     }
 }
@@ -95,6 +101,7 @@ pub struct Session<S> {
     summary: Option<PathBuf>,
     alive_hud_since: Option<u64>,
     pending_select: Option<(u64, SceneFrame)>,
+    pending_hud: Option<(u64, SceneFrame)>,
     queue: Option<Queue>,
     pub(crate) auto_analyze: bool,
     pub(crate) before_enqueue: Option<Box<dyn Fn(&CompletedRecording) -> Result<()> + Send>>,
@@ -124,6 +131,7 @@ impl<S: RecordingSink> Session<S> {
             summary: None,
             alive_hud_since: None,
             pending_select: None,
+            pending_hud: None,
             queue,
             auto_analyze: true,
             before_enqueue: None,
@@ -180,6 +188,25 @@ impl<S: RecordingSink> Session<S> {
         scene: &SceneFrame,
         summary: Option<PathBuf>,
     ) -> Result<Option<CompletedRecording>> {
+        if scene.kind == "in_match_hud" && matches!(self.state, State::Idle | State::Countdown) {
+            self.pending_select = None;
+            if let Some((first, scene)) = self
+                .pending_hud
+                .take()
+                .filter(|(first, _)| t > *first && t - *first <= 5000)
+            {
+                if t - first >= 3000 {
+                    let done = self.feed(first, &scene, summary.clone())?;
+                    let next = self.feed(t, &scene, summary)?;
+                    return Ok(done.or(next));
+                }
+                self.pending_hud = Some((first, scene));
+            } else {
+                self.pending_hud = Some((t, scene.clone()));
+            }
+            return Ok(None);
+        }
+        self.pending_hud = None;
         let select = scene.kind == "pre_match" && scene.scores.get("legend_select") == Some(&1.);
         if !select {
             self.pending_select = None;
@@ -249,6 +276,7 @@ impl<S: RecordingSink> Session<S> {
     }
     pub fn finish(&mut self, t: u64) -> Result<Option<CompletedRecording>> {
         self.pending_select = None;
+        self.pending_hud = None;
         let events = self.tracker.finish(t as f64 / 1000.)?;
         self.apply(events)
     }
@@ -259,9 +287,9 @@ impl<S: RecordingSink> Session<S> {
             match e.r#type.as_str() {
                 "match_pending" => {
                     if let Some(q) = &self.queue {
-                        q.busy(true)
+                        q.busy(true);
+                        self.sink.arm(t)?;
                     }
-                    self.sink.arm(t)?;
                     self.state = State::Countdown
                 }
                 "match_cancel" => {
@@ -316,6 +344,18 @@ impl<S> Drop for Session<S> {
 }
 
 #[test]
+fn lobby_cards_need_squad_or_opening_corroboration() {
+    let other = SceneFrame::new("other");
+    assert!(!corroborated_select(&other, 0));
+    assert!(!corroborated_select(&other, 1));
+    assert!(!corroborated_select(&other, 2));
+    let mut opening = SceneFrame::new("other");
+    opening.scores.insert("mode_chevron".into(), 0.75);
+    assert!(!corroborated_select(&opening, 1));
+    assert!(corroborated_select(&opening, 2));
+}
+
+#[test]
 fn transient_legend_select_from_a_lobby_animation_never_starts_recording() -> Result<()> {
     let mut session = Session::build(FileSink(["unused".into()].into()), 10000, None)?;
     session.feed_live(0, &SceneFrame::new("other"), None)?;
@@ -355,13 +395,10 @@ fn sustained_legend_select_starts_at_the_first_confirmed_frame() -> Result<()> {
 }
 
 #[test]
-fn armed_loading_then_select_keeps_one_native_path() -> Result<()> {
+fn loading_only_observes_until_select_starts_one_native_path() -> Result<()> {
     #[derive(Default)]
     struct Strict(Option<u64>);
     impl RecordingSink for Strict {
-        fn arm(&mut self, t: u64) -> Result<()> {
-            self.start(t)
-        }
         fn start(&mut self, t: u64) -> Result<()> {
             ensure!(*self.0.get_or_insert(t) == t, "overlapping recordings");
             Ok(())
@@ -371,28 +408,69 @@ fn armed_loading_then_select_keeps_one_native_path() -> Result<()> {
         }
     }
     let mut session = Session::live(Strict::default(), 10000)?;
-    for (i, scene) in [
-        SceneFrame::new("lobby"),
-        SceneFrame::new("pre_match"),
-        SceneFrame::legend_select(),
-        SceneFrame::new("in_match_hud"),
-        SceneFrame::new("lobby"),
-        SceneFrame::new("lobby"),
-    ]
-    .iter()
-    .enumerate()
-    {
-        assert!(session.feed(i as u64 * 1000, scene, None)?.is_none());
-    }
+    session.feed_live(0, &SceneFrame::new("lobby"), None)?;
+    session.feed_live(1000, &SceneFrame::new("pre_match"), None)?;
+    assert_eq!(session.state(), State::Countdown);
+    assert_eq!(session.sink.0, None);
+    let select = SceneFrame::legend_select();
+    session.feed_live(2000, &select, None)?;
+    assert_eq!(session.sink.0, None);
+    session.feed_live(3000, &select, None)?;
+    assert_eq!(session.sink.0, Some(2000));
+    session.feed_live(4000, &SceneFrame::new("in_match_hud"), None)?;
+    session.feed_live(5000, &SceneFrame::new("lobby"), None)?;
+    session.feed_live(6000, &SceneFrame::new("lobby"), None)?;
     let job = session
-        .feed(6000, &SceneFrame::new("lobby"), None)?
+        .feed_live(7000, &SceneFrame::new("lobby"), None)?
         .unwrap();
     assert_eq!(
         (job.path, job.started_at, job.ended_at),
-        (PathBuf::from("1000"), 11000, 14000)
+        (PathBuf::from("2000"), 12000, 15000)
     );
     Ok(())
 }
+
+#[test]
+fn hud_start_requires_three_seconds_of_positive_gameplay() -> Result<()> {
+    let mut session = Session::build(FileSink(["hud".into()].into()), 10000, None)?;
+    for t in [0, 1000, 2000] {
+        assert!(
+            session
+                .feed_live(t, &SceneFrame::new("in_match_hud"), None)?
+                .is_none()
+        );
+        assert_eq!(session.state(), State::Idle);
+    }
+    session.feed_live(3000, &SceneFrame::new("in_match_hud"), None)?;
+    assert_eq!(session.state(), State::InMatch);
+    session.feed_live(10000, &SceneFrame::new("other"), None)?;
+    for t in 11000..=13000 {
+        if let Some(job) = session.feed_live(t, &SceneFrame::new("lobby"), None)? {
+            assert_eq!((job.started_at, job.ended_at), (10000, 21000));
+            return Ok(());
+        }
+    }
+    panic!("sustained lobby did not finish the HUD recording")
+}
+#[test]
+fn loading_to_hud_starts_at_the_first_hud_frame() -> Result<()> {
+    let mut session = Session::build(FileSink(["hud".into()].into()), 10000, None)?;
+    session.feed_live(0, &SceneFrame::new("pre_match"), None)?;
+    assert_eq!(session.state(), State::Countdown);
+    for t in [1000, 2000, 3000, 4000] {
+        session.feed_live(t, &SceneFrame::new("in_match_hud"), None)?;
+    }
+    assert_eq!(session.state(), State::InMatch);
+    session.feed_live(10000, &SceneFrame::new("other"), None)?;
+    for t in 11000..=13000 {
+        if let Some(job) = session.feed_live(t, &SceneFrame::new("lobby"), None)? {
+            assert_eq!((job.started_at, job.ended_at), (11000, 21000));
+            return Ok(());
+        }
+    }
+    panic!("sustained lobby did not finish the HUD recording")
+}
+
 #[test]
 #[ignore = "requires APEX_OPENING_VIDEO"]
 fn real_opening_and_hud_start_live_recording() -> Result<()> {

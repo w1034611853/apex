@@ -194,8 +194,12 @@ impl MatchTracker {
                     if self.active.is_some() {
                         self.end(t, "next_match");
                     }
-                    // NativeSink already armed the writer and analyzer at this timestamp.
-                    let start = self.pending.take().unwrap_or(t);
+                    let pending = self.pending.take();
+                    let start = if self.confirm_next_opening {
+                        t
+                    } else {
+                        pending.unwrap_or(t)
+                    };
                     self.hud_resume_allowed = true;
                     self.start(start, "legend_select");
                     self.selecting = true;
@@ -240,8 +244,15 @@ impl MatchTracker {
                 }
                 self.end_pending = None;
                 self.post_match = false;
-                if let Some(start) = self.pending.take() {
-                    self.start(start, "opening_confirmed");
+                if let Some(pending) = self.pending.take() {
+                    self.start(
+                        if self.confirm_next_opening {
+                            t
+                        } else {
+                            pending
+                        },
+                        "opening_confirmed",
+                    );
                 } else if self.active.is_none() && self.recover_initial {
                     self.start(first, "initial_match");
                 } else if self.active.is_none() && self.hud_resume_allowed {
