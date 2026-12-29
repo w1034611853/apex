@@ -870,7 +870,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
             sink.stop_ranked();
             set_ranked_watching(s, false);
         }
-        if let Some(job) = session.feed(t, &scene, None)? {
+        if let Some(job) = session.feed_live(t, &scene, None)? {
             let id = format!("apex-{}", job.started_at);
             s.lock().unwrap().lobby_save_in_progress = true;
             let (saved_tx, saved_rx) = std::sync::mpsc::sync_channel(1);
@@ -1343,6 +1343,20 @@ fn start_save_worker(
 }
 
 #[cfg(any(windows, test))]
+fn remove_discarded_recording(path: &std::path::Path) -> Result<()> {
+    for file in [path.to_path_buf(), path.with_extension("bookmarks.json")] {
+        match fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).context(format!("清理无效录像失败: {}", file.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
 fn persist(
     engine: Option<crate::live_analyzer::LiveMatchAnalyzer>,
     c: &RecorderConfig,
@@ -1363,8 +1377,22 @@ fn persist(
         .map(|name| (name, session_account_quality));
     let result = engine
         .context("实时分析器不可用")
-        .and_then(|engine| engine.finish_with_snapshot(path, &c.db_path, end, session_account))
-        .and_then(|snapshot| {
+        .and_then(|engine| engine.finalize_with_snapshot(path, end, session_account))
+        .and_then(|mut snapshot| {
+            if crate::live_analyzer::should_discard_short_empty_recording(
+                c.mode == RecordingMode::PerMatch,
+                end.saturating_sub(snapshot.review.game.started_at),
+                &snapshot.review,
+                snapshot.summary_captured,
+            ) {
+                remove_discarded_recording(path)?;
+                return Ok(None);
+            }
+            crate::live_analyzer::save_finalized_review(
+                &mut snapshot.review,
+                snapshot.review_image.as_ref(),
+                &c.db_path,
+            )?;
             if snapshot.account_quality > session_account_quality
                 && !snapshot.review.game.account_name.is_empty()
                 && !session_match_ids.is_empty()
@@ -1374,13 +1402,13 @@ fn persist(
                     &snapshot.review.game.account_name,
                 )?;
             }
-            Ok(snapshot)
+            Ok(Some(snapshot))
         });
     let mut guard = s.lock().unwrap();
     let guard = &mut *guard;
     let status = &mut guard.status;
     match result {
-        Ok(snapshot) => {
+        Ok(Some(snapshot)) => {
             let account_quality = snapshot.account_quality;
             let review = snapshot.review;
             let account_name = review.game.account_name.clone();
@@ -1461,6 +1489,27 @@ fn persist(
             status.toast("analysis_ready", "复盘已就绪", parts.join(" · "));
             status.refresh_overlay_prompts();
             status.last_saved_match_id.clone()
+        }
+        Ok(None) => {
+            eprintln!("已忽略短暂非对局画面并清理录像: {}", path.display());
+            if status.output.as_deref().is_some_and(|p| p != path) {
+                return None;
+            }
+            guard.lobby_save_in_progress = false;
+            guard.lobby_rp.active = None;
+            guard.lobby_rp.pending_match = None;
+            guard.lobby_rp.image = None;
+            guard.lobby_rp.after_ms = end;
+            status.output = None;
+            status.last_live_error = None;
+            status.analysis = "已忽略短暂非对局画面".into();
+            status.toast(
+                "auto_discarded",
+                "已忽略非对局画面",
+                "自动录制不足 45 秒且未识别到对局信息，已清理临时录像".into(),
+            );
+            status.refresh_overlay_prompts();
+            None
         }
         Err(e) => {
             if status.output.as_deref().is_some_and(|p| p != path) {
@@ -1714,6 +1763,10 @@ fn continuous_live_matches_update_counts_finalize_and_persist() -> Result<()> {
         .expect("second match finalizes in the lobby");
     assert_eq!(second_job.path, second);
     let second_engine = crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(second_job.started_at);
+    let mut frame = image::RgbImage::new(1920, 1080);
+    image::imageops::replace(&mut frame, &skull, 800, 760);
+    second_engine.push(0, frame.clone(), false)?;
+    second_engine.push(250, frame, false)?;
     persist(
         Some(second_engine),
         &config,
@@ -1808,7 +1861,7 @@ fn three_consecutive_matches_requeue_inherit_account_and_save_immediately() -> R
             .send(SaveJob {
                 engine: Some(engine),
                 path: job.path.clone(),
-                end: job.ended_at,
+                end: job.started_at + 45_000,
                 saved: saved_tx,
             })
             .context("save worker stopped")?;
@@ -1908,7 +1961,7 @@ fn pid_bound_account_lock_rejects_garbled_ocr_and_separates_game_launches() -> R
             &config,
             &shared,
             &d.path().join(format!("match-{index}.mp4")),
-            start + 5000,
+            start + 45_000,
         );
         let guard = shared.lock().unwrap();
         assert_eq!(
@@ -1939,7 +1992,7 @@ fn pid_bound_account_lock_rejects_garbled_ocr_and_separates_game_launches() -> R
         &config,
         &shared,
         &d.path().join("new-pid.mp4"),
-        55000,
+        95_000,
     );
     assert_eq!(
         shared.lock().unwrap().session_account_name.as_deref(),
@@ -1969,7 +2022,7 @@ fn summary_account_upgrade_backfills_only_the_current_pid_matches() -> Result<()
         &config,
         &shared,
         std::path::Path::new("garbled.mp4"),
-        15000,
+        55_000,
     );
     assert_eq!(shared.lock().unwrap().session_account_name, None);
     persist(
@@ -1980,7 +2033,7 @@ fn summary_account_upgrade_backfills_only_the_current_pid_matches() -> Result<()
         &config,
         &shared,
         std::path::Path::new("noisy.mp4"),
-        25000,
+        65_000,
     );
     persist(
         Some(
@@ -1989,7 +2042,7 @@ fn summary_account_upgrade_backfills_only_the_current_pid_matches() -> Result<()
         &config,
         &shared,
         std::path::Path::new("summary.mp4"),
-        35000,
+        75_000,
     );
     let mut store = apex_store::Store::open(&config.db_path)?;
     for id in ["apex-10000", "apex-20000", "apex-30000"] {
@@ -2005,9 +2058,123 @@ fn summary_account_upgrade_backfills_only_the_current_pid_matches() -> Result<()
         &config,
         &shared,
         std::path::Path::new("other-pid.mp4"),
-        45000,
+        85_000,
     );
     assert_eq!(store.review("apex-40000")?.unwrap().game.account_name, "");
+    Ok(())
+}
+
+#[test]
+fn short_empty_auto_recording_is_removed_without_saving_history() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = RecorderConfig {
+        mode: RecordingMode::PerMatch,
+        db_path: dir.path().join("review.db"),
+        output_dir: dir.path().into(),
+        auto_analyze: false,
+        ..Default::default()
+    };
+    let shared = Shared::default();
+    let path = dir.path().join("apex-10000.mp4");
+    fs::write(&path, b"temporary")?;
+    fs::write(path.with_extension("bookmarks.json"), b"[]")?;
+    begin(&shared, path.clone(), Instant::now());
+    assert_eq!(
+        persist(
+            Some(crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(10000)),
+            &config,
+            &shared,
+            &path,
+            22000,
+        ),
+        None
+    );
+    assert!(!path.exists());
+    assert!(!path.with_extension("bookmarks.json").exists());
+    assert!(
+        apex_store::Store::open(&config.db_path)?
+            .list(apex_store::Filter::default())?
+            .is_empty()
+    );
+    assert_eq!(
+        apex_store::Store::open(&config.db_path)?
+            .hwapex_outbox_summary("", "")?
+            .pending_count,
+        0
+    );
+    let guard = shared.lock().unwrap();
+    assert_eq!(guard.status.saved_matches_count, 0);
+    assert_eq!(guard.status.last_saved_match_id, None);
+    assert_eq!(guard.status.output, None);
+    assert!(!guard.lobby_save_in_progress);
+    assert_eq!(
+        guard.status.last_event.as_ref().unwrap().kind,
+        "auto_discarded"
+    );
+    Ok(())
+}
+
+#[test]
+fn short_empty_manual_recording_is_always_saved() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = RecorderConfig {
+        mode: RecordingMode::FullSession,
+        db_path: dir.path().join("review.db"),
+        auto_analyze: false,
+        ..Default::default()
+    };
+    let shared = Shared::default();
+    let path = dir.path().join("manual.mp4");
+    fs::write(&path, b"manual")?;
+    begin(&shared, path.clone(), Instant::now());
+    assert_eq!(
+        persist(
+            Some(crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(10000)),
+            &config,
+            &shared,
+            &path,
+            22000,
+        )
+        .as_deref(),
+        Some("apex-10000")
+    );
+    assert!(path.exists());
+    assert!(
+        apex_store::Store::open(&config.db_path)?
+            .review("apex-10000")?
+            .is_some()
+    );
+    Ok(())
+}
+
+#[test]
+fn short_real_fight_is_not_discarded() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = RecorderConfig {
+        mode: RecordingMode::PerMatch,
+        db_path: dir.path().join("review.db"),
+        auto_analyze: false,
+        ..Default::default()
+    };
+    let shared = Shared::default();
+    let path = dir.path().join("fight.mp4");
+    fs::write(&path, b"fight")?;
+    let engine = crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(10000);
+    let skull = image::load_from_memory(include_bytes!("../../../templates/apex/icons/skull.png"))?
+        .to_rgb8();
+    let mut frame = image::RgbImage::new(1920, 1080);
+    image::imageops::replace(&mut frame, &skull, 800, 760);
+    engine.push(0, frame.clone(), false)?;
+    engine.push(250, frame, false)?;
+    assert_eq!(
+        persist(Some(engine), &config, &shared, &path, 12000).as_deref(),
+        Some("apex-10000")
+    );
+    assert!(path.exists());
+    let review = apex_store::Store::open(&config.db_path)?
+        .review("apex-10000")?
+        .unwrap();
+    assert!(!review.combat_events.is_empty());
     Ok(())
 }
 
@@ -2375,7 +2542,7 @@ fn late_save_keeps_current_recording_live_fields() -> Result<()> {
         &cfg,
         &shared,
         std::path::Path::new("apex-1.mp4"),
-        2,
+        45_001,
     );
     let guard = shared.lock().unwrap();
     assert_eq!(guard.status.saved_matches_count, 1);

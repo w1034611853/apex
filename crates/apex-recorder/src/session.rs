@@ -94,6 +94,7 @@ pub struct Session<S> {
     markers: Vec<u64>,
     summary: Option<PathBuf>,
     alive_hud_since: Option<u64>,
+    pending_select: Option<(u64, SceneFrame)>,
     queue: Option<Queue>,
     pub(crate) auto_analyze: bool,
     pub(crate) before_enqueue: Option<Box<dyn Fn(&CompletedRecording) -> Result<()> + Send>>,
@@ -122,6 +123,7 @@ impl<S: RecordingSink> Session<S> {
             markers: vec![],
             summary: None,
             alive_hud_since: None,
+            pending_select: None,
             queue,
             auto_analyze: true,
             before_enqueue: None,
@@ -170,6 +172,30 @@ impl<S: RecordingSink> Session<S> {
     }
     fn due(&self, t: u64) -> bool {
         self.last.is_none_or(|v| t.saturating_sub(v) >= 1000)
+    }
+    #[cfg(any(windows, test))]
+    pub(crate) fn feed_live(
+        &mut self,
+        t: u64,
+        scene: &SceneFrame,
+        summary: Option<PathBuf>,
+    ) -> Result<Option<CompletedRecording>> {
+        let select = scene.kind == "pre_match" && scene.scores.get("legend_select") == Some(&1.);
+        if !select {
+            self.pending_select = None;
+            return self.feed(t, scene, summary);
+        }
+        if let Some((first, scene)) = self
+            .pending_select
+            .take()
+            .filter(|(first, _)| t > *first && t - *first <= 2500)
+        {
+            let done = self.feed(first, &scene, summary.clone())?;
+            let next = self.feed(t, &scene, summary)?;
+            return Ok(done.or(next));
+        }
+        self.pending_select = Some((t, scene.clone()));
+        Ok(None)
     }
     /// Optional full-resolution summary saved by the media writer.
     pub fn feed(
@@ -222,6 +248,7 @@ impl<S: RecordingSink> Session<S> {
         Ok(done)
     }
     pub fn finish(&mut self, t: u64) -> Result<Option<CompletedRecording>> {
+        self.pending_select = None;
         let events = self.tracker.finish(t as f64 / 1000.)?;
         self.apply(events)
     }
@@ -289,6 +316,45 @@ impl<S> Drop for Session<S> {
 }
 
 #[test]
+fn transient_legend_select_from_a_lobby_animation_never_starts_recording() -> Result<()> {
+    let mut session = Session::build(FileSink(["unused".into()].into()), 10000, None)?;
+    session.feed_live(0, &SceneFrame::new("other"), None)?;
+    assert!(
+        session
+            .feed_live(1000, &SceneFrame::legend_select(), None)?
+            .is_none()
+    );
+    assert_eq!(session.state(), State::Idle);
+    assert!(
+        session
+            .feed_live(2000, &SceneFrame::new("other"), None)?
+            .is_none()
+    );
+    assert!(session.finish(3000)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn sustained_legend_select_starts_at_the_first_confirmed_frame() -> Result<()> {
+    let mut session = Session::build(FileSink(["match".into()].into()), 10000, None)?;
+    let select = SceneFrame::legend_select();
+    assert!(session.feed_live(0, &select, None)?.is_none());
+    assert_eq!(session.state(), State::Idle);
+    assert!(session.feed_live(1000, &select, None)?.is_none());
+    assert_eq!(session.state(), State::InMatch);
+    session.feed_live(2000, &SceneFrame::new("in_match_hud"), None)?;
+    session.feed_live(10000, &SceneFrame::new("other"), None)?;
+    for t in 11000..=13000 {
+        if let Some(job) = session.feed_live(t, &SceneFrame::new("lobby"), None)? {
+            assert_eq!((job.started_at, job.ended_at), (10000, 21000));
+            assert_eq!(job.path, PathBuf::from("match"));
+            return Ok(());
+        }
+    }
+    panic!("sustained lobby did not finish the recording")
+}
+
+#[test]
 fn armed_loading_then_select_keeps_one_native_path() -> Result<()> {
     #[derive(Default)]
     struct Strict(Option<u64>);
@@ -327,6 +393,47 @@ fn armed_loading_then_select_keeps_one_native_path() -> Result<()> {
     );
     Ok(())
 }
+#[test]
+#[ignore = "requires APEX_OPENING_VIDEO"]
+fn real_opening_and_hud_start_live_recording() -> Result<()> {
+    let input = std::env::var("APEX_OPENING_VIDEO")?;
+    let dir = tempfile::tempdir()?;
+    let status = replayed_media::binaries::ffmpeg_command()?
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(input)
+        .args(["-t", "120", "-vf", "fps=1"])
+        .arg(dir.path().join("%04d.png"))
+        .status()?;
+    ensure!(status.success(), "ffmpeg failed");
+    let mut files = std::fs::read_dir(dir.path())?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    files.sort();
+    let mut session = Session::build(FileSink(["match".into()].into()), 0, None)?;
+    let matcher = bundled_matcher()?;
+    let mut started = false;
+    for (index, file) in files.into_iter().enumerate() {
+        let rgb = image::open(file)?.to_rgb8();
+        let (width, height) = rgb.dimensions();
+        let mut bgr = rgb.into_raw();
+        for pixel in bgr.chunks_exact_mut(3) {
+            pixel.swap(0, 2);
+        }
+        let scene = classify(
+            &matcher,
+            Image::new(width as usize, height as usize, 3, bgr)?,
+            apex_vision::geometry::AspectMode::Auto,
+        )?;
+        session.feed_live(index as u64 * 1000, &scene, None)?;
+        started |= matches!(
+            session.state(),
+            State::InMatch | State::Spectating | State::TentativeEnd
+        );
+    }
+    assert!(started, "real opening and HUD never started recording");
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires APEX_SCENE_JPEG"]
 fn real_gameplay_false_select_does_not_split_match() -> Result<()> {

@@ -1898,6 +1898,38 @@ pub(crate) fn save_finalized_review(
     Ok(())
 }
 
+pub(crate) fn should_discard_short_empty_recording(
+    auto: bool,
+    duration_ms: i64,
+    review: &Review,
+    summary_captured: bool,
+) -> bool {
+    if !auto || !(0..45_000).contains(&duration_ms) || summary_captured {
+        return false;
+    }
+    let game = &review.game;
+    let stats = review.stats.as_ref();
+    let identified = game.map_name != "未知地图" && !game.map_name.trim().is_empty()
+        || game.legend != "未知传奇" && !game.legend.trim().is_empty();
+    let settled = stats.is_some_and(|stats| {
+        stats.placement.is_some()
+            || stats.damage.is_some()
+            || stats.kills.is_some_and(|v| v > 0)
+            || stats.assists.is_some_and(|v| v > 0)
+            || stats.knocks.is_some_and(|v| v > 0)
+            || stats.participations.is_some_and(|v| v > 0)
+            || stats.survival_secs.is_some()
+            || stats.rp_delta.is_some()
+            || stats.rank_tier.is_some()
+            || stats.rank_points.is_some()
+    });
+    !(identified
+        || settled
+        || !review.combat_events.is_empty()
+        || !review.track_points.is_empty()
+        || !review.ring_zones.is_empty())
+}
+
 impl LiveMatchAnalyzer {
     #[cfg(windows)]
     pub fn new(start: i64, aspect_mode: AspectMode, session: SessionGeometry) -> Self {
@@ -2464,10 +2496,9 @@ impl LiveMatchAnalyzer {
     pub fn counts(&self) -> Option<Counts> {
         self.state.try_lock().ok().map(|s| s.counts())
     }
-    pub(crate) fn finish_with_snapshot(
+    pub(crate) fn finalize_with_snapshot(
         self,
         video: &Path,
-        db: &Path,
         end: i64,
         session_account: Option<(&str, u8)>,
     ) -> Result<ReplaySnapshot> {
@@ -2486,6 +2517,17 @@ impl LiveMatchAnalyzer {
             snapshot.review.game.account_name.clear();
             snapshot.player_name = None;
         }
+        Ok(snapshot)
+    }
+    #[cfg(test)]
+    pub(crate) fn finish_with_snapshot(
+        self,
+        video: &Path,
+        db: &Path,
+        end: i64,
+        session_account: Option<(&str, u8)>,
+    ) -> Result<ReplaySnapshot> {
+        let mut snapshot = self.finalize_with_snapshot(video, end, session_account)?;
         save_finalized_review(&mut snapshot.review, snapshot.review_image.as_ref(), db)?;
         Ok(snapshot)
     }
@@ -3868,6 +3910,42 @@ fn missing_fields_and_live_mismatch_flag_review_with_a_jpeg_snapshot() -> Result
         review.game.review_snapshot_path
     );
     Ok(())
+}
+
+#[test]
+fn only_short_empty_auto_recordings_are_discarded() {
+    let empty = Snapshot::default().review(10_000, 22_000, Path::new("empty.mp4"));
+    assert!(should_discard_short_empty_recording(
+        true, 12_000, &empty, false
+    ));
+    assert!(!should_discard_short_empty_recording(
+        false, 12_000, &empty, false
+    ));
+    assert!(!should_discard_short_empty_recording(
+        true, 45_000, &empty, false
+    ));
+    assert!(!should_discard_short_empty_recording(
+        true, 12_000, &empty, true
+    ));
+
+    let evidence: Vec<fn(&mut Review)> = vec![
+        |review| review.game.map_name = "风暴点".into(),
+        |review| review.game.legend = "动力小子".into(),
+        |review| review.stats.as_mut().unwrap().placement = Some(20),
+        |review| review.stats.as_mut().unwrap().damage = Some(0),
+        |review| review.stats.as_mut().unwrap().kills = Some(1),
+        |review| review.stats.as_mut().unwrap().rp_delta = Some(0),
+        |review| review.combat_events.push(CombatEvent::default()),
+        |review| review.track_points.push(Default::default()),
+        |review| review.ring_zones.push(Default::default()),
+    ];
+    for preserve in evidence {
+        let mut review = empty.clone();
+        preserve(&mut review);
+        assert!(!should_discard_short_empty_recording(
+            true, 12_000, &review, false
+        ));
+    }
 }
 
 #[test]
