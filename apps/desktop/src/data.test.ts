@@ -7,7 +7,10 @@ import {
   forAccount,
   trackSegments,
   filterTrackSegments,
+  filterRowsByMode,
+  gameMode,
   TrackPoint,
+  Row,
 } from "./data";
 test("interpolates and clamps playback", () => {
   const p = [
@@ -119,4 +122,28 @@ test("legend toggles filter complete actor tracks without crossing colors", () =
     segments[0],
     segments[2],
   ]);
+});
+
+test("mode filters group casual modes and exclude their RP from totals", () => {
+  const pubs = structuredClone(sample[0]) as Row;
+  pubs.game.id = "pubs";
+  pubs.game.mode = "pubs";
+  pubs.stats = { ...pubs.stats!, rank_tier: null, rank_points: null, rp_delta: 0 };
+  const control = structuredClone(sample[1]) as Row;
+  control.game.id = "control";
+  control.game.mode = "Control";
+  control.stats = { ...control.stats!, rank_tier: null, rank_points: null, rp_delta: null };
+  const wildcard = structuredClone(sample[2]) as Row;
+  wildcard.game.id = "wildcard";
+  wildcard.game.mode = "Wildcard";
+  wildcard.stats = { ...wildcard.stats!, rank_tier: null, rank_points: null, rp_delta: null };
+  const ranked = sample[3];
+  const rows = [pubs, control, wildcard, ranked];
+
+  expect(gameMode(pubs)).toBe("pubs");
+  expect(filterRowsByMode(rows, "all")).toHaveLength(4);
+  expect(filterRowsByMode(rows, "ranked")).toEqual([ranked]);
+  expect(filterRowsByMode(rows, "pubs")).toEqual([pubs]);
+  expect(filterRowsByMode(rows, "mixtape")).toEqual([control, wildcard]);
+  expect(aggregate(rows).rp).toBe(ranked.stats!.rp_delta);
 });

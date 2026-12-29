@@ -1,4 +1,5 @@
 use crate::{
+    game_mode::{self, GameMode},
     geometry::{FrameGeometry, unstretch_roi_rgb},
     layout::{self, Anchor, Roi},
     ppocr::OcrLayout,
@@ -80,11 +81,17 @@ pub fn parse_map_name(text: &str) -> Option<MapName> {
     matches.next().is_none().then_some(*map)
 }
 
-pub fn read_legend_select_map(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionHeader {
+    pub map: Option<MapName>,
+    pub mode: GameMode,
+}
+
+pub fn read_legend_select_header(
     img: &RgbImage,
     geometry: FrameGeometry,
     ocr: &dyn OcrBackend,
-) -> Option<MapName> {
+) -> Option<SelectionHeader> {
     let rect = layout::bounds_anchored(
         geometry.frame_width,
         geometry.frame_height,
@@ -105,7 +112,19 @@ pub fn read_legend_select_map(
         .map(|item| item.text)
         .collect::<Vec<_>>()
         .join("\n");
-    parse_map_name(&text)
+    let header = SelectionHeader {
+        map: parse_map_name(&text),
+        mode: game_mode::parse_game_mode(&text),
+    };
+    (header.map.is_some() || header.mode != GameMode::Unknown).then_some(header)
+}
+
+pub fn read_legend_select_map(
+    img: &RgbImage,
+    geometry: FrameGeometry,
+    ocr: &dyn OcrBackend,
+) -> Option<MapName> {
+    read_legend_select_header(img, geometry, ocr)?.map
 }
 
 #[cfg(test)]

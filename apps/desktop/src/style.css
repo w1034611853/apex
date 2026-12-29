@@ -139,6 +139,41 @@ h1 {
   grid-template-columns: minmax(0, 1.55fr) minmax(330px, 1fr);
   align-items: stretch;
 }
+.squad-stats {
+  margin-bottom: 16px;
+}
+.squad-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+.squad-member-card {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid #303644;
+  border-radius: 8px;
+  background: #151821;
+}
+.squad-member-card.local {
+  border-color: #3a9f9b;
+  background: linear-gradient(135deg, #16302f, #151821 70%);
+}
+.squad-member-legend {
+  display: block;
+  margin-top: 6px;
+}
+.squad-member-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 16px 0 8px;
+}
+.squad-member-metrics .ant-statistic-title {
+  font-size: 12px;
+}
+.squad-member-metrics .ant-statistic-content {
+  font-size: 22px;
+}
 .split > .ant-card {
   display: flex;
   min-width: 0;

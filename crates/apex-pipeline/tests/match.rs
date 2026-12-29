@@ -83,6 +83,7 @@ fn real_detector_through_store_and_exports() -> anyhow::Result<()> {
     let game = Match {
         id: "test".into(),
         map_name: "Olympus".into(),
+        mode: "ranked".into(),
         ..Default::default()
     };
     let review = analyze(

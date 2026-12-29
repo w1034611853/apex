@@ -3,6 +3,18 @@ import demos from "./demo.json";
 export const desktop =
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 type Demo = (typeof demos)[number];
+export type GameMode = "ranked" | "pubs" | "mixtape" | "ltm" | "unknown";
+export type ModeFilter = "all" | "ranked" | "pubs" | "mixtape";
+export type SquadMember = {
+  player_name: string;
+  legend: string | null;
+  is_local: boolean;
+  kills: number | null;
+  assists: number | null;
+  knocks: number | null;
+  damage: number | null;
+  survival_time_s: number | null;
+};
 export type Row = {
   game: Omit<Demo["game"], "video_path" | "ended_at"> & {
     video_path: string | null;
@@ -66,6 +78,7 @@ export type Review = Pick<Row, "game" | "stats"> &
     track_points: TrackPoint[];
     ring_zones: RingZone[];
     combat_events: Hit[];
+    squad_members: SquadMember[];
   };
 export type Heat = Point & { kind: string; count: number };
 export type AccountSummary = {
@@ -137,6 +150,59 @@ export function position(
   };
 }
 export const seek = (ms: number) => Math.max(0, ms - 5000);
+export function gameMode(row: Row): GameMode {
+  const mode = row.game.mode.replace(/\s/g, "").toLowerCase();
+  if (["ranked", "排位赛", "排位賽"].some((label) => mode.includes(label)))
+    return "ranked";
+  if (
+    row.stats?.rank_points != null ||
+    row.stats?.rank_tier ||
+    (row.stats?.rp_delta != null && row.stats.rp_delta !== 0)
+  )
+    return "ranked";
+  if (
+    ["pubs", "trios", "duos", "battleroyale", "三人组", "三人組", "双人组", "雙人組"].some(
+      (label) => mode.includes(label),
+    )
+  )
+    return "pubs";
+  if (
+    ["mixtape", "tdm", "control", "gunrun", "团队死斗", "團隊死鬥", "控制", "子弹时间", "子彈時間", "混战", "混戰"].some(
+      (label) => mode.includes(label),
+    )
+  )
+    return "mixtape";
+  if (["ltm", "wildcard", "外卡", "限时", "限時"].some((label) => mode.includes(label)))
+    return "ltm";
+  return row.stats?.rp_delta != null ? "ranked" : "unknown";
+}
+
+export function filterRowsByMode(rows: Row[], filter: ModeFilter) {
+  if (filter === "all") return rows;
+  return rows.filter((row) => {
+    const mode = gameMode(row);
+    return filter === "mixtape" ? mode === "mixtape" || mode === "ltm" : mode === filter;
+  });
+}
+
+export const gameModeLabel = (row: Row) =>
+  ({
+    ranked: "排位赛",
+    pubs: "普通匹配",
+    mixtape: "混战",
+    ltm: "限时娱乐",
+    unknown: "未知模式",
+  })[gameMode(row)];
+
+export const gameModeColor = (row: Row) =>
+  ({
+    ranked: "gold",
+    pubs: "blue",
+    mixtape: "purple",
+    ltm: "magenta",
+    unknown: "default",
+  })[gameMode(row)];
+
 export function aggregate(rows: Row[]) {
   const stats = rows.flatMap((r) => (r.stats ? [r.stats] : []));
   const ranked = stats.filter((s) => s.placement != null);
@@ -162,7 +228,9 @@ export function aggregate(rows: Row[]) {
     damage:
       stats.reduce((n, s) => n + (s.damage ?? 0), 0) /
       (stats.filter((s) => s.damage != null).length || 1),
-    rp: stats.reduce((n, s) => n + (s.rp_delta ?? 0), 0),
+    rp: rows
+      .filter((row) => gameMode(row) === "ranked")
+      .reduce((n, row) => n + (row.stats?.rp_delta ?? 0), 0),
     maps: groups("map_name"),
     legends: groups("legend"),
   };
@@ -181,6 +249,7 @@ export const sample = demos.map((r) => ({
     manual_locks: "",
   },
   track_points: r.track_points as TrackPoint[],
+  squad_members: [] as SquadMember[],
   deaths: r.combat_events.filter((e) => e.kind === "death").length,
 }));
 const deletedAccounts = new Set<string>();
@@ -210,12 +279,19 @@ export const listAccounts = async (): Promise<AccountSummary[]> => {
       const latest = rows.reduce((a, b) =>
         a.game.started_at > b.game.started_at ? a : b,
       );
+      const latestRanked = rows
+        .filter((row) => gameMode(row) === "ranked")
+        .reduce<Row | undefined>(
+          (latest, row) =>
+            !latest || row.game.started_at > latest.game.started_at ? row : latest,
+          undefined,
+        );
       return {
         account_name,
         match_count: rows.length,
         latest_started_at: latest.game.started_at,
-        latest_rank_tier: latest.stats?.rank_tier ?? null,
-        latest_rank_points: latest.stats?.rank_points ?? null,
+        latest_rank_tier: latestRanked?.stats?.rank_tier ?? null,
+        latest_rank_points: latestRanked?.stats?.rank_points ?? null,
       };
     })
     .sort((a, b) => b.latest_started_at - a.latest_started_at);

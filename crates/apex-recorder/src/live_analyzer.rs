@@ -8,6 +8,7 @@ use apex_pipeline::{align, calibrated_zone, hud};
 use apex_store::{CombatEvent, Match, Review, Stats, Store};
 use apex_vision::{
     calibration::RingCalibrator,
+    game_mode::GameMode,
     geometry::{AspectMode, BlackBarVotes, FrameGeometry, unstretch_gray, unstretch_roi_rgb},
     hud_counter::{self, HudCounterTracker, HudDeltaEvent},
     layout::{self, Pack},
@@ -99,8 +100,10 @@ struct Snapshot {
     respawns: Vec<i64>,
     legend: Option<&'static str>,
     pre_rank: Option<String>,
+    mode: GameMode,
     named_player: bool,
     summary: SummaryStats,
+    squad_members: Vec<summary_ocr::SummarySquadMember>,
     lines: Vec<String>,
     elims: Option<i64>,
     live_damage: Option<i64>,
@@ -218,6 +221,30 @@ pub(crate) fn select_account_name(
 }
 
 impl Snapshot {
+    fn merge_squad(&mut self, members: Vec<summary_ocr::SummarySquadMember>) {
+        for member in members {
+            let key = spectator::normalized_name(&member.player_name);
+            if let Some(old) = self
+                .squad_members
+                .iter_mut()
+                .find(|old| spectator::normalized_name(&old.player_name) == key)
+            {
+                if !member.player_name.trim().is_empty() {
+                    old.player_name = member.player_name;
+                }
+                old.legend = member.legend.or_else(|| old.legend.clone());
+                old.is_local |= member.is_local;
+                old.kills = member.kills.or(old.kills);
+                old.assists = member.assists.or(old.assists);
+                old.knocks = member.knocks.or(old.knocks);
+                old.damage = member.damage.or(old.damage);
+                old.survival_time_s = member.survival_time_s.or(old.survival_time_s);
+            } else if self.squad_members.len() < 3 {
+                self.squad_members.push(member);
+            }
+        }
+    }
+
     fn capture_roster(&mut self, names: impl IntoIterator<Item = String>) {
         let self_name = self
             .summary_player_name
@@ -400,10 +427,22 @@ impl PlayerIdentity {
         if local.next().is_some() {
             return false;
         }
-        if data.lock().unwrap().declared_map.is_none()
-            && let Some(map) = map_name::read_legend_select_map(img, g, ocr)
         {
-            data.lock().unwrap().declare_map(map);
+            let snap = data.lock().unwrap();
+            if (snap.declared_map.is_none() || snap.mode == GameMode::Unknown)
+                && let Some(header) = map_name::read_legend_select_header(img, g, ocr)
+            {
+                drop(snap);
+                let mut snap = data.lock().unwrap();
+                if let Some(map) = header.map {
+                    snap.declare_map(map);
+                }
+                if header.mode != GameMode::Unknown
+                    && (snap.mode == GameMode::Unknown || header.mode == GameMode::Ranked)
+                {
+                    snap.mode = header.mode;
+                }
+            }
         }
         if hint.is_none()
             && let Some(name) = row.username(img, g, ocr)
@@ -1213,6 +1252,44 @@ impl Snapshot {
             _ => false,
         };
         let field_conflicts = s.field_conflicts.clone();
+        let squad_members = self
+            .squad_members
+            .into_iter()
+            .map(|member| apex_store::SquadMember {
+                player_name: member.player_name,
+                legend: if member.is_local {
+                    s.legend.clone().or(member.legend)
+                } else {
+                    member.legend
+                },
+                is_local: member.is_local,
+                kills: if member.is_local {
+                    s.kills.or(Some(counts.kills))
+                } else {
+                    member.kills
+                },
+                assists: if member.is_local {
+                    s.assists.or(Some(counts.assists))
+                } else {
+                    member.assists
+                },
+                knocks: if member.is_local {
+                    s.knocks.or(Some(counts.knocks))
+                } else {
+                    member.knocks
+                },
+                damage: if member.is_local {
+                    s.damage.or(self.live_damage)
+                } else {
+                    member.damage
+                },
+                survival_time_s: if member.is_local {
+                    s.survival_secs
+                } else {
+                    member.survival_time_s
+                },
+            })
+            .collect();
         let mut review = Review {
             game: Match {
                 id: format!("apex-{start}"),
@@ -1227,12 +1304,13 @@ impl Snapshot {
                     .trim()
                     .into(),
                 legend: s.legend.unwrap_or_else(|| "未知传奇".into()),
-                mode: if s.rank_tier.is_some() || s.rp_delta.is_some() || s.rank_points.is_some() {
-                    "Ranked"
-                } else {
-                    "未知"
-                }
-                .into(),
+                mode: self
+                    .mode
+                    .with_ranked_evidence(
+                        s.rank_tier.is_some() || s.rp_delta.is_some() || s.rank_points.is_some(),
+                    )
+                    .as_str()
+                    .into(),
                 status: "complete".into(),
                 pack_id: (!pack.is_empty()).then_some(pack),
                 video_path: Some(video.display().to_string()),
@@ -1269,6 +1347,7 @@ impl Snapshot {
             track_points,
             combat_events,
             ring_zones: self.rings,
+            squad_members,
         };
         let mut notes: Vec<String> = Vec::new();
         if review.game.map_name.trim().is_empty() || review.game.map_name == "未知地图" {
@@ -1281,7 +1360,7 @@ impl Snapshot {
         {
             notes.push("缺少结算排名或伤害".into());
         }
-        if review.game.mode == "Ranked"
+        if review.game.mode.eq_ignore_ascii_case("ranked")
             && review
                 .stats
                 .as_ref()
@@ -2298,6 +2377,9 @@ impl LiveMatchAnalyzer {
                     if let Some(name) = summary_player_name {
                         snap.summary_player_name = Some(name);
                         snap.named_player = true;
+                    }
+                    if matches!(&kind, summary_ocr::OcrScreenKind::Summary) {
+                        snap.merge_squad(summary_ocr::parse_spatial_squad(&boxes, hint.as_deref()));
                     }
                     if snap.summary_player_name.is_some() || snap.player_name.is_some() {
                         snap.capture_roster(summary_ocr::squad_player_names(&boxes));

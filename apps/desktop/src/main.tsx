@@ -52,6 +52,10 @@ import { listen } from "@tauri-apps/api/event";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import {
   aggregate,
+  filterRowsByMode,
+  gameMode,
+  gameModeColor,
+  gameModeLabel,
   desktop,
   list,
   listAccounts,
@@ -70,6 +74,8 @@ import {
   trackSegments,
   filterTrackSegments,
   Actor,
+  ModeFilter,
+  SquadMember,
 } from "./data";
 import MatchEditModal from "./MatchEditModal";
 import SettingsPage from "./SettingsPage";
@@ -145,7 +151,7 @@ const accountLabel = (name: string) => name || "未归类账号";
 const fail = (e: unknown) => message.error(String(e));
 type Totals = ReturnType<typeof aggregate>;
 export function Overview({
-  rows,
+  rows: allRows,
   open,
   edit,
   totals,
@@ -159,7 +165,9 @@ export function Overview({
   accountKey?: string;
   lobbyAnchor?: LobbyRpAnchor | null;
 }) {
-  const a = totals ?? aggregate(rows);
+  const [modeFilter, setModeFilter] = useState<ModeFilter>("all");
+  const rows = filterRowsByMode(allRows, modeFilter);
+  const a = modeFilter === "all" && totals ? totals : aggregate(rows);
   const multiple = new Set(rows.map((r) => r.game.account_name)).size > 1;
   const trendKey = rows[0]?.game.account_name ?? accountKey;
   const valid = rows.some((r) => r.stats?.damage != null),
@@ -167,6 +175,19 @@ export function Overview({
   const [group, set] = useState("传奇");
   return (
     <>
+      <Space style={{ marginBottom: 16 }}>
+        <Segmented
+          aria-label="对局模式筛选"
+          value={modeFilter}
+          onChange={(value) => setModeFilter(value as ModeFilter)}
+          options={[
+            { value: "all", label: "全部模式" },
+            { value: "ranked", label: "排位赛" },
+            { value: "pubs", label: "普通匹配" },
+            { value: "mixtape", label: "混战/娱乐" },
+          ]}
+        />
+      </Space>
       {lobbyAnchor && (
         <Alert
           type="success"
@@ -185,7 +206,7 @@ export function Overview({
             ? a.kd.toFixed(2)
             : "—",
           排位分净变化:
-            !multiple && rows.some((r) => r.stats?.rp_delta != null)
+            !multiple && rows.some((r) => gameMode(r) === "ranked" && r.stats?.rp_delta != null)
               ? signed(a.rp)
               : "—",
         }).map(([title, value]) => (
@@ -285,6 +306,13 @@ export function Overview({
                   </Typography.Text>
                 );
               },
+            },
+            {
+              title: "模式",
+              width: 110,
+              render: (_, r) => (
+                <Tag color={gameModeColor(r)}>{gameModeLabel(r)}</Tag>
+              ),
             },
             ...(["map_name", "legend"] as const).map((key, i) => ({
               title: i ? "传奇" : "地图",
@@ -468,6 +496,43 @@ const label: Record<string, string> = {
   assist_knock: "助攻击倒",
   death: "阵亡",
 };
+export function SquadStats({ members }: { members: SquadMember[] }) {
+  if (!members.length) return null;
+  return (
+    <Card className="squad-stats" title="本局小队战绩">
+      <div className="squad-stats-grid">
+        {members.map((member) => (
+          <section
+            className={`squad-member-card${member.is_local ? " local" : ""}`}
+            key={`${member.player_name}-${member.is_local}`}
+          >
+            <Space wrap>
+              <Typography.Text strong>{member.player_name}</Typography.Text>
+              <Tag color={member.is_local ? "cyan" : undefined}>
+                {member.is_local ? "本人" : "队友"}
+              </Tag>
+            </Space>
+            <Typography.Text type="secondary" className="squad-member-legend">
+              {member.legend || "传奇未知"}
+            </Typography.Text>
+            <div className="squad-member-metrics">
+              <Statistic title="伤害" value={member.damage ?? "—"} />
+              <Statistic title="击杀" value={member.kills ?? "—"} />
+              <Statistic title="助攻" value={member.assists ?? "—"} />
+              <Statistic title="击倒" value={member.knocks ?? "—"} />
+            </div>
+            {member.survival_time_s != null && (
+              <Typography.Text type="secondary">
+                存活 {clock(member.survival_time_s * 1000)}
+              </Typography.Text>
+            )}
+          </section>
+        ))}
+      </div>
+    </Card>
+  );
+}
+
 export function Replay({ r }: { r: Review }) {
   const [t, time] = useState(0),
     [playing, play] = useState(false),
@@ -553,10 +618,12 @@ export function Replay({ r }: { r: Review }) {
       })),
   ];
   return (
-    <div className="split">
-      <Card
-        title={r.game.map_name}
-        extra={
+    <>
+      <SquadStats members={r.squad_members ?? []} />
+      <div className="split">
+        <Card
+          title={r.game.map_name}
+          extra={
           <Space direction="vertical" size={4}>
             <Checkbox.Group
               options={actorOptions}
@@ -808,7 +875,8 @@ export function Replay({ r }: { r: Review }) {
           ))}
         </div>
       </Card>
-    </div>
+      </div>
+    </>
   );
 }
 function Density({

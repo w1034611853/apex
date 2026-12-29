@@ -107,7 +107,7 @@ export function RpTrendCard({
               </span>
             </div>
             <Typography.Text className="rp-trend-subtitle" type="secondary">
-              {trend.points.at(-1)?.lobby
+              仅统计排位赛对局 · {trend.points.at(-1)?.lobby
                 ? "已接入大厅实时总 RP 锚点，并结合每场排位分变化推导"
                 : trend.mode === "relative"
                   ? "暂未检测到总 RP，点击右上角可设初始段位分"
