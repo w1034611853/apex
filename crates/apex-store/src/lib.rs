@@ -164,6 +164,42 @@ fn valid_lobby_rank(tier: &str, points: i64) -> bool {
     apex_rank::bounds(tier).is_some_and(|(low, high)| (low..=high).contains(&points))
 }
 
+fn recent_rank_anchor(db: &Connection, account_name: &str, started_at: i64) -> Result<Option<i64>> {
+    let earliest = started_at - 2 * 60 * 60 * 1000;
+    let lobby = db
+        .query_row(
+            "SELECT observed_at,rank_points FROM lobby_rp_history
+             WHERE account_name=?1 AND observed_at<=?2 AND observed_at>=?3
+             ORDER BY observed_at DESC,id DESC LIMIT 1",
+            params![account_name, started_at, earliest],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    let matched = db
+        .query_row(
+            "SELECT m.ended_at,s.rank_points FROM matches m JOIN match_stats s ON s.match_id=m.id
+             WHERE TRIM(COALESCE(m.account_name,''))=?1
+             AND m.ended_at IS NOT NULL AND m.ended_at<=?2 AND m.ended_at>=?3
+             AND m.rp_source IN ('verified_ranked_page','lobby_diff','manual')
+             AND s.rank_points IS NOT NULL
+             ORDER BY m.ended_at DESC,m.id DESC LIMIT 1",
+            params![account_name, started_at, earliest],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+        )
+        .optional()?
+        .and_then(|(at, points)| points.map(|points| (at, points)));
+    Ok(lobby
+        .into_iter()
+        .chain(matched)
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, points)| points))
+}
+
+fn inferred_lobby_points(anchor: i64, delta: Option<i64>) -> Option<i64> {
+    let points = anchor.checked_add(delta.filter(|delta| (-200..=600).contains(delta))?)?;
+    apex_rank::tier_for_points(points, apex_rank::Language::English).map(|_| points)
+}
+
 fn plausible_rp_delta(stats: &Stats, value: Option<i64>) -> Option<i64> {
     value.filter(|delta| {
         *delta >= 0
@@ -423,6 +459,50 @@ impl Store {
                 .trim()
                 .to_owned();
         }
+        let mut ranked_stats = bundle.stats.clone();
+        let mut rp_source: String = if m.rp_source.trim().is_empty() {
+            "unknown".into()
+        } else {
+            m.rp_source.trim().into()
+        };
+        if m.capture == "live"
+            && !m.edited
+            && matches!(
+                rp_source.as_str(),
+                "legend_select_badge" | "ranked_breakdown"
+            )
+            && !account_name.is_empty()
+            && let Some(stats) = ranked_stats.as_mut()
+            && let Some(anchor) = recent_rank_anchor(&tx, &account_name, m.started_at)?
+        {
+            if rp_source == "legend_select_badge"
+                && stats.rank_points.is_none()
+                && let Some(badge) = stats.rank_tier.as_deref()
+            {
+                if let Some((tier, points)) = apex_rank::reconcile_badge_with_anchor(
+                    anchor,
+                    stats.rp_delta,
+                    badge,
+                    apex_rank::language_of(badge),
+                ) {
+                    stats.rank_tier = Some(tier);
+                    if let Some(points) = points {
+                        stats.rank_points = Some(points);
+                        rp_source = "lobby_diff".into();
+                    }
+                }
+            } else if rp_source == "ranked_breakdown"
+                && stats.rank_points.is_none()
+                && let Some(points) = inferred_lobby_points(anchor, stats.rp_delta)
+                && stats
+                    .rank_tier
+                    .as_deref()
+                    .is_none_or(|tier| apex_rank::contains(tier, points))
+            {
+                stats.rank_points = Some(points);
+                rp_source = "lobby_diff".into();
+            }
+        }
         tx.execute("DELETE FROM matches WHERE id=?", [&m.id])?;
         tx.execute(
             "INSERT INTO matches
@@ -446,7 +526,7 @@ impl Store {
                 m.review_snapshot_path,
                 if m.id.starts_with("demo-") {"demo"} else {&m.capture},
                 m.edited,
-                if m.rp_source.trim().is_empty() { "unknown" } else { m.rp_source.trim() },
+                rp_source,
                 m.manual_locks,
                 m.rank_table_version
             ],
@@ -455,7 +535,7 @@ impl Store {
             let mut stmt=tx.prepare("INSERT INTO match_stats
                 (match_id, placement, kills, assists, participations, damage, survival_secs, rp_delta, rank_tier, rank_points, knocks)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?)")?;
-            for v in bundle.stats.iter().cloned().map(|stats| {
+            for v in ranked_stats.iter().cloned().map(|stats| {
                 if m.rank_table_version == "legacy_v1" {
                     stats
                 } else {
@@ -603,11 +683,24 @@ impl Store {
         let protect_verified = current_source == "verified_ranked_page"
             && source != "verified_ranked_page"
             && current.rp_delta.is_some();
+        let clear_rank_points = matches!(
+            current_source.as_str(),
+            "legend_select_badge" | "ranked_breakdown"
+        ) && matches!(source, "verified_ranked_page" | "ranked_breakdown")
+            && rank_tier.is_some()
+            && rank_points.is_none()
+            && current.rank_points.is_some_and(|points| {
+                rank_tier.is_some_and(|tier| !apex_rank::contains(tier, points))
+            });
         let rank = Stats {
             rank_tier: rank_tier
                 .map(str::to_owned)
                 .or_else(|| current.rank_tier.clone()),
-            rank_points: rank_points.or(current.rank_points),
+            rank_points: if clear_rank_points {
+                None
+            } else {
+                rank_points.or(current.rank_points)
+            },
             ..Default::default()
         }
         .sanitized();
@@ -631,12 +724,13 @@ impl Store {
         let stats_changed = tx.execute(
             "UPDATE match_stats SET
                 rank_tier=COALESCE(?2,rank_tier),
-                rank_points=COALESCE(?3,rank_points),
+                rank_points=CASE WHEN ?5 THEN NULL ELSE COALESCE(?3,rank_points) END,
                 rp_delta=COALESCE(?4,rp_delta)
              WHERE match_id=?1 AND ((?2 IS NOT NULL AND rank_tier IS NOT ?2)
                 OR (?3 IS NOT NULL AND rank_points IS NOT ?3)
+                OR (?5 AND rank_points IS NOT NULL)
                 OR (?4 IS NOT NULL AND rp_delta IS NOT ?4))",
-            params![id, rank_tier, rank_points, rp_delta],
+            params![id, rank_tier, rank_points, rp_delta, clear_rank_points],
         )? > 0;
         let source_changed = tx.execute(
             "UPDATE matches SET rp_source=?2 WHERE id=?1 AND ?2 IS NOT NULL AND rp_source IS NOT ?2",

@@ -1212,6 +1212,108 @@ fn lobby_history_backfills_only_one_unprotected_same_major_gap() -> rusqlite::Re
 }
 
 #[test]
+fn seven_match_badge_sequence_is_continuous_and_backfills_total_rp() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let account = "MisakaMikoto6603";
+    let mut points = 8500;
+    let mut at = 1000;
+    db.record_lobby_rank(account, "白金 IV", points, at)?;
+    let badges = [
+        "白金 II",
+        "白金 II",
+        "白金 II",
+        "白金 II",
+        "黄金 I",
+        "白金 IV",
+        "白金 IV",
+    ];
+    for (index, (badge, delta)) in badges
+        .into_iter()
+        .zip([
+            Some(-48),
+            Some(-30),
+            Some(-48),
+            Some(-4),
+            Some(-48),
+            None,
+            Some(-42),
+        ])
+        .enumerate()
+    {
+        at += 1000;
+        let id = format!("match-{index}");
+        let mut review = gap_match(&id, account, at, delta);
+        review.game.rp_source = "legend_select_badge".into();
+        review.stats.as_mut().unwrap().rank_tier = Some(badge.into());
+        review.game.ended_at = Some(at + 400);
+        db.save(&review)?;
+        if let Some(delta) = delta {
+            points += delta;
+        }
+        assert_eq!(
+            db.stats(&id)?,
+            Some(Stats {
+                rp_delta: delta,
+                rank_tier: Some("白金 IV".into()),
+                rank_points: delta.map(|_| points),
+                ..Default::default()
+            }),
+            "match {index}"
+        );
+
+        let lobby_delta = delta.unwrap_or(20);
+        if delta.is_none() {
+            points += 20;
+        }
+        at += 500;
+        db.record_lobby_rank(account, "白金 IV", points, at)?;
+        db.apply_lobby_differential(&id, "白金 IV", points, lobby_delta)?;
+        let saved = db.stats(&id)?.unwrap();
+        assert_eq!(saved.rank_tier.as_deref(), Some("白金 IV"));
+        assert_eq!(saved.rank_points, Some(points));
+    }
+
+    let mut demotion = gap_match("demotion", "demotion-account", 2000, Some(-48));
+    demotion.game.rp_source = "legend_select_badge".into();
+    demotion.stats.as_mut().unwrap().rank_tier = Some("白金 II".into());
+    db.record_lobby_rank("demotion-account", "白金 IV", 8260, 1000)?;
+    db.save(&demotion)?;
+    let saved = db.stats("demotion")?.unwrap();
+    assert_eq!(saved.rank_tier.as_deref(), Some("黄金 I"));
+    assert_eq!(saved.rank_points, Some(8212));
+    Ok(())
+}
+
+#[test]
+fn ranked_text_outranks_a_stale_badge_anchor() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    db.record_lobby_rank("A", "白金 IV", 8500, 1000)?;
+    let mut text = gap_match("text", "A", 2000, Some(-48));
+    text.game.rp_source = "ranked_breakdown".into();
+    text.stats.as_mut().unwrap().rank_tier = Some("黄金 I".into());
+    db.save(&text)?;
+    let saved = db.stats("text")?.unwrap();
+    assert_eq!(saved.rank_tier.as_deref(), Some("黄金 I"));
+    assert_eq!(saved.rank_points, None);
+    db.apply_lobby_differential("text", "白金 IV", 8452, -48)?;
+    assert_eq!(db.stats("text")?.unwrap().rank_points, Some(8452));
+
+    db.update_match_ranked_stats_with_source_for_account(
+        "text",
+        Some("白金 III"),
+        None,
+        Some(100),
+        None,
+        "ranked_breakdown",
+        false,
+    )?;
+    let saved = db.stats("text")?.unwrap();
+    assert_eq!(saved.rank_tier.as_deref(), Some("白金 III"));
+    assert_eq!(saved.rank_points, None);
+    Ok(())
+}
+
+#[test]
 fn late_ranked_read_and_manual_edit_recompute_review_and_lock_fields() -> rusqlite::Result<()> {
     let mut db = Store::open(":memory:")?;
     let mut review = gap_match("late", "A", 100, None);
