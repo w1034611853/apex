@@ -102,9 +102,25 @@ fn ranked_stats_arrive_after_summary_save() -> rusqlite::Result<()> {
             ..Default::default()
         })
     );
-    assert!(db.update_match_ranked_stats("summary-first", None, None, Some(-16))?);
+    assert!(db.update_match_ranked_stats_with_source_for_account(
+        "summary-first",
+        None,
+        None,
+        Some(-16),
+        None,
+        "verified_ranked_page",
+        false,
+    )?);
     assert_eq!(db.stats("summary-first")?.unwrap().rank_points, Some(13110));
-    assert!(!db.update_match_ranked_stats("summary-first", None, None, Some(-16))?);
+    assert!(!db.update_match_ranked_stats_with_source_for_account(
+        "summary-first",
+        None,
+        None,
+        Some(-16),
+        None,
+        "verified_ranked_page",
+        false,
+    )?);
     assert_eq!(db.review("summary-first")?.unwrap().game.mode, "Ranked");
     assert!(!db.update_match_ranked_stats("missing", Some("黄金"), Some(654), Some(-33))?);
     Ok(())
@@ -204,7 +220,7 @@ fn upgrade_keeps_existing_stats() -> rusqlite::Result<()> {
             participations: Some(1),
             damage: Some(1024),
             survival_secs: Some(60),
-            rp_delta: None,
+            rp_delta: Some(-5),
             ..Default::default()
         })
     );
@@ -1020,6 +1036,57 @@ fn trusted_total_rp_replaces_a_contradictory_stored_division() -> rusqlite::Resu
 }
 
 #[test]
+fn verified_delta_survives_unverified_updates_and_conflicts_stay_reviewed() -> rusqlite::Result<()>
+{
+    let mut db = Store::open(":memory:")?;
+    db.upsert_hwapex_binding(&hwapex_binding("A"))?;
+    let mut review = sample("verified-priority", "map");
+    review.game.account_name = "A".into();
+    review.game.rp_source = "verified_ranked_page".into();
+    review.stats = Some(Stats {
+        rp_delta: Some(80),
+        ..Default::default()
+    });
+    db.save(&review)?;
+    assert!(!db.update_match_ranked_stats_with_source_for_account(
+        "verified-priority",
+        None,
+        None,
+        Some(8),
+        None,
+        "ranked_breakdown",
+        false,
+    )?);
+    assert_eq!(db.stats("verified-priority")?.unwrap().rp_delta, Some(80));
+    assert_eq!(
+        db.review("verified-priority")?.unwrap().game.rp_source,
+        "verified_ranked_page"
+    );
+    db.apply_lobby_differential("verified-priority", "钻石 IV", 12060, 70)?;
+    assert_eq!(db.stats("verified-priority")?.unwrap().rp_delta, Some(80));
+
+    assert!(db.update_match_ranked_stats_with_source_for_account(
+        "verified-priority",
+        Some("钻石 IV"),
+        Some(12060),
+        Some(8),
+        None,
+        "ranked_breakdown",
+        true,
+    )?);
+    let conflicted = db.review("verified-priority")?.unwrap();
+    assert!(conflicted.game.needs_review);
+    assert_eq!(conflicted.game.review_note.as_deref(), Some("排位分待核对"));
+    assert_eq!(conflicted.stats.unwrap().rp_delta, Some(80));
+    assert_eq!(conflicted.game.rp_source, "verified_ranked_page");
+    assert!(
+        db.next_hwapex_outbox_job("http://localhost:18080", "7", 0)?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
 fn verified_ranked_page_never_lets_lobby_diff_replace_its_delta() -> rusqlite::Result<()> {
     let mut db = Store::open(":memory:")?;
     let mut review = sample("verified", "map");
@@ -1042,6 +1109,9 @@ fn gap_match(id: &str, account: &str, started_at: i64, delta: Option<i64>) -> Re
     review.game.account_name = account.into();
     review.game.started_at = started_at;
     review.game.ended_at = Some(started_at + 40);
+    if delta.is_some() {
+        review.game.rp_source = "verified_ranked_page".into();
+    }
     review.stats = Some(Stats {
         rp_delta: delta,
         ..Default::default()
@@ -1050,11 +1120,52 @@ fn gap_match(id: &str, account: &str, started_at: i64, delta: Option<i64>) -> Re
 }
 
 #[test]
+fn unknown_match_blocks_gap_backfill_and_outbox() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    db.upsert_hwapex_binding(&hwapex_binding("A"))?;
+    let mut missing = gap_match("missing-unknown", "A", 200, None);
+    missing.game.needs_review = true;
+    missing.game.review_note = Some("排位分待核对".into());
+    let mut unknown = gap_match("unknown-mode", "A", 200, None);
+    unknown.game.mode = "未知".into();
+    unknown.stats = Some(Stats {
+        rank_tier: None,
+        rank_points: None,
+        ..Default::default()
+    });
+    db.save(&missing)?;
+    db.save(&unknown)?;
+    db.record_lobby_rank("A", "Platinum II", 10000, 50)?;
+    db.record_lobby_rank("A", "Platinum II", 10100, 400)?;
+    let saved = db.review("missing-unknown")?.unwrap();
+    assert_eq!(saved.stats.unwrap().rp_delta, None);
+    assert!(saved.game.needs_review);
+    assert_eq!(saved.game.review_note.as_deref(), Some("排位分待核对"));
+    assert!(
+        db.next_hwapex_outbox_job("http://localhost:18080", "7", 0)?
+            .is_none()
+    );
+    assert_eq!(
+        db.latest_lobby_rank("A")?,
+        Some(("Platinum II".into(), 10100, 400))
+    );
+    assert!(!db.record_lobby_rank("A", "Platinum II", 10100, 500)?);
+    assert_eq!(
+        db.latest_lobby_rank("A")?,
+        Some(("Platinum II".into(), 10100, 500))
+    );
+    Ok(())
+}
+
+#[test]
 fn lobby_history_backfills_only_one_unprotected_same_major_gap() -> rusqlite::Result<()> {
     let mut db = Store::open(":memory:")?;
     let mut missing = gap_match("missing", "A", 200, None);
     missing.game.needs_review = true;
     missing.game.review_note = Some("缺少伤害；排位分待核对".into());
+    let mut unfinished = gap_match("unfinished", "F", 200, None);
+    unfinished.game.ended_at = None;
+    unfinished.game.status = "recording".into();
     for review in [
         gap_match("known-before", "A", 100, Some(20)),
         missing,
@@ -1064,6 +1175,7 @@ fn lobby_history_backfills_only_one_unprotected_same_major_gap() -> rusqlite::Re
         gap_match("multi-b", "C", 200, None),
         gap_match("cross-major", "D", 200, None),
         gap_match("out-of-range", "E", 200, None),
+        unfinished,
     ] {
         db.save(&review)?;
     }
@@ -1088,6 +1200,10 @@ fn lobby_history_backfills_only_one_unprotected_same_major_gap() -> rusqlite::Re
     db.record_lobby_rank("E", "Platinum II", 10000, 50)?;
     db.record_lobby_rank("E", "Platinum I", 10800, 400)?;
     assert_eq!(db.stats("out-of-range")?.unwrap().rp_delta, None);
+
+    db.record_lobby_rank("F", "Platinum II", 10000, 50)?;
+    db.record_lobby_rank("F", "Platinum II", 10100, 400)?;
+    assert_eq!(db.stats("unfinished")?.unwrap().rp_delta, None);
     assert_eq!(
         db.latest_lobby_rank("A")?,
         Some(("Platinum II".into(), 10100, 400))

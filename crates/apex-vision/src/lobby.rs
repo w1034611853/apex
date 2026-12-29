@@ -138,9 +138,15 @@ pub fn parse_lobby_rank_text(text: &str) -> Option<LobbyRank> {
             });
     }
     static PROGRESS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)([\dG]{1,4}?)\s*(?:/|7)?\s*(500|750|1000)\s*(?:RP)?").unwrap()
+        regex::Regex::new(r"(?i)([\dG]{1,4}?)\s*(?:/|\s)\s*(250|500|750|1000)\s*(?:RP)?").unwrap()
     });
-    let progress = PROGRESS.captures(text)?;
+    static CONCATENATED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)([\dG]{1,4}?)7(250|500|750|1000)(?:RP)?").unwrap()
+    });
+    let (progress, needs_remaining) = match PROGRESS.captures(text) {
+        Some(progress) => (progress, false),
+        None => (CONCATENATED.captures(text)?, true),
+    };
     let local = progress
         .get(1)?
         .as_str()
@@ -154,9 +160,13 @@ pub fn parse_lobby_rank_text(text: &str) -> Option<LobbyRank> {
     }
     let whole = progress.get(0)?;
     static REMAINING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)^\s*(?:RP)?\s*(?:A|▶|>|→)?\s*(\d{1,4})\s*RP").unwrap()
+        regex::Regex::new(r"(?i)^\s*(?:RP)?\s*(?:A|▶|>|→)?\s*(\d{1,4})\s*(?:RP)?").unwrap()
     });
-    if let Some(remaining) = REMAINING.captures(&text[whole.end()..])
+    let remaining = REMAINING.captures(&text[whole.end()..]);
+    if needs_remaining && remaining.is_none() {
+        return None;
+    }
+    if let Some(remaining) = remaining
         && local + remaining.get(1)?.as_str().parse::<i64>().ok()? != span
     {
         return None;
@@ -171,13 +181,7 @@ pub fn parse_lobby_rank_text(text: &str) -> Option<LobbyRank> {
 }
 
 pub fn rank_panel_roi(geometry: FrameGeometry) -> Option<(u32, u32, u32, u32)> {
-    layout::bounds_anchored(
-        geometry.frame_width,
-        geometry.frame_height,
-        RANK_PANEL,
-        layout::Anchor::TopLeft,
-        geometry.horizontal_stretch_factor,
-    )
+    layout::bounds_with_geometry(geometry, RANK_PANEL)
 }
 
 pub fn read_lobby_rank_panel(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<LobbyRank> {
@@ -431,6 +435,25 @@ mod tests {
         }
         assert_eq!(parse_lobby_rank_text("钻石 IV 5/1000 990 RP"), None);
         assert_eq!(parse_lobby_rank_text("Platinum II 5/750"), None);
+        assert_eq!(
+            parse_lobby_rank_text("Rookie IV 5/250 RP")
+                .unwrap()
+                .rank_points,
+            5
+        );
+        assert_eq!(
+            parse_lobby_rank_text("菜鸟 I 123/250 RP")
+                .unwrap()
+                .rank_points,
+            873
+        );
+        assert_eq!(
+            parse_lobby_rank_text("Diamond IV 17 1000 RP")
+                .unwrap()
+                .rank_points,
+            11767
+        );
+        assert_eq!(parse_lobby_rank_text("Diamond IV 171000 RP"), None);
     }
 
     #[test]

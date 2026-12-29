@@ -15,6 +15,7 @@ export type Row = {
     review_snapshot_path: string | null;
     rp_source: string;
     manual_locks: string;
+    rank_table_version?: "legacy_v1" | "current_v2" | string;
   };
   stats:
     | ({ [K in keyof Demo["stats"]]: number | null } & {

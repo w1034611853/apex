@@ -104,6 +104,55 @@ describe("buildRpTrend", () => {
     expect(rankForRp(15750)).toMatchObject({ name: "大师", color: "#b58ce2" });
   });
 
+  test("backtracks known deltas from a lobby-only total RP anchor", () => {
+    const lobbyAnchor = {
+      accountName: "account-a",
+      rankTier: "钻石 IV",
+      rankPoints: 12060,
+      observedAt: 3,
+    };
+    const trend = buildRpTrend(
+      [match(1, 50), match(2, -20)],
+      null,
+      lobbyAnchor,
+    );
+    expect(trend.points.map((point) => point.rp)).toEqual([
+      12030, 12080, 12060,
+    ]);
+    expect(trend.netChange).toBe(30);
+    expect(trend.points.at(-1)).toMatchObject({ lobby: true, rp: 12060 });
+
+    const unknown = buildRpTrend(
+      [match(1, null), match(2, -20)],
+      null,
+      lobbyAnchor,
+    );
+    expect(unknown.points.map((point) => point.rp)).toEqual([12080, 12060]);
+    expect(unknown.points[0].row).toBeNull();
+    expect(unknown.netChange).toBe(-20);
+  });
+
+  test("isolates legacy and current rank tables without a false cross-version gain", () => {
+    const legacy = match(1, null, 10450);
+    legacy.game.rank_table_version = "legacy_v1";
+    legacy.stats!.rank_tier = "Platinum I";
+    const current = match(2, 50, 10950);
+    current.game.rank_table_version = "current_v2";
+    current.stats!.rank_tier = "Platinum I";
+    const trend = buildRpTrend([current, legacy]);
+
+    expect(trend.points.map((point) => point.rp)).toEqual([
+      10450, 10450, 10950,
+    ]);
+    expect(trend.netChange).toBe(50);
+    expect(trend.points.at(-1)?.versionBreak).toBe(true);
+    expect(rankForRp(10450, "Platinum I", "legacy_v1").name).toBe("Platinum I");
+    expect(rankForRp(11310, "Diamond IV", "legacy_v1").name).toBe("Diamond IV");
+    expect(rankForRp(13120, "Diamond III", "legacy_v1").name).toBe(
+      "Diamond III",
+    );
+  });
+
   test("uses a same-account live lobby total as the latest trend anchor", () => {
     const rows = [match(1, 50, 3000), match(2, null)];
     const trend = buildRpTrend(rows, null, {

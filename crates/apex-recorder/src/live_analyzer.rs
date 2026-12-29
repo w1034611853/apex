@@ -593,15 +593,9 @@ fn logical_rgb_roi(
     img: &RgbImage,
     geometry: FrameGeometry,
     roi: layout::Roi,
-    anchor: layout::Anchor,
+    _anchor: layout::Anchor,
 ) -> Option<RgbImage> {
-    let rect = layout::bounds_anchored(
-        img.width(),
-        img.height(),
-        roi,
-        anchor,
-        geometry.horizontal_stretch_factor,
-    )?;
+    let rect = layout::bounds_with_geometry(geometry, roi)?;
     let (pixels, width, height) = unstretch_roi_rgb(
         img.as_raw(),
         img.width(),
@@ -1229,11 +1223,7 @@ impl Snapshot {
                 review_snapshot_path: None,
                 capture: "live".into(),
                 edited: false,
-                rp_source: if s.rp_verified
-                    && s.rank_tier.is_some()
-                    && s.rank_points.is_some()
-                    && s.rp_delta.is_some()
-                {
+                rp_source: if s.rp_verified && s.rp_delta.is_some() {
                     "verified_ranked_page"
                 } else if s.rp_delta.is_some() {
                     "ranked_breakdown"
@@ -1242,6 +1232,7 @@ impl Snapshot {
                 }
                 .into(),
                 manual_locks: String::new(),
+                rank_table_version: "current_v2".into(),
             },
             stats: Some(Stats {
                 placement: s.placement,
@@ -3386,6 +3377,12 @@ fn ranked_observer_waits_for_pixel_stability_then_verifies_one_frame() {
     let stats = observer.observe(450, &settled, &ocr).unwrap();
     assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(stats.rp_verified);
+    assert!(
+        !stats
+            .field_conflicts
+            .iter()
+            .any(|conflict| conflict.code == "progress_balance_mismatch")
+    );
     assert_eq!(stats.rp_delta, Some(-55));
     assert_eq!(stats.rank_tier.as_deref(), Some("钻石 IV"));
     assert_eq!(stats.placement_score_rp, Some(10));
@@ -3506,6 +3503,90 @@ fn four_cell_verified_observation_is_protected_from_lobby_overwrite() -> anyhow:
         "ranked_breakdown"
     );
     Ok(())
+}
+
+#[test]
+fn ranked_observer_geometry_matrix_verifies_stable_frames() {
+    struct Page {
+        boxes: Vec<summary_ocr::OcrBox>,
+    }
+    impl summary_ocr::OcrBackend for Page {
+        fn read(&self, img: &GrayImage) -> std::io::Result<String> {
+            Ok(if img.height() == 34 { "-55" } else { "310 RP" }.into())
+        }
+        fn recognize_layout(
+            &self,
+            _: &RgbImage,
+            _: apex_vision::ppocr::OcrLayout,
+        ) -> std::io::Result<Vec<summary_ocr::OcrBox>> {
+            Ok(self.boxes.clone())
+        }
+    }
+    for (width, height, mode, bars) in [
+        (
+            1920,
+            1200,
+            AspectMode::Native,
+            apex_vision::geometry::BlackBars::default(),
+        ),
+        (
+            1728,
+            1080,
+            AspectMode::Native,
+            apex_vision::geometry::BlackBars::default(),
+        ),
+        (
+            1440,
+            1080,
+            AspectMode::Native,
+            apex_vision::geometry::BlackBars::default(),
+        ),
+        (
+            1920,
+            1080,
+            AspectMode::Stretch4x3,
+            apex_vision::geometry::BlackBars::default(),
+        ),
+        (
+            2560,
+            1440,
+            AspectMode::Stretch16x10,
+            apex_vision::geometry::BlackBars::default(),
+        ),
+        (
+            2560,
+            1440,
+            AspectMode::Native,
+            apex_vision::geometry::BlackBars {
+                left: 320,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let geometry = FrameGeometry::new(width, height, mode).with_black_bars(bars);
+        let mut boxes = ranked_observer_test_boxes();
+        if bars.left > 0 {
+            boxes[1].x = 0.4385;
+        }
+        let page = Page { boxes };
+        let frame = RgbImage::new(width, height);
+        let mut observer = RankedObserver::default();
+        assert!(
+            observer
+                .observe_for_match(0, &frame, geometry, &page, true, None, None, None)
+                .is_none()
+        );
+        let stats = observer
+            .observe_for_match(450, &frame, geometry, &page, true, None, None, None)
+            .unwrap();
+        assert!(stats.rp_verified, "{mode:?} {width}x{height}: {stats:?}");
+        assert!(
+            !stats
+                .field_conflicts
+                .iter()
+                .any(|conflict| conflict.code == "progress_balance_mismatch")
+        );
+    }
 }
 
 #[test]

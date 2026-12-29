@@ -217,11 +217,64 @@ export const rankTiers = rankDivisions.filter(
   (tier) => tier.division === "IV" || tier.division === "",
 );
 
+const legacyRankDivisions = [
+  { name: "菜鸟", english: "Rookie", rp: 0, span: 1000, divisions: [""] },
+  {
+    name: "青铜",
+    english: "Bronze",
+    rp: 1000,
+    span: 500,
+    divisions: ["IV", "III", "II", "I"],
+  },
+  {
+    name: "白银",
+    english: "Silver",
+    rp: 3000,
+    span: 500,
+    divisions: ["IV", "III", "II", "I"],
+  },
+  {
+    name: "黄金",
+    english: "Gold",
+    rp: 5000,
+    span: 750,
+    divisions: ["IV", "III", "II", "I"],
+  },
+  {
+    name: "白金",
+    english: "Platinum",
+    rp: 8000,
+    span: 750,
+    divisions: ["IV", "III", "II", "I"],
+  },
+  {
+    name: "钻石",
+    english: "Diamond",
+    rp: 11000,
+    span: 1000,
+    divisions: ["IV", "III", "II", "I"],
+  },
+  { name: "大师", english: "Master", rp: 15000, span: 0, divisions: [""] },
+].flatMap((major) =>
+  major.divisions.map((division, index) => ({
+    name: major.name,
+    english: major.english,
+    division,
+    rp: major.rp + index * major.span,
+    span: major.span,
+    color: colors[major.english.toLowerCase() as keyof typeof colors],
+  })),
+);
+
+const versionOf = (row: Row) => row.game.rank_table_version ?? "current_v2";
+
 export type RpTrendPoint = {
   rp: number;
   row: Row | null;
   matchNumber: number;
   lobby?: boolean;
+  rankTableVersion?: string;
+  versionBreak?: boolean;
 };
 
 export type LobbyRpAnchor = {
@@ -240,10 +293,15 @@ export type RpTrend = {
   mode: "detected" | "manual" | "relative";
 };
 
-export function rankForRp(rp: number, raw?: string | null) {
+export function rankForRp(
+  rp: number,
+  raw?: string | null,
+  rankTableVersion: string = "current_v2",
+) {
+  const divisions =
+    rankTableVersion === "legacy_v1" ? legacyRankDivisions : rankDivisions;
   const division =
-    [...rankDivisions].reverse().find((tier) => rp >= tier.rp) ??
-    rankDivisions[0];
+    [...divisions].reverse().find((tier) => rp >= tier.rp) ?? divisions[0];
   const suffix = division.division ? ` ${division.division}` : "";
   const inferred = {
     ...division,
@@ -251,6 +309,9 @@ export function rankForRp(rp: number, raw?: string | null) {
     english: `${division.english}${suffix}`,
   };
   const candidate = raw?.trim();
+  if (candidate && rankTableVersion === "legacy_v1") {
+    return { ...inferred, name: candidate, english: candidate };
+  }
   if (
     candidate &&
     (candidate === inferred.name ||
@@ -285,6 +346,49 @@ export function buildRpTrend(
   const hasTotalRp = anchor >= 0 || hasLobbyAnchor;
   const hasManualInitial =
     savedInitialRp != null && Number.isFinite(savedInitialRp);
+  const crossesVersion = matches.some(
+    (row, index) =>
+      index > 0 && versionOf(row) !== versionOf(matches[index - 1]),
+  );
+  if (crossesVersion) {
+    return buildSegmentedRpTrend(
+      matches,
+      savedInitialRp,
+      lobbyAnchor,
+      hasManualInitial,
+    );
+  }
+  if (anchor < 0 && hasLobbyAnchor) {
+    const values = [lobbyAnchor.rankPoints];
+    const lobbyVersion = "current_v2";
+    for (let i = matches.length - 1; i >= 0; i--) {
+      const delta = matches[i].stats?.rp_delta;
+      if (
+        delta == null ||
+        matches[i].game.needs_review ||
+        versionOf(matches[i]) !== lobbyVersion
+      )
+        break;
+      values.unshift(values[0] - delta);
+    }
+    const offset = matches.length - values.length + 1;
+    const points = values.map((rp, index) => ({
+      rp,
+      row: index === 0 ? null : matches[offset + index - 1],
+      matchNumber: offset + index,
+      lobby: index === values.length - 1,
+      rankTableVersion: lobbyVersion,
+    }));
+    return {
+      points,
+      initialRp: points[0].rp,
+      currentRp: points.at(-1)!.rp,
+      netChange: points.at(-1)!.rp - points[0].rp,
+      hasTotalRp,
+      mode: "detected",
+    };
+  }
+
   const values = Array<number>(matches.length + 1).fill(0);
 
   if (anchor >= 0) {
@@ -305,6 +409,12 @@ export function buildRpTrend(
     rp,
     row: index === 0 ? null : matches[index - 1],
     matchNumber: index,
+    rankTableVersion: matches[Math.max(0, index - 1)]
+      ? versionOf(matches[Math.max(0, index - 1)])
+      : "current_v2",
+    versionBreak:
+      index > 1 &&
+      versionOf(matches[index - 1]) !== versionOf(matches[index - 2]),
   }));
   if (hasLobbyAnchor)
     points.push({
@@ -312,6 +422,9 @@ export function buildRpTrend(
       row: null,
       matchNumber: matches.length + 1,
       lobby: true,
+      rankTableVersion: "current_v2",
+      versionBreak:
+        matches.length > 0 && versionOf(matches.at(-1)!) !== "current_v2",
     });
 
   return {
@@ -321,6 +434,60 @@ export function buildRpTrend(
     netChange: points.at(-1)!.rp - points[0].rp,
     hasTotalRp,
     mode: hasTotalRp ? "detected" : hasManualInitial ? "manual" : "relative",
+  };
+}
+
+function buildSegmentedRpTrend(
+  matches: Row[],
+  savedInitialRp: number | null | undefined,
+  lobbyAnchor: LobbyRpAnchor | null | undefined,
+  hasManualInitial: boolean,
+): RpTrend {
+  const segments: Row[][] = [];
+  for (const row of matches) {
+    const segment = segments.at(-1);
+    if (segment && versionOf(segment[0]) === versionOf(row)) segment.push(row);
+    else segments.push([row]);
+  }
+  const trends = segments.map((segment, index) =>
+    buildRpTrend(
+      segment,
+      index === 0 ? savedInitialRp : null,
+      index === segments.length - 1 ? lobbyAnchor : null,
+    ),
+  );
+  const points: RpTrendPoint[] = [];
+  let matchOffset = 0;
+  trends.forEach((trend, index) => {
+    const keep = index === trends.length - 1 || trend.mode !== "relative";
+    if (keep) {
+      const start = index === 0 ? 0 : 1;
+      for (const point of trend.points.slice(start)) {
+        points.push({
+          ...point,
+          matchNumber: point.matchNumber + matchOffset,
+          versionBreak: index > 0 && point === trend.points[start],
+        });
+      }
+    }
+    matchOffset += segments[index].length;
+  });
+  const netChange = matches.reduce(
+    (sum, row) =>
+      sum + (row.game.needs_review ? 0 : (row.stats?.rp_delta ?? 0)),
+    0,
+  );
+  return {
+    points,
+    initialRp: points[0]?.rp ?? 0,
+    currentRp: points.at(-1)?.rp ?? 0,
+    netChange,
+    hasTotalRp: trends.some((trend) => trend.hasTotalRp),
+    mode: trends.some((trend) => trend.hasTotalRp)
+      ? "detected"
+      : hasManualInitial
+        ? "manual"
+        : "relative",
   };
 }
 

@@ -32,13 +32,20 @@ export function RpTrendCard({
     [rows, initialRp, lobbyAnchor],
   );
   const absolute = trend.mode !== "relative";
-  const initialTier = absolute ? rankForRp(trend.initialRp) : null;
+  const initialTier = absolute
+    ? rankForRp(
+        trend.initialRp,
+        trend.points[0]?.row?.stats?.rank_tier,
+        trend.points[0]?.rankTableVersion,
+      )
+    : null;
   const currentTier = absolute
     ? rankForRp(
         trend.currentRp,
         trend.points.at(-1)?.lobby
           ? lobbyAnchor?.rankTier
           : trend.points.at(-1)?.row?.stats?.rank_tier,
+        trend.points.at(-1)?.rankTableVersion,
       )
     : null;
 

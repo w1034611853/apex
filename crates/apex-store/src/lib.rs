@@ -34,6 +34,11 @@ pub struct Match {
     pub rp_source: String,
     #[serde(default)]
     pub manual_locks: String,
+    #[serde(default = "default_rank_table_version")]
+    pub rank_table_version: String,
+}
+fn default_rank_table_version() -> String {
+    "current_v2".into()
 }
 fn default_rp_source() -> String {
     "unknown".into()
@@ -60,6 +65,7 @@ impl Default for Match {
             edited: false,
             rp_source: default_rp_source(),
             manual_locks: String::new(),
+            rank_table_version: default_rank_table_version(),
         }
     }
 }
@@ -83,7 +89,7 @@ where
 {
     Ok(String::deserialize(deserializer)?.trim().to_owned())
 }
-const MATCH_SELECT: &str = "SELECT id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, TRIM(COALESCE(account_name, '')), teammate_1_name, teammate_2_name, needs_review, review_note, review_snapshot_path, capture, edited, rp_source, manual_locks FROM matches";
+const MATCH_SELECT: &str = "SELECT id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, TRIM(COALESCE(account_name, '')), teammate_1_name, teammate_2_name, needs_review, review_note, review_snapshot_path, capture, edited, rp_source, manual_locks, rank_table_version FROM matches";
 fn decode_match(row: &rusqlite::Row) -> Result<Match> {
     Ok(Match {
         id: row.get(0)?,
@@ -105,6 +111,7 @@ fn decode_match(row: &rusqlite::Row) -> Result<Match> {
         edited: row.get(16)?,
         rp_source: row.get(17)?,
         manual_locks: row.get(18)?,
+        rank_table_version: row.get(19)?,
     })
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -419,8 +426,8 @@ impl Store {
         tx.execute("DELETE FROM matches WHERE id=?", [&m.id])?;
         tx.execute(
             "INSERT INTO matches
-                (id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, account_name, teammate_1_name, teammate_2_name, needs_review, review_note, review_snapshot_path,capture,edited,rp_source,manual_locks)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, account_name, teammate_1_name, teammate_2_name, needs_review, review_note, review_snapshot_path,capture,edited,rp_source,manual_locks,rank_table_version)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 m.id,
                 m.started_at,
@@ -440,14 +447,21 @@ impl Store {
                 if m.id.starts_with("demo-") {"demo"} else {&m.capture},
                 m.edited,
                 if m.rp_source.trim().is_empty() { "unknown" } else { m.rp_source.trim() },
-                m.manual_locks
+                m.manual_locks,
+                m.rank_table_version
             ],
         )?;
         {
             let mut stmt=tx.prepare("INSERT INTO match_stats
                 (match_id, placement, kills, assists, participations, damage, survival_secs, rp_delta, rank_tier, rank_points, knocks)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?)")?;
-            for v in bundle.stats.iter().cloned().map(Stats::sanitized) {
+            for v in bundle.stats.iter().cloned().map(|stats| {
+                if m.rank_table_version == "legacy_v1" {
+                    stats
+                } else {
+                    stats.sanitized()
+                }
+            }) {
                 stmt.execute(params![
                     m.id,
                     v.placement,
@@ -561,6 +575,7 @@ impl Store {
             rp_delta,
             account_name,
             source,
+            false,
         )
     }
 
@@ -572,12 +587,22 @@ impl Store {
         rp_delta: Option<i64>,
         account_name: Option<&str>,
         source: &str,
+        review_required: bool,
     ) -> Result<bool> {
         let tx = self.0.transaction()?;
         if is_edited(&tx, id)? {
             return Ok(false);
         }
         let current = read_stats(&tx, id)?.unwrap_or_default();
+        let current_source = tx
+            .query_row("SELECT rp_source FROM matches WHERE id=?", [id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+            .unwrap_or_else(|| "unknown".into());
+        let protect_verified = current_source == "verified_ranked_page"
+            && source != "verified_ranked_page"
+            && current.rp_delta.is_some();
         let rank = Stats {
             rank_tier: rank_tier
                 .map(str::to_owned)
@@ -588,10 +613,20 @@ impl Store {
         .sanitized();
         let rank_tier = rank.rank_tier;
         let rank_points = rank.rank_points;
-        let rp_delta = plausible_rp_delta(&current, rp_delta);
-        let source = rp_delta.map(|_| match source {
-            "verified_ranked_page" => "verified_ranked_page",
-            _ => "ranked_breakdown",
+        let rp_delta = if protect_verified {
+            current.rp_delta
+        } else {
+            plausible_rp_delta(&current, rp_delta)
+        };
+        let source = rp_delta.map(|_| {
+            if protect_verified {
+                current_source.as_str()
+            } else {
+                match source {
+                    "verified_ranked_page" => "verified_ranked_page",
+                    _ => "ranked_breakdown",
+                }
+            }
         });
         let stats_changed = tx.execute(
             "UPDATE match_stats SET
@@ -618,7 +653,9 @@ impl Store {
             })
             .transpose()?
             .unwrap_or_default() > 0;
-        let review_changed = if rp_delta.is_some() {
+        let review_changed = if review_required {
+            update_rp_review_note(&tx, id, false, true)?
+        } else if rp_delta.is_some() {
             update_rp_review_note(&tx, id, true, false)?
         } else {
             false
@@ -627,7 +664,7 @@ impl Store {
         if changed {
             tx.execute("UPDATE matches SET mode='Ranked' WHERE id=?1", [id])?;
         }
-        let enqueued = changed && hwapex::enqueue_for_match(&tx, id)?;
+        let enqueued = changed && !review_required && hwapex::enqueue_for_match(&tx, id)?;
         tx.commit()?;
         if enqueued {
             self.notify_hwapex_outbox();
@@ -653,14 +690,20 @@ impl Store {
             return Ok(false);
         }
         let current = read_stats(&tx, id)?.unwrap_or_default();
-        if details
-            .rank_points
-            .is_some_and(|p| p < minimum_rank_points(details.rank_tier.as_deref()))
-            || details.rank_tier.as_deref().is_some_and(|tier| {
-                details
-                    .rank_points
-                    .is_some_and(|points| !apex_rank::contains(tier, points))
-            })
+        let legacy = tx.query_row(
+            "SELECT rank_table_version FROM matches WHERE id=?",
+            [id],
+            |row| row.get::<_, String>(0),
+        )? == "legacy_v1";
+        if !legacy
+            && (details
+                .rank_points
+                .is_some_and(|p| p < minimum_rank_points(details.rank_tier.as_deref()))
+                || details.rank_tier.as_deref().is_some_and(|tier| {
+                    details
+                        .rank_points
+                        .is_some_and(|points| !apex_rank::contains(tier, points))
+                }))
         {
             return Err(rusqlite::Error::InvalidParameterName(
                 "总 RP 与所选段位不符，低于 1000 请明确选择菜鸟段位".into(),
@@ -677,12 +720,13 @@ impl Store {
                 .as_deref()
                 .map(str::trim)
                 .filter(|tier| !tier.is_empty())
-                .map(str::to_owned),
-            rank_points: details.rank_points,
+                .map(str::to_owned)
+                .or_else(|| current.rank_tier.clone()),
+            rank_points: details.rank_points.or(current.rank_points),
             rp_delta: details.rp_delta,
             ..current
-        }
-        .sanitized();
+        };
+        let stats = if legacy { stats } else { stats.sanitized() };
         if stats.rp_delta != details.rp_delta {
             return Err(rusqlite::Error::InvalidParameterName(
                 "RP 变化与排名和击杀数据冲突".into(),
@@ -803,22 +847,29 @@ impl Store {
         let tx = self.0.transaction()?;
         let previous = tx
             .query_row(
-                "SELECT observed_at,rank_tier,rank_points FROM lobby_rp_history
+                "SELECT id,observed_at,rank_tier,rank_points FROM lobby_rp_history
                  WHERE account_name=? ORDER BY observed_at DESC,id DESC LIMIT 1",
                 [account_name],
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
                     ))
                 },
             )
             .optional()?;
-        if previous
-            .as_ref()
-            .is_some_and(|(_, tier, points)| tier == rank_tier && *points == rank_points)
+        if let Some((id, _, _, _)) = previous.as_ref()
+            && previous
+                .as_ref()
+                .is_some_and(|(_, _, tier, points)| tier == rank_tier && *points == rank_points)
         {
+            tx.execute(
+                "UPDATE lobby_rp_history SET observed_at=?2 WHERE id=?1",
+                params![id, observed_at],
+            )?;
+            tx.commit()?;
             return Ok(false);
         }
         tx.execute(
@@ -828,15 +879,16 @@ impl Store {
         )?;
         let backfilled = if previous
             .as_ref()
-            .is_some_and(|(before_at, before_tier, _)| {
+            .is_some_and(|(_, before_at, before_tier, _)| {
                 apex_rank::major_floor(before_tier) == apex_rank::major_floor(rank_tier)
                     && *before_at < observed_at
             }) {
             backfill_unique_lobby_gap(
                 &tx,
                 account_name,
-                previous.as_ref().unwrap().0,
-                previous.as_ref().unwrap().2,
+                rank_tier,
+                previous.as_ref().unwrap().1,
+                previous.as_ref().unwrap().3,
                 observed_at,
                 rank_points,
             )?
@@ -1193,6 +1245,7 @@ fn update_rp_review_note(db: &Connection, id: &str, resolved: bool, add: bool) -
 fn backfill_unique_lobby_gap(
     db: &Connection,
     account_name: &str,
+    rank_tier: &str,
     before_at: i64,
     before_points: i64,
     after_at: i64,
@@ -1200,10 +1253,12 @@ fn backfill_unique_lobby_gap(
 ) -> Result<Option<String>> {
     let rows = db
         .prepare(
-            "SELECT m.id,s.rp_delta,m.edited,m.rp_source,m.manual_locks FROM matches m
+            "SELECT m.id,s.rp_delta,m.edited,m.rp_source,m.manual_locks,m.mode,m.status,m.capture,s.rank_tier,m.ended_at
+             FROM matches m
              LEFT JOIN match_stats s ON s.match_id=m.id
-             WHERE TRIM(COALESCE(m.account_name,''))=?1 AND LOWER(m.mode)='ranked'
-             AND m.started_at>?2 AND COALESCE(m.ended_at,m.started_at)<=?3
+             WHERE TRIM(COALESCE(m.account_name,''))=?1
+             AND m.started_at>?2 AND m.started_at<=?3
+             AND (m.ended_at IS NULL OR m.ended_at<=?3)
              ORDER BY m.started_at,m.id",
         )?
         .query_map(params![account_name, before_at, after_at], |row| {
@@ -1213,13 +1268,37 @@ fn backfill_unique_lobby_gap(
                 row.get::<_, bool>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<i64>>(9)?,
             ))
         })?
         .collect::<Result<Vec<_>>>()?;
+    let major = apex_rank::major_floor(rank_tier);
     let mut missing = None;
     let mut known = 0;
-    for (id, delta, edited, source, locks) in rows {
+    for (id, delta, edited, source, locks, mode, status, capture, tier, ended_at) in rows {
+        if !mode.eq_ignore_ascii_case("ranked")
+            || status != "complete"
+            || ended_at.is_none()
+            || capture != "live"
+            || tier
+                .as_deref()
+                .is_some_and(|tier| apex_rank::major_floor(tier) != major)
+        {
+            return Ok(None);
+        }
         if let Some(delta) = delta {
+            if !edited
+                && !matches!(
+                    source.as_str(),
+                    "verified_ranked_page" | "lobby_diff" | "manual"
+                )
+            {
+                return Ok(None);
+            }
             known += delta;
         } else if edited
             || source == "verified_ranked_page"
@@ -1260,11 +1339,13 @@ fn is_edited(db: &Connection, id: &str) -> Result<bool> {
 
 fn read_stats(db: &Connection, id: &str) -> Result<Option<Stats>> {
     db.query_row(
-        "SELECT placement, kills, assists, participations, damage, survival_secs, rp_delta, rank_tier, rank_points, knocks
-             FROM match_stats WHERE match_id=?",
+        "SELECT s.placement, s.kills, s.assists, s.participations, s.damage,
+                s.survival_secs, s.rp_delta, s.rank_tier, s.rank_points, s.knocks,
+                m.rank_table_version
+             FROM match_stats s JOIN matches m ON m.id=s.match_id WHERE s.match_id=?",
         [id],
         |row| {
-            Ok(Stats {
+            let stats = Stats {
                 placement: row.get(0)?,
                 kills: row.get(1)?,
                 assists: row.get(2)?,
@@ -1275,8 +1356,12 @@ fn read_stats(db: &Connection, id: &str) -> Result<Option<Stats>> {
                 rank_tier: row.get(7)?,
                 rank_points: row.get(8)?,
                 knocks: row.get(9)?,
-            }
-            .sanitized())
+            };
+            Ok(if row.get::<_, String>(10)? == "legacy_v1" {
+                stats
+            } else {
+                stats.sanitized()
+            })
         },
     )
     .optional()

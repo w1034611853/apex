@@ -1,5 +1,7 @@
 ALTER TABLE matches ADD COLUMN rp_source TEXT NOT NULL DEFAULT 'unknown';
 ALTER TABLE matches ADD COLUMN manual_locks TEXT NOT NULL DEFAULT '';
+ALTER TABLE matches ADD COLUMN rank_table_version TEXT NOT NULL DEFAULT 'legacy_v1';
+UPDATE matches SET rp_source='manual' WHERE edited=1;
 CREATE TABLE lobby_rp_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_name TEXT NOT NULL,

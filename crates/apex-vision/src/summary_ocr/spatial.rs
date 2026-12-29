@@ -20,22 +20,15 @@ pub(crate) fn reference_boxes(boxes: &mut [OcrBox], (w, h): (u32, u32)) {
     }
 }
 pub fn reference_boxes_with_geometry(boxes: &mut [OcrBox], geometry: FrameGeometry) {
-    let (content_width, content_height) = geometry.content_size();
-    if content_width == 0 || content_height == 0 {
+    let (_, content_height) = geometry.content_size();
+    if content_height == 0 {
         return;
     }
-    let frame_scale = geometry.frame_width as f32 * 9.0 / (geometry.frame_height as f32 * 16.0);
-    for b in &mut *boxes {
-        b.x = 0.5 + (b.x - 0.5) / frame_scale;
-        b.w /= frame_scale;
-        b.x = (b.x * geometry.frame_width as f32 - geometry.black_bars.left as f32)
-            / content_width as f32;
-        b.w *= geometry.frame_width as f32 / content_width as f32;
+    for b in boxes {
         b.y = (b.y * geometry.frame_height as f32 - geometry.black_bars.top as f32)
             / content_height as f32;
         b.h *= geometry.frame_height as f32 / content_height as f32;
     }
-    reference_boxes(boxes, (content_width, content_height));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -217,7 +210,7 @@ fn geometry_mapping_normalizes_once_and_respects_black_bars() {
     )];
     reference_boxes(&mut boxes, (2560, 1080));
     reference_boxes_with_geometry(&mut boxes, geometry);
-    let expected = 0.5 + ((1162.0 - 320.0) / 2240.0 - 0.5) * (2240.0 * 9.0 / (1080.0 * 16.0));
+    let expected = 0.5 + (1162.0 / 2560.0 - 0.5) * (2560.0 * 9.0 / (1080.0 * 16.0));
     assert!((boxes[0].x - expected).abs() < 1e-6, "{}", boxes[0].x);
     assert!((boxes[0].w - 108.0 / 1920.0).abs() < 1e-6);
 }
@@ -420,14 +413,19 @@ fn nearby<'a, T>(
         .map(|p| p.1)
 }
 fn signed_rp(text: &str) -> Option<i64> {
-    let start = text.find(['+', '-', '−', '＋', '－'])?;
+    let text = text.replace(['−', '–', '－'], "-").replace('＋', "+");
+    let start = text.find(['+', '-'])?;
     semantic(&format!("{}RP", &text[start..])).rp_delta
 }
 fn rp_amount(text: &str) -> Option<i64> {
     static AMOUNT: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)([+-][0-9]+|[0-9]+)RP").unwrap());
+    let text = text
+        .replace([',', '，'], "")
+        .replace(['−', '–', '－'], "-")
+        .replace('＋', "+");
     AMOUNT
-        .captures_iter(&text.replace([',', '，'], ""))
+        .captures_iter(&text)
         .filter_map(|m| m.get(1)?.as_str().parse().ok())
         .next()
 }
@@ -779,6 +777,7 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
             unsigned_balance(number.trim_start_matches([':', '：']))
                 .or_else(|| nearby(b, boxes.iter(), unsigned_balance))
         });
+        let explicit_total = stats.rank_points.is_some();
         // The SC progress panel also shows the next tier and its cost.
         // Only the signed amount above the change label is the match result.
         if ranked_progress(boxes) {
@@ -800,6 +799,18 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
             if let Some((next, remaining)) = next_tier_progress(boxes) {
                 stats.next_tier = Some(next.clone());
                 stats.remaining_rp = Some(remaining);
+                let span = apex_rank::division_span(&next).or_else(|| {
+                    super::previous_rank_tier(&next)
+                        .and_then(|tier| apex_rank::division_span(&tier))
+                });
+                let local_is_progress = boxes
+                    .iter()
+                    .filter(|b| balance_slot(b))
+                    .filter_map(|b| unsigned_balance(&b.key()))
+                    .any(|local| span == Some(local + remaining));
+                if local_is_progress && !explicit_total {
+                    stats.rank_points = None;
+                }
                 stats.rank_tier = super::previous_rank_tier(&next).or(stats.rank_tier);
                 if let Some(points) = super::next_tier_threshold(&next)
                     .and_then(|threshold| threshold.checked_sub(remaining))
@@ -1126,7 +1137,20 @@ fn next_tier_arrow_infers_current_rank_and_absolute_points() {
             ),
             "{arrow}"
         );
+        assert!(
+            !stats
+                .field_conflicts
+                .iter()
+                .any(|conflict| conflict.code == "progress_balance_mismatch")
+        );
     }
+}
+
+#[test]
+fn unicode_negative_amounts_are_normalized() {
+    assert_eq!(signed_rp("底栏 −55"), Some(-55));
+    assert_eq!(signed_rp("底栏 –55"), Some(-55));
+    assert_eq!(rp_amount("−55RP"), Some(-55));
 }
 
 #[test]

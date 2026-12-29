@@ -636,6 +636,10 @@ pub struct SummaryStats {
 impl SummaryStats {
     pub fn merge_from(&mut self, other: &Self) {
         macro_rules! update {($($field:ident),*)=>{$(if other.$field.is_some(){self.$field=other.$field.clone();})*}}
+        if !self.rp_verified || other.rp_verified {
+            update!(rp_delta);
+            self.rp_verified = other.rp_verified && other.rp_delta.is_some();
+        }
         update!(
             placement,
             kills,
@@ -644,7 +648,6 @@ impl SummaryStats {
             participations,
             damage,
             survival_secs,
-            rp_delta,
             rank_tier,
             next_tier,
             rank_points,
@@ -658,7 +661,6 @@ impl SummaryStats {
             remaining_rp,
             legend
         );
-        self.rp_verified |= other.rp_verified;
         for conflict in &other.field_conflicts {
             if !self.field_conflicts.contains(conflict) {
                 self.field_conflicts.push(conflict.clone());
@@ -727,7 +729,13 @@ pub fn reconcile_ranked_page(stats: &mut SummaryStats, stable: bool) {
         }
         _ => true,
     };
-    stats.rp_verified = stable && arithmetic && placement_detail;
+    stats.rp_verified = stable
+        && arithmetic
+        && placement_detail
+        && !stats
+            .field_conflicts
+            .iter()
+            .any(|conflict| conflict.code == "progress_balance_mismatch");
 }
 
 pub fn player_card_image(img: &RgbImage) -> Option<RgbImage> {
@@ -1088,6 +1096,29 @@ fn strict_card_rows() {
         let s = semantic(&format!("击杀/助攻/击倒 {bad}"));
         assert_eq!((s.kills, s.assists, s.knocks), (None, None, None));
     }
+}
+
+#[test]
+fn merge_preserves_verified_delta_and_allows_trusted_correction() {
+    let mut verified = SummaryStats {
+        rp_delta: Some(80),
+        rp_verified: true,
+        ..Default::default()
+    };
+    verified.merge_from(&SummaryStats {
+        rp_delta: Some(8),
+        rp_verified: false,
+        ..Default::default()
+    });
+    assert_eq!(verified.rp_delta, Some(80));
+    assert!(verified.rp_verified);
+    verified.merge_from(&SummaryStats {
+        rp_delta: Some(90),
+        rp_verified: true,
+        ..Default::default()
+    });
+    assert_eq!(verified.rp_delta, Some(90));
+    assert!(verified.rp_verified);
 }
 
 #[test]

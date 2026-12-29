@@ -13,7 +13,15 @@ pub enum Anchor {
 
 impl Anchor {
     pub fn for_roi([x, y, width, _]: Roi) -> Self {
-        if x < 0.1 && y < 0.3 {
+        if y >= 0.45 {
+            if x < 0.34 {
+                Self::TopLeft
+            } else if x + width > 0.66 {
+                Self::TopRight
+            } else {
+                Self::Center
+            }
+        } else if x < 0.1 && y < 0.3 {
             Self::TopLeft
         } else if x + width > 0.95 && y < 0.3 {
             Self::TopRight
@@ -257,6 +265,65 @@ fn axis_mapping_and_black_bar_origins_use_the_effective_content_frame() {
         bounds_with_geometry(geometry, roi),
         Some((480, 330, 960, 540))
     );
+}
+
+#[test]
+fn bottom_columns_stay_inside_all_supported_frames() {
+    let rois = [
+        [0.36, 0.14, 0.28, 0.26],
+        [0.02, 0.50, 0.30, 0.34],
+        [0.35, 0.50, 0.30, 0.34],
+        [0.68, 0.50, 0.30, 0.34],
+    ];
+    for (width, height, mode, bars) in [
+        (
+            1920,
+            1200,
+            AspectMode::Native,
+            crate::geometry::BlackBars::default(),
+        ),
+        (
+            1728,
+            1080,
+            AspectMode::Native,
+            crate::geometry::BlackBars::default(),
+        ),
+        (
+            1440,
+            1080,
+            AspectMode::Native,
+            crate::geometry::BlackBars::default(),
+        ),
+        (
+            1920,
+            1080,
+            AspectMode::Stretch4x3,
+            crate::geometry::BlackBars::default(),
+        ),
+        (
+            2560,
+            1440,
+            AspectMode::Stretch16x10,
+            crate::geometry::BlackBars::default(),
+        ),
+        (
+            2560,
+            1440,
+            AspectMode::Native,
+            crate::geometry::BlackBars {
+                left: 320,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let geometry = FrameGeometry::new(width, height, mode).with_black_bars(bars);
+        for roi in rois {
+            assert!(
+                bounds_with_geometry(geometry, roi).is_some(),
+                "{mode:?} {width}x{height} {roi:?}"
+            );
+        }
+    }
 }
 
 #[test]

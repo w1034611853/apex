@@ -335,7 +335,7 @@ impl LiveCapture {
                     } else if t >= tail.next
                         && let Some(gpu) = frame.texture.clone()
                     {
-                        tail.next = t + 500;
+                        tail.next = t + 250;
                         let (w, h) = (frame.width, frame.height);
                         let _ = tail.frames.try_send((
                             t as i64,

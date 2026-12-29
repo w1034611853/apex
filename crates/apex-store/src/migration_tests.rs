@@ -115,6 +115,83 @@ fn v9_upgrade_adds_provenance_locks_and_lobby_history_without_data_loss() -> Res
 }
 
 #[test]
+fn v9_upgrade_preserves_legacy_rank_values_and_manual_protection() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("review.sqlite");
+    let old = legacy_db(&path, 9)?;
+    old.execute_batch(
+        "UPDATE matches SET account_name='diamond-iv' WHERE id='old';
+         UPDATE match_stats SET rank_tier='Diamond IV',rank_points=11310 WHERE match_id='old';
+         INSERT INTO matches(id,started_at,status,map_name,mode,legend,account_name)
+             VALUES('platinum',124,'complete','Olympus','ranked','Ash','platinum-i');
+         INSERT INTO match_stats(match_id,rank_tier,rank_points)
+             VALUES('platinum','Platinum I',10450);
+         INSERT INTO matches(id,started_at,status,map_name,mode,legend,account_name,edited)
+             VALUES('manual',125,'complete','Olympus','ranked','Ash','manual-account',1);
+         INSERT INTO match_stats(match_id,rank_tier,rank_points,rp_delta)
+             VALUES('manual','Diamond III',13120,80);",
+    )?;
+    let mut upgraded = Store::open(&path)?;
+    assert_eq!(schema_version(&old)?, 10);
+    for (id, tier, points) in [
+        ("old", "Diamond IV", 11310),
+        ("platinum", "Platinum I", 10450),
+        ("manual", "Diamond III", 13120),
+    ] {
+        assert_eq!(
+            upgraded
+                .list(Filter::default())?
+                .into_iter()
+                .find(|m| m.id == id)
+                .unwrap()
+                .rank_table_version,
+            "legacy_v1"
+        );
+        let stats = upgraded.stats(id)?.unwrap();
+        assert_eq!(stats.rank_tier.as_deref(), Some(tier));
+        assert_eq!(stats.rank_points, Some(points));
+    }
+    let summaries = upgraded.list_accounts()?;
+    for (account, tier, points) in [
+        ("diamond-iv", "Diamond IV", 11310),
+        ("platinum-i", "Platinum I", 10450),
+        ("manual-account", "Diamond III", 13120),
+    ] {
+        let summary = summaries
+            .iter()
+            .find(|s| s.account_name == account)
+            .unwrap();
+        assert_eq!(summary.latest_rank_tier.as_deref(), Some(tier));
+        assert_eq!(summary.latest_rank_points, Some(points));
+    }
+    upgraded.update_match_details(
+        "old",
+        &MatchDetails {
+            map_name: "World's Edge".into(),
+            legend: "Ash".into(),
+            placement: None,
+            kills: Some(4),
+            assists: None,
+            knocks: None,
+            damage: None,
+            rank_tier: None,
+            rank_points: None,
+            rp_delta: None,
+            account_name: "diamond-iv".into(),
+        },
+    )?;
+    let stats = upgraded.stats("old")?.unwrap();
+    assert_eq!(stats.rank_tier.as_deref(), Some("Diamond IV"));
+    assert_eq!(stats.rank_points, Some(11310));
+    assert_eq!(upgraded.review("manual")?.unwrap().game.rp_source, "manual");
+    assert!(!upgraded.apply_lobby_differential("manual", "Diamond III", 13170, 70)?);
+    let stats = upgraded.stats("manual")?.unwrap();
+    assert_eq!(stats.rank_points, Some(13120));
+    assert_eq!(stats.rp_delta, Some(80));
+    Ok(())
+}
+
+#[test]
 fn failed_migration_rolls_back_and_retry_keeps_first_backup() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("review.sqlite");

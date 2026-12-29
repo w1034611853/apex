@@ -71,6 +71,11 @@ export function RpTrendChart({ trend }: { trend: RpTrend }) {
 
 export function chartOption(trend: RpTrend): EChartsCoreOption {
   const values = trend.points.map((point) => point.rp);
+  const versions = [
+    ...new Set(
+      trend.points.map((point) => point.rankTableVersion ?? "current_v2"),
+    ),
+  ];
   const actualMin = Math.min(...values);
   const actualMax = Math.max(...values);
   const span = actualMax - actualMin;
@@ -105,14 +110,20 @@ export function chartOption(trend: RpTrend): EChartsCoreOption {
     return `#${point.matchNumber}\n${date}`;
   });
   const tooltipFormatter = (params: unknown) => {
-    const items = params as { dataIndex: number }[];
-    const item = Array.isArray(items) ? items[0] : items;
+    const items = params as { dataIndex: number; value?: number | null }[];
+    const item = Array.isArray(items)
+      ? (items.find((entry) => entry.value != null) ?? items[0])
+      : items;
     const point = trend.points[item?.dataIndex ?? 0];
     if (!point) return "";
     const tier =
       trend.mode === "relative"
         ? null
-        : rankForRp(point.rp, point.row?.stats?.rank_tier);
+        : rankForRp(
+            point.rp,
+            point.row?.stats?.rank_tier,
+            point.rankTableVersion,
+          );
     const total = `<div class="rp-tooltip-total">${number.format(point.rp)} RP${
       tier
         ? ` <span style="color:${tier.color}">${escapeHtml(tier.name)}</span>`
@@ -182,46 +193,46 @@ export function chartOption(trend: RpTrend): EChartsCoreOption {
       },
       splitLine: { lineStyle: { color: "#29313d", type: "dashed" } },
     },
-    series: [
-      {
-        name: "总 RP",
-        type: "line",
-        data: values,
-        showSymbol: values.length <= 40,
-        symbol: "circle",
-        symbolSize: 7,
-        lineStyle: { color: "#ff6868", width: 2.5 },
-        itemStyle: { color: "#ff8585", borderColor: "#171a22", borderWidth: 2 },
-        emphasis: { scale: 1.5, itemStyle: { color: "#fff" } },
-        areaStyle: {
-          color: {
-            type: "linear",
-            x: 0,
-            y: 0,
-            x2: 0,
-            y2: 1,
-            colorStops: [
-              { offset: 0, color: "#ff515138" },
-              { offset: 1, color: "#ff515100" },
-            ],
-          },
-        },
-        markLine: {
-          silent: true,
-          symbol: ["none", "none"],
-          lineStyle: { color: "#71809180", type: "dashed", width: 1 },
-          label: {
-            formatter: "{b} · {c} RP",
-            position: "insideEndTop",
-            color: "#98a4b5",
-            fontSize: 10,
-          },
-          data: nearbyTiers.map((tier) => ({
-            name: tier.name,
-            yAxis: tier.rp,
-          })),
+    series: versions.map((version, versionIndex) => ({
+      name: version === "legacy_v1" ? "总 RP（旧计分表）" : "总 RP",
+      type: "line" as const,
+      data: trend.points.map((point) =>
+        (point.rankTableVersion ?? "current_v2") === version ? point.rp : null,
+      ),
+      showSymbol: values.length <= 40,
+      symbol: "circle",
+      symbolSize: 7,
+      lineStyle: { color: "#ff6868", width: 2.5 },
+      itemStyle: { color: "#ff8585", borderColor: "#171a22", borderWidth: 2 },
+      emphasis: { scale: 1.5, itemStyle: { color: "#fff" } },
+      areaStyle: {
+        color: {
+          type: "linear" as const,
+          x: 0,
+          y: 0,
+          x2: 0,
+          y2: 1,
+          colorStops: [
+            { offset: 0, color: "#ff515138" },
+            { offset: 1, color: "#ff515100" },
+          ],
         },
       },
-    ],
+      markLine: {
+        silent: true,
+        symbol: ["none", "none"],
+        lineStyle: { color: "#71809180", type: "dashed" as const, width: 1 },
+        label: {
+          formatter: "{b} · {c} RP",
+          position: "insideEndTop" as const,
+          color: "#98a4b5",
+          fontSize: 10,
+        },
+        data:
+          versionIndex === 0
+            ? nearbyTiers.map((tier) => ({ name: tier.name, yAxis: tier.rp }))
+            : [],
+      },
+    })),
   };
 }
