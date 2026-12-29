@@ -1,16 +1,20 @@
 import { useEffect, useState } from "react";
 import {
   Alert,
+  Button,
+  Checkbox,
   Col,
   Form,
   Input,
   InputNumber,
   Modal,
+  Popconfirm,
   Row as GridRow,
   Typography,
   message,
 } from "antd";
 import {
+  deleteMatch,
   getMatchSnapshot,
   MatchDetails,
   Row,
@@ -31,10 +35,13 @@ export default function MatchEditModal({
   const [form] = Form.useForm<MatchDetails>();
   const [snapshot, setSnapshot] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteVideo, setDeleteVideo] = useState(true);
 
   useEffect(() => {
     let live = true;
     setSnapshot(null);
+    setDeleteVideo(true);
     if (open && match?.game.review_snapshot_path)
       getMatchSnapshot(match.game.id)
         .then((data) => {
@@ -79,16 +86,75 @@ export default function MatchEditModal({
     }
   }
 
+  async function remove() {
+    if (!match) return;
+    setDeleting(true);
+    try {
+      if (!(await deleteMatch(match.game.id, deleteVideo)))
+        throw new Error("未找到对局");
+      await onSaved(match.game.account_name);
+      message.success("对局已删除");
+      onClose();
+    } catch (error) {
+      message.error(`删除对局失败：${String(error)}`);
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   return (
     <Modal
       title="编辑 / 核对对局"
       open={open}
       onCancel={onClose}
-      onOk={() => form.submit()}
-      okText="保存并确认"
-      cancelText="取消"
-      confirmLoading={saving}
       width={900}
+      footer={
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 16,
+          }}
+        >
+          <Popconfirm
+            title="确认删除该对局？"
+            description={
+              <div>
+                <div style={{ marginBottom: 8 }}>对局数据删除后无法恢复。</div>
+                <Checkbox
+                  checked={deleteVideo}
+                  disabled={deleting}
+                  onChange={(event) => setDeleteVideo(event.target.checked)}
+                >
+                  同时删除本地录像文件
+                </Checkbox>
+              </div>
+            }
+            okText="确认删除"
+            cancelText="取消"
+            okButtonProps={{ danger: true, loading: deleting }}
+            onConfirm={remove}
+          >
+            <Button danger disabled={saving || deleting}>
+              删除该对局
+            </Button>
+          </Popconfirm>
+          <div>
+            <Button onClick={onClose} disabled={deleting}>
+              取消
+            </Button>
+            <Button
+              type="primary"
+              loading={saving}
+              disabled={deleting}
+              onClick={() => form.submit()}
+            >
+              保存并确认
+            </Button>
+          </div>
+        </div>
+      }
       destroyOnClose
     >
       {match.game.review_note && (

@@ -71,3 +71,14 @@ test("match edits and snapshots use the Tauri IPC contract", async () => {
     matchId: "match",
   });
 });
+
+test("match deletion IPC keeps the optional video flag explicit", async () => {
+  vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
+  vi.mocked(invoke).mockResolvedValue(true);
+  const { deleteMatch } = await import("./data");
+  await expect(deleteMatch("match", false)).resolves.toBe(true);
+  expect(invoke).toHaveBeenLastCalledWith("delete_match", {
+    matchId: "match",
+    deleteVideoFile: false,
+  });
+});

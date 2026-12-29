@@ -184,8 +184,13 @@ export const sample = demos.map((r) => ({
   deaths: r.combat_events.filter((e) => e.kind === "death").length,
 }));
 const deletedAccounts = new Set<string>();
+const deletedMatches = new Set<string>();
 const available = () =>
-  sample.filter((r) => !deletedAccounts.has(r.game.account_name));
+  sample.filter(
+    (r) =>
+      !deletedAccounts.has(r.game.account_name) &&
+      !deletedMatches.has(r.game.id),
+  );
 export const forAccount = <T extends { game: { account_name: string } }>(
   rows: T[],
   accountName?: string | null,
@@ -257,6 +262,14 @@ export type MatchDetails = {
   rp_delta: number | null;
   account_name: string;
 };
+
+export async function deleteMatch(matchId: string, deleteVideoFile: boolean) {
+  if (desktop)
+    return invoke<boolean>("delete_match", { matchId, deleteVideoFile });
+  const exists = available().some((row) => row.game.id === matchId);
+  if (exists) deletedMatches.add(matchId);
+  return exists;
+}
 
 export async function updateMatchDetails(
   matchId: string,

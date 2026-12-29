@@ -2,7 +2,7 @@
 //! Coordinates use the selected map pack's coordinate system.
 use rusqlite::{Connection, OptionalExtension, Result, params};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 mod hwapex;
 pub use hwapex::*;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -370,6 +370,52 @@ fn backup_before_upgrade(
         return Err("备份版本或完整性校验失败".into());
     }
     Ok(())
+}
+
+fn validate_media_path(path: &Path, extensions: &[&str]) -> Result<()> {
+    let valid_extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extensions
+                .iter()
+                .any(|allowed| extension.eq_ignore_ascii_case(allowed))
+        });
+    if !path.is_absolute()
+        || !valid_extension
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(migration_error(format!(
+            "拒绝删除不安全的媒体路径: {}",
+            path.display()
+        )));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_file() => Err(migration_error(format!(
+            "拒绝删除非普通媒体文件: {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(migration_error(format!(
+            "无法校验媒体路径 {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn remove_media_file(path: &Path, extensions: &[&str]) -> Result<()> {
+    validate_media_path(path, extensions)?;
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(migration_error(format!(
+            "删除媒体文件 {} 失败: {error}",
+            path.display()
+        ))),
+    }
 }
 
 pub struct Store(Connection, std::collections::HashMap<String, i64>);
@@ -969,12 +1015,52 @@ impl Store {
         Ok(changed as u64)
     }
 
-    pub fn delete(&self, id: &str) -> Result<bool> {
+    pub fn delete_match(&self, id: &str, delete_video_file: bool) -> Result<bool> {
+        let paths = self
+            .0
+            .query_row(
+                "SELECT video_path,review_snapshot_path FROM matches WHERE id=?",
+                [id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((video, snapshot)) = paths else {
+            return Ok(false);
+        };
+        if delete_video_file {
+            if let Some(path) = &video {
+                let path = Path::new(path);
+                validate_media_path(path, &["mp4"])?;
+                validate_media_path(&path.with_extension("bookmarks.json"), &["json"])?;
+            }
+            if let Some(path) = &snapshot {
+                validate_media_path(Path::new(path), &["jpg", "jpeg", "png"])?;
+            }
+        }
         let tx = self.0.unchecked_transaction()?;
         hwapex::cancel_pending(&tx, id)?;
         let deleted = tx.execute("DELETE FROM matches WHERE id=?", [id])? > 0;
         tx.commit()?;
+        if delete_video_file {
+            if let Some(path) = video {
+                let path = PathBuf::from(path);
+                remove_media_file(&path, &["mp4"])?;
+                remove_media_file(&path.with_extension("bookmarks.json"), &["json"])?;
+            }
+            if let Some(path) = snapshot {
+                remove_media_file(Path::new(&path), &["jpg", "jpeg", "png"])?;
+            }
+        }
         Ok(deleted)
+    }
+
+    pub fn delete(&self, id: &str) -> Result<bool> {
+        self.delete_match(id, false)
     }
 
     pub fn has_video_path(&self, path: &str) -> Result<bool> {

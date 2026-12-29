@@ -167,6 +167,13 @@ fn update_match_details(app: AppHandle, match_id: String, details: MatchDetails)
 }
 
 #[tauri::command]
+fn delete_match(app: AppHandle, match_id: String, delete_video_file: bool) -> Result<bool> {
+    run(&app, |db, _| {
+        Ok(db.delete_match(&match_id, delete_video_file)?)
+    })
+}
+
+#[tauri::command]
 fn get_match_snapshot(app: AppHandle, match_id: String) -> Result<Option<String>> {
     run(&app, |db, _| {
         let path = db
@@ -483,6 +490,7 @@ fn main() {
             get_stats_overview,
             get_match_review,
             update_match_details,
+            delete_match,
             get_match_snapshot,
             get_map_image,
             get_heatmap,

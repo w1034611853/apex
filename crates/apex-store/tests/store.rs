@@ -74,6 +74,68 @@ fn reopen_replace_rollback_delete() -> rusqlite::Result<()> {
     Ok(())
 }
 #[test]
+fn delete_match_cascades_revokes_sync_and_optionally_removes_media()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Store::open(dir.path().join("review.sqlite"))?;
+    db.upsert_hwapex_binding(&hwapex_binding("A"))?;
+    let video = dir.path().join("match.mp4");
+    let snapshot = dir.path().join("match.jpg");
+    let bookmarks = video.with_extension("bookmarks.json");
+    for path in [&video, &snapshot, &bookmarks] {
+        std::fs::write(path, b"temporary")?;
+    }
+    let mut review = sample("delete-me", "Olympus");
+    review.game.account_name = "A".into();
+    review.game.video_path = Some(video.to_string_lossy().into_owned());
+    review.game.review_snapshot_path = Some(snapshot.to_string_lossy().into_owned());
+    db.save(&review)?;
+    assert!(
+        db.next_hwapex_outbox_job("http://localhost:18080", "7", 0)?
+            .is_some()
+    );
+
+    assert!(db.delete_match("delete-me", false)?);
+    assert!(video.exists() && snapshot.exists() && bookmarks.exists());
+    assert!(db.review("delete-me")?.is_none());
+    assert!(db.stats("delete-me")?.is_none());
+    assert!(db.heatmap("Olympus")?.is_empty());
+    assert_eq!(
+        db.hwapex_outbox_summary("http://localhost:18080", "7")?
+            .pending_count,
+        0
+    );
+
+    db.save(&review)?;
+    assert!(db.delete_match("delete-me", true)?);
+    assert!(!video.exists() && !snapshot.exists() && !bookmarks.exists());
+    assert!(db.review("delete-me")?.is_none());
+    assert!(!db.delete_match("delete-me", true)?);
+
+    db.save(&review)?;
+    assert!(db.delete_match("delete-me", true)?);
+    Ok(())
+}
+
+#[test]
+fn delete_match_rejects_unsafe_media_paths_before_deleting_the_row()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("not-video.txt");
+    std::fs::write(&file, b"keep")?;
+    let mut db = Store::open(":memory:")?;
+    let mut review = sample("unsafe", "Olympus");
+    review.game.video_path = Some(file.to_string_lossy().into_owned());
+    db.save(&review)?;
+    assert!(db.delete_match("unsafe", true).is_err());
+    assert!(db.review("unsafe")?.is_some());
+    assert!(file.exists());
+    assert!(db.delete_match("unsafe", false)?);
+    assert!(file.exists());
+    Ok(())
+}
+
+#[test]
 fn ranked_stats_arrive_after_summary_save() -> rusqlite::Result<()> {
     let mut db = Store::open(":memory:")?;
     let mut review = sample("summary-first", "Storm Point");
