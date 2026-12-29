@@ -223,7 +223,7 @@ test("settings page reopens the guide on demand", async () => {
       loaded
       save={() => {}}
       configure={() => {}}
-      version="0.6.0"
+      version="0.7.0"
       checkUpdates={() => {}}
       checkingUpdates={false}
       onVersionClick={() => {}}
@@ -350,7 +350,7 @@ test("running monitor locks recording preferences on settings page", async () =>
       recorderActive
       save={save}
       configure={() => {}}
-      version="0.6.0"
+      version="0.7.0"
       checkUpdates={() => {}}
       checkingUpdates={false}
       onVersionClick={() => {}}

@@ -78,7 +78,8 @@ fn reopen_replace_rollback_delete() -> rusqlite::Result<()> {
 fn delete_match_cascades_revokes_sync_and_optionally_removes_media()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let mut db = Store::open(dir.path().join("review.sqlite"))?;
+    let database = dir.path().join("review.sqlite");
+    let mut db = Store::open(&database)?;
     db.upsert_hwapex_binding(&hwapex_binding("A"))?;
     let video = dir.path().join("match.mp4");
     let snapshot = dir.path().join("match.jpg");
@@ -90,6 +91,10 @@ fn delete_match_cascades_revokes_sync_and_optionally_removes_media()
     review.game.account_name = "A".into();
     review.game.video_path = Some(video.to_string_lossy().into_owned());
     review.game.review_snapshot_path = Some(snapshot.to_string_lossy().into_owned());
+    review.squad_members = vec![SquadMember {
+        player_name: "Teammate".into(),
+        ..Default::default()
+    }];
     db.save(&review)?;
     assert!(
         db.next_hwapex_outbox_job("http://localhost:18080", "7", 0)?
@@ -111,6 +116,14 @@ fn delete_match_cascades_revokes_sync_and_optionally_removes_media()
     assert!(db.delete_match("delete-me", true)?);
     assert!(!video.exists() && !snapshot.exists() && !bookmarks.exists());
     assert!(db.review("delete-me")?.is_none());
+    assert_eq!(
+        rusqlite::Connection::open(&database)?.query_row(
+            "SELECT COUNT(*) FROM match_squad_members WHERE match_id='delete-me'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?,
+        0
+    );
     assert!(!db.delete_match("delete-me", true)?);
 
     db.save(&review)?;

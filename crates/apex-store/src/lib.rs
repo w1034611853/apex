@@ -610,6 +610,7 @@ impl Store {
         };
         if m.capture == "live"
             && !m.edited
+            && !non_ranked_mode(mode)
             && matches!(
                 rp_source.as_str(),
                 "legend_select_badge" | "ranked_breakdown"

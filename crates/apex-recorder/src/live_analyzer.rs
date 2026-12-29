@@ -2553,6 +2553,13 @@ impl LiveMatchAnalyzer {
                         snap.named_player = true;
                     }
                     if matches!(&kind, summary_ocr::OcrScreenKind::Summary) {
+                        if let Some(mode) = boxes.iter().filter(|b| b.y < 0.22).find_map(|b| {
+                            let mode = apex_vision::game_mode::parse_game_mode(&b.text);
+                            (mode != GameMode::Unknown).then_some(mode)
+                        }) && (snap.mode == GameMode::Unknown || mode == GameMode::Ranked)
+                        {
+                            snap.mode = mode;
+                        }
                         snap.merge_squad(summary_ocr::parse_spatial_squad(&boxes, hint.as_deref()));
                     }
                     if snap.summary_player_name.is_some() || snap.player_name.is_some() {
@@ -3182,16 +3189,45 @@ fn summary_flash_150ms_drains_into_original_match() -> Result<()> {
             img: &RgbImage,
             _: apex_vision::ppocr::OcrLayout,
         ) -> std::io::Result<Vec<summary_ocr::OcrBox>> {
-            let text = (img.get_pixel(0, 0)[0] == 100)
-                .then_some("SQUAD PLACED #3 KILLS 4 ASSISTS 2 DAMAGE 1620")
-                .unwrap_or_default();
-            Ok(vec![summary_ocr::OcrBox {
+            if img.get_pixel(0, 0)[0] != 100 {
+                return Ok(Vec::new());
+            }
+            let bx = |x, y, text: &str| summary_ocr::OcrBox {
                 text: text.into(),
-                x: 0.,
-                y: 0.,
-                w: 1.,
-                h: 1.,
-            }])
+                x,
+                y,
+                w: 0.12,
+                h: 0.02,
+            };
+            let mut boxes = vec![
+                summary_ocr::OcrBox {
+                    text: "SQUAD PLACED #3 KILLS 4 ASSISTS 2 DAMAGE 1620".into(),
+                    x: 0.,
+                    y: 0.,
+                    w: 1.,
+                    h: 1.,
+                },
+                bx(0.40, 0.12, "三人组"),
+                bx(0.65, 0.12, "小队排名"),
+                bx(0.78, 0.12, "#3"),
+            ];
+            for (x, name, legend, counts, damage, time) in [
+                (0.06, "Alpha", "Wraith", "2 / 1 / 3", "340", "10:01"),
+                (0.37, "Bravo", "Horizon", "4 / 2 / 3", "1,620", "13:08"),
+                (0.68, "Charlie", "Lifeline", "1 / 2 / 1", "500", "08:02"),
+            ] {
+                boxes.extend([
+                    bx(x, 0.30, name),
+                    bx(x, 0.34, &format!("传奇：{legend}")),
+                    bx(x, 0.40, "伤害"),
+                    bx(x, 0.46, damage),
+                    bx(x, 0.55, "击杀 / 助攻 / 击倒"),
+                    bx(x, 0.60, counts),
+                    bx(x, 0.70, "生存时间"),
+                    bx(x, 0.75, time),
+                ]);
+            }
+            Ok(boxes)
         }
     }
     let engine = LiveMatchAnalyzer::spawn(10000, SummaryPage, Vec::new);
@@ -3216,7 +3252,16 @@ fn summary_flash_150ms_drains_into_original_match() -> Result<()> {
         (stats.placement, stats.kills, stats.assists, stats.damage),
         (Some(3), Some(4), Some(2), Some(1620))
     );
+    assert_eq!(review.game.mode, "pubs");
+    assert_eq!(review.squad_members.len(), 3);
     assert_eq!(Store::open(&db)?.stats("apex-10000")?, Some(stats));
+    assert_eq!(
+        Store::open(&db)?
+            .review("apex-10000")?
+            .unwrap()
+            .squad_members,
+        review.squad_members
+    );
     Ok(())
 }
 
