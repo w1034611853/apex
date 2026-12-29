@@ -11,12 +11,21 @@ pub enum AspectMode {
     Stretch16x10,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BlackBars {
+    pub top: u32,
+    pub bottom: u32,
+    pub left: u32,
+    pub right: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameGeometry {
     pub frame_width: u32,
     pub frame_height: u32,
     pub aspect_mode: AspectMode,
     pub horizontal_stretch_factor: f32,
+    pub black_bars: BlackBars,
 }
 
 impl FrameGeometry {
@@ -38,7 +47,22 @@ impl FrameGeometry {
             frame_height,
             aspect_mode,
             horizontal_stretch_factor,
+            black_bars: BlackBars::default(),
         }
+    }
+
+    pub fn content_size(&self) -> (u32, u32) {
+        (
+            self.frame_width
+                .saturating_sub(self.black_bars.left + self.black_bars.right),
+            self.frame_height
+                .saturating_sub(self.black_bars.top + self.black_bars.bottom),
+        )
+    }
+
+    pub fn with_black_bars(mut self, black_bars: BlackBars) -> Self {
+        self.black_bars = black_bars;
+        self
     }
 
     pub fn from_frame(
@@ -57,6 +81,125 @@ impl FrameGeometry {
 }
 
 pub type PixelRoi = (u32, u32, u32, u32);
+
+pub fn detect_black_bars(frame_rgb_or_luma: &[u8], width: u32, height: u32) -> Option<BlackBars> {
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    if width < 16 || height < 16 {
+        return Some(BlackBars::default());
+    }
+    let channels = if frame_rgb_or_luma.len() == pixel_count {
+        1
+    } else if frame_rgb_or_luma.len() == pixel_count.saturating_mul(3) {
+        3
+    } else {
+        return None;
+    };
+    let luma = |x: u32, y: u32| {
+        let offset = (y * width + x) as usize * channels;
+        if channels == 1 {
+            frame_rgb_or_luma[offset]
+        } else {
+            ((frame_rgb_or_luma[offset] as u32 * 77
+                + frame_rgb_or_luma[offset + 1] as u32 * 150
+                + frame_rgb_or_luma[offset + 2] as u32 * 29)
+                >> 8) as u8
+        }
+    };
+    let step_x = (width / 256).max(1);
+    let step_y = (height / 256).max(1);
+    let row_dark = |y: u32| {
+        let mut highest = 0u32;
+        let mut total = 0u64;
+        let mut count = 0u64;
+        for x in (0..width).step_by(step_x as usize) {
+            let value = luma(x, y) as u32;
+            highest = highest.max(value);
+            total += value as u64;
+            count += 1;
+        }
+        highest <= 24 && total <= count * 6
+    };
+    let column_dark = |x: u32| {
+        let mut highest = 0u32;
+        let mut total = 0u64;
+        let mut count = 0u64;
+        for y in (0..height).step_by(step_y as usize) {
+            let value = luma(x, y) as u32;
+            highest = highest.max(value);
+            total += value as u64;
+            count += 1;
+        }
+        highest <= 24 && total <= count * 6
+    };
+    if (0..height).step_by(step_y as usize).all(|y| row_dark(y)) {
+        return None;
+    }
+    let top = (0..height / 2).take_while(|&y| row_dark(y)).count() as u32;
+    let bottom = (0..height / 2)
+        .take_while(|&y| row_dark(height - 1 - y))
+        .count() as u32;
+    let left = (0..width / 2).take_while(|&x| column_dark(x)).count() as u32;
+    let right = (0..width / 2)
+        .take_while(|&x| column_dark(width - 1 - x))
+        .count() as u32;
+    Some(BlackBars {
+        top,
+        bottom,
+        left,
+        right,
+    })
+}
+
+#[derive(Default)]
+pub struct BlackBarVotes {
+    size: (u32, u32),
+    bars: BlackBars,
+    candidate: BlackBars,
+    appear: u8,
+    disappear: u8,
+}
+
+impl BlackBarVotes {
+    pub fn vote(&mut self, frame_rgb_or_luma: &[u8], width: u32, height: u32) -> BlackBars {
+        if self.size != (width, height) {
+            *self = Self {
+                size: (width, height),
+                ..Self::default()
+            };
+        }
+        let Some(observed) = detect_black_bars(frame_rgb_or_luma, width, height) else {
+            self.appear = 0;
+            self.disappear = 0;
+            return self.bars;
+        };
+        if observed == self.bars {
+            self.appear = 0;
+            self.disappear = 0;
+            return self.bars;
+        }
+        if observed == BlackBars::default() {
+            self.appear = 0;
+            self.disappear = self.disappear.saturating_add(1);
+            if self.disappear >= 3 {
+                self.bars = observed;
+                self.disappear = 0;
+            }
+        } else {
+            self.disappear = 0;
+            if self.candidate == observed {
+                self.appear = self.appear.saturating_add(1);
+            } else {
+                self.candidate = observed;
+                self.appear = 1;
+            }
+            if self.appear >= 2 {
+                self.bars = observed;
+                self.appear = 0;
+            }
+        }
+        self.bars
+    }
+}
 
 pub fn detect_horizontal_stretch(frame_rgb_or_luma: &[u8], width: u32, height: u32) -> f32 {
     let Some(pixel_count) = (width as usize).checked_mul(height as usize) else {
@@ -404,6 +547,45 @@ mod tests {
         let gray = outlined_minimap(640, 360, 48);
         let rgb: Vec<u8> = gray.into_iter().flat_map(|v| [v, v, v]).collect();
         assert_eq!(detect_horizontal_stretch(&rgb, 640, 360), 1.0);
+    }
+
+    #[test]
+    fn black_bars_require_votes_and_dark_transitions_preserve_geometry() {
+        let (width, height) = (640, 480);
+        let mut content = image::GrayImage::from_fn(width, height, |x, y| {
+            image::Luma([((x * 17 + y * 31) % 200 + 30) as u8])
+        });
+        let plain = content.clone();
+        for y in 0..40 {
+            for x in 0..width {
+                content.put_pixel(x, y, image::Luma([0]));
+                content.put_pixel(x, height - 1 - y, image::Luma([0]));
+            }
+        }
+        let bars = BlackBars {
+            top: 40,
+            bottom: 40,
+            left: 0,
+            right: 0,
+        };
+        assert_eq!(
+            detect_black_bars(content.as_raw(), width, height),
+            Some(bars)
+        );
+        let mut votes = BlackBarVotes::default();
+        assert_eq!(
+            votes.vote(content.as_raw(), width, height),
+            BlackBars::default()
+        );
+        assert_eq!(votes.vote(content.as_raw(), width, height), bars);
+        let dark = vec![0; (width * height) as usize];
+        assert_eq!(votes.vote(&dark, width, height), bars);
+        assert_eq!(votes.vote(plain.as_raw(), width, height), bars);
+        assert_eq!(votes.vote(plain.as_raw(), width, height), bars);
+        assert_eq!(
+            votes.vote(plain.as_raw(), width, height),
+            BlackBars::default()
+        );
     }
 
     #[test]

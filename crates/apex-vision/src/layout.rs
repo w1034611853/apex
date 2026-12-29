@@ -54,13 +54,20 @@ pub fn bounds(w: u32, h: u32, roi: Roi) -> Option<(u32, u32, u32, u32)> {
 }
 
 pub fn bounds_with_geometry(geometry: FrameGeometry, roi: Roi) -> Option<(u32, u32, u32, u32)> {
-    bounds_anchored(
-        geometry.frame_width,
-        geometry.frame_height,
+    let (width, height) = geometry.content_size();
+    let (x, y, w, h) = bounds_anchored(
+        width,
+        height,
         roi,
         Anchor::for_roi(roi),
         geometry.horizontal_stretch_factor,
-    )
+    )?;
+    Some((
+        x + geometry.black_bars.left,
+        y + geometry.black_bars.top,
+        w,
+        h,
+    ))
 }
 
 pub fn bounds_anchored(
@@ -230,6 +237,26 @@ fn auto_crop_restores_square_minimap_pixels() {
             (w as f32 / geometry.horizontal_stretch_factor).round() as u32
         );
     }
+}
+
+#[test]
+fn axis_mapping_and_black_bar_origins_use_the_effective_content_frame() {
+    let roi = [0.25, 0.25, 0.5, 0.5];
+    assert_eq!(bounds(1440, 1080, roi), Some((240, 270, 960, 540)));
+    assert_eq!(bounds(1920, 1200, roi), Some((427, 300, 1066, 600)));
+    assert_eq!(bounds(3440, 1440, roi), Some((1080, 360, 1280, 720)));
+    let geometry = FrameGeometry::new(1920, 1200, AspectMode::Native).with_black_bars(
+        crate::geometry::BlackBars {
+            top: 60,
+            bottom: 60,
+            left: 0,
+            right: 0,
+        },
+    );
+    assert_eq!(
+        bounds_with_geometry(geometry, roi),
+        Some((480, 330, 960, 540))
+    );
 }
 
 #[test]

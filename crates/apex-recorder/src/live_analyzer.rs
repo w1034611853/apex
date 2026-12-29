@@ -8,7 +8,7 @@ use apex_pipeline::{align, calibrated_zone, hud};
 use apex_store::{CombatEvent, Match, Review, Stats, Store};
 use apex_vision::{
     calibration::RingCalibrator,
-    geometry::{AspectMode, FrameGeometry, unstretch_gray, unstretch_roi_rgb},
+    geometry::{AspectMode, BlackBarVotes, FrameGeometry, unstretch_gray, unstretch_roi_rgb},
     hud_counter::{self, HudCounterTracker, HudDeltaEvent},
     layout::{self, Pack},
     legend, map_name, minimap, ring, spectator,
@@ -123,6 +123,15 @@ struct Snapshot {
 }
 impl Snapshot {
     fn merge_card(&mut self, mut full: SummaryStats, local: SummaryStats, shape: SummaryStats) {
+        if let (Some(card), Some(live)) = (full.damage, self.live_damage)
+            && (card - live).abs() > (live.abs() / 10).max(100)
+        {
+            full.field_conflicts.push(summary_ocr::FieldConflict {
+                field: "damage",
+                code: "damage_live_mismatch",
+                message: format!("结算伤害 {card} 与局内实时伤害 {live} 差异过大"),
+            });
+        }
         macro_rules! vote {
             ($field:ident,$live:expr,$damage:expr) => {
                 self.summary.$field = self.votes.$field.choose(
@@ -144,12 +153,14 @@ impl Snapshot {
             self.summary.rank_tier.as_deref(),
             self.summary.rank_points,
         );
-        self.summary.rp_delta = plausible_rp_delta(
-            self.summary.rp_delta,
-            self.summary.placement,
-            self.summary.kills,
-            self.summary.assists,
-        );
+        if !self.summary.rp_verified {
+            self.summary.rp_delta = plausible_rp_delta(
+                self.summary.rp_delta,
+                self.summary.placement,
+                self.summary.kills,
+                self.summary.assists,
+            );
+        }
     }
 }
 
@@ -542,29 +553,6 @@ fn plausible_rp_delta(
     })
 }
 
-#[derive(Default)]
-struct RpPlateau {
-    candidate: Option<(i64, i64, i64)>,
-    confirmed: Option<i64>,
-}
-impl RpPlateau {
-    fn update(&mut self, t: i64, value: Option<i64>) {
-        let Some(value) = value else {
-            self.candidate = None;
-            return;
-        };
-        match self.candidate {
-            Some((old, first, last)) if old == value && t > last && t - last <= 750 => {
-                self.candidate = Some((value, first, t));
-                if t - first >= 250 {
-                    self.confirmed = Some(value);
-                }
-            }
-            _ => self.candidate = Some((value, t, t)),
-        }
-    }
-}
-
 fn reference_pixel(
     img: &RgbImage,
     geometry: FrameGeometry,
@@ -572,14 +560,16 @@ fn reference_pixel(
     y: u32,
     anchor: layout::Anchor,
 ) -> Option<image::Rgb<u8>> {
-    let scale = img.height() as f32 / 1080.0;
+    let (content_width, content_height) = geometry.content_size();
+    let scale = content_height as f32 / 1080.0;
     let horizontal = scale * geometry.horizontal_stretch_factor;
     let x = match anchor {
         layout::Anchor::TopLeft => x as f32 * horizontal,
-        layout::Anchor::Center => img.width() as f32 / 2.0 + (x as f32 - 960.0) * horizontal,
-        layout::Anchor::TopRight => img.width() as f32 - (1920 - x) as f32 * horizontal,
-    };
-    img.get_pixel_checked(x.round().max(0.0) as u32, (y as f32 * scale).round() as u32)
+        layout::Anchor::Center => content_width as f32 / 2.0 + (x as f32 - 960.0) * horizontal,
+        layout::Anchor::TopRight => content_width as f32 - (1920 - x) as f32 * horizontal,
+    } + geometry.black_bars.left as f32;
+    let y = y as f32 * scale + geometry.black_bars.top as f32;
+    img.get_pixel_checked(x.round().max(0.0) as u32, y.round() as u32)
         .copied()
 }
 
@@ -704,13 +694,25 @@ fn enrich_ranked(
     );
 }
 
+struct RankedFrame {
+    at: i64,
+    image: RgbImage,
+    geometry: FrameGeometry,
+    sharpness: f32,
+}
+
 #[derive(Default)]
 pub(crate) struct RankedObserver {
-    previous: Option<(i64, SummaryStats)>,
+    active: bool,
+    verified: bool,
+    stable_since: Option<i64>,
+    last_at: Option<i64>,
+    reference: Option<[Vec<u8>; 4]>,
+    best: Option<RankedFrame>,
+    calibrator: summary_ocr::PageCalibrator,
 }
 
 impl RankedObserver {
-    // Confirm fields independently. An animated delta must not delay the tier.
     #[cfg(test)]
     pub(crate) fn observe(
         &mut self,
@@ -744,6 +746,12 @@ impl RankedObserver {
         self.observe_inner(t, img, geometry, ocr, post_match, placement, kills, assists)
     }
 
+    fn reset_stability(&mut self) {
+        self.stable_since = None;
+        self.last_at = None;
+        self.reference = None;
+    }
+
     fn observe_inner(
         &mut self,
         t: i64,
@@ -756,24 +764,98 @@ impl RankedObserver {
         assists: Option<i64>,
     ) -> Option<SummaryStats> {
         if !post_match {
-            self.previous = None;
+            self.reset_stability();
+            let was_active = self.active;
+            let cached = self.best.take();
+            self.active = false;
+            if !was_active {
+                self.verified = false;
+                return None;
+            }
+            if self.verified {
+                self.verified = false;
+                return None;
+            }
+            let cached = cached?;
+            return self.read_frame(
+                &cached.image,
+                cached.geometry,
+                ocr,
+                false,
+                true,
+                placement,
+                kills,
+                assists,
+            );
+        }
+        self.active = true;
+        let sharpness = frame_sharpness(img);
+        if self.best.as_ref().is_none_or(|best| {
+            sharpness >= best.sharpness * 0.95 || t.saturating_sub(best.at) > 1500
+        }) {
+            self.best = Some(RankedFrame {
+                at: t,
+                image: img.clone(),
+                geometry,
+                sharpness,
+            });
+        }
+        let regions = ranked_stability_regions(img, geometry)?;
+        if self
+            .last_at
+            .is_some_and(|last| t <= last || t - last > 1500)
+        {
+            self.reset_stability();
+        }
+        self.last_at = Some(t);
+        let stable = self.reference.as_ref().is_some_and(|reference| {
+            reference
+                .iter()
+                .zip(&regions)
+                .all(|(old, new)| mean_absolute_difference(old, new) <= 3.0)
+        });
+        if !stable {
+            self.reference = Some(regions);
+            self.stable_since = Some(t);
+            self.verified = false;
             return None;
         }
-        let boxes = ocr.recognize_boxes(img).ok()?;
+        if t - *self.stable_since.get_or_insert(t) < 300 {
+            return None;
+        }
+        let stats = self.read_frame(img, geometry, ocr, true, false, placement, kills, assists);
+        if stats.is_none() {
+            self.active = false;
+            self.best = None;
+        }
+        self.verified = stats.as_ref().is_some_and(|stats| stats.rp_verified);
+        stats
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_frame(
+        &mut self,
+        img: &RgbImage,
+        geometry: FrameGeometry,
+        ocr: &dyn summary_ocr::OcrBackend,
+        stable: bool,
+        fallback: bool,
+        placement: Option<i64>,
+        kills: Option<i64>,
+        assists: Option<i64>,
+    ) -> Option<SummaryStats> {
+        let mut boxes = ocr.recognize_boxes(img).ok()?;
+        summary_ocr::reference_boxes_with_geometry(&mut boxes, geometry);
+        self.calibrator.calibrate(&mut boxes, geometry);
         if summary_ocr::classify_ocr_screen(&boxes) != summary_ocr::OcrScreenKind::Ranked {
-            self.previous = None;
             return None;
         }
         let mut stats = summary_ocr::parse_spatial_summary(&boxes, None);
         if summary_ocr::ranked_progress(&boxes) {
             enrich_ranked(&mut stats, img, geometry, ocr);
-            stats.rp_delta = stats
-                .breakdown_total_rp
-                .or_else(|| rp_delta(img, geometry, ocr))
-                .or(stats.rp_delta);
+            stats.top_rp_delta = stats.top_rp_delta.or_else(|| rp_delta(img, geometry, ocr));
+            stats.rp_delta = stats.top_rp_delta.or(stats.breakdown_total_rp);
         } else if stats.rp_delta.is_none() && stats.rank_points.is_none() {
-            // A requeue banner plus a name such as "Master" is not a tier.
-            self.previous = None;
             return None;
         }
         stats.rp_delta = plausible_rp_delta(
@@ -782,20 +864,70 @@ impl RankedObserver {
             kills.or(stats.kills),
             assists.or(stats.assists),
         );
-        let (last, prior) = self.previous.replace((t, stats.clone()))?;
-        if !(250..=1500).contains(&(t - last)) {
-            return None;
+        summary_ocr::reconcile_ranked_page(&mut stats, stable);
+        if stats.rp_verified {
+            stats.rp_delta = stats.top_rp_delta;
+        } else if !fallback
+            && !stats
+                .field_conflicts
+                .iter()
+                .any(|conflict| conflict.field == "rp_delta" || conflict.field == "placement_rp")
+        {
+            stats.field_conflicts.push(summary_ocr::FieldConflict {
+                field: "rp_delta",
+                code: "incomplete_rp_proof",
+                message: "稳定帧的顶部或底部三栏读数不完整，无法完成四格算术互证".into(),
+            });
         }
-        let confirmed = SummaryStats {
-            rank_tier: stats
-                .rank_tier
-                .filter(|v| Some(v) == prior.rank_tier.as_ref()),
-            rank_points: stats.rank_points.filter(|v| Some(*v) == prior.rank_points),
-            rp_delta: stats.rp_delta.filter(|v| Some(*v) == prior.rp_delta),
-            ..Default::default()
-        };
-        (confirmed != SummaryStats::default()).then_some(confirmed)
+        if fallback && !stats.rp_verified {
+            stats.field_conflicts.push(summary_ocr::FieldConflict {
+                field: "rp_delta",
+                code: "early_exit_fallback",
+                message: "未满 300ms 稳定互证即离页，已使用最后清晰帧抢读，结果待核对".into(),
+            });
+        }
+        Some(stats)
     }
+}
+
+fn ranked_stability_regions(img: &RgbImage, geometry: FrameGeometry) -> Option<[Vec<u8>; 4]> {
+    let rois = [
+        [0.36, 0.14, 0.28, 0.26],
+        [0.02, 0.50, 0.30, 0.34],
+        [0.35, 0.50, 0.30, 0.34],
+        [0.68, 0.50, 0.30, 0.34],
+    ];
+    let gray = imageops::grayscale(img);
+    let mut regions = Vec::with_capacity(rois.len());
+    for roi in rois {
+        let (x, y, w, h) = layout::bounds_with_geometry(geometry, roi)?;
+        let region = imageops::crop_imm(&gray, x, y, w, h).to_image();
+        regions
+            .push(imageops::resize(&region, (w / 4).max(1), (h / 4).max(1), Triangle).into_raw());
+    }
+    regions.try_into().ok()
+}
+
+fn mean_absolute_difference(a: &[u8], b: &[u8]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return f32::MAX;
+    }
+    a.iter()
+        .zip(b)
+        .map(|(&a, &b)| a.abs_diff(b) as u32)
+        .sum::<u32>() as f32
+        / a.len() as f32
+}
+
+fn frame_sharpness(img: &RgbImage) -> f32 {
+    let gray = imageops::resize(&imageops::grayscale(img), 160, 90, Triangle);
+    let mut total = 0u64;
+    for y in 0..gray.height() {
+        for x in 1..gray.width() {
+            total += gray.get_pixel(x, y)[0].abs_diff(gray.get_pixel(x - 1, y)[0]) as u64;
+        }
+    }
+    total as f32 / (159 * 90) as f32
 }
 
 const TAIL_SAMPLE_INTERVAL_MS: i64 = 100;
@@ -1066,6 +1198,7 @@ impl Snapshot {
             (Some(card), Some(live)) => (card - live).abs() > (live.abs() / 10).max(100),
             _ => false,
         };
+        let field_conflicts = s.field_conflicts.clone();
         let mut review = Review {
             game: Match {
                 id: format!("apex-{start}"),
@@ -1125,16 +1258,16 @@ impl Snapshot {
             combat_events,
             ring_zones: self.rings,
         };
-        let mut notes = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
         if review.game.map_name.trim().is_empty() || review.game.map_name == "未知地图" {
-            notes.push("未识别到地图");
+            notes.push("未识别到地图".into());
         }
         if review
             .stats
             .as_ref()
             .is_none_or(|stats| stats.placement.is_none() || stats.damage.is_none())
         {
-            notes.push("缺少结算排名或伤害");
+            notes.push("缺少结算排名或伤害".into());
         }
         if review.game.mode == "Ranked"
             && review
@@ -1142,11 +1275,18 @@ impl Snapshot {
                 .as_ref()
                 .is_some_and(|stats| stats.rp_delta.is_none() && stats.rank_points.is_none())
         {
-            notes.push("排位分待核对");
+            notes.push("排位分待核对".into());
         }
-        if damage_mismatch {
-            notes.push("结算伤害与实时数据不一致");
+        if damage_mismatch
+            && !field_conflicts
+                .iter()
+                .any(|conflict| conflict.field == "damage")
+        {
+            notes.push("结算伤害与实时数据不一致".into());
         }
+        notes.extend(field_conflicts.into_iter().map(|conflict| conflict.message));
+        notes.sort();
+        notes.dedup();
         review.game.needs_review = !notes.is_empty();
         review.game.review_note = (!notes.is_empty()).then(|| notes.join("；"));
         review
@@ -1606,19 +1746,40 @@ fn hud_stretch(matcher: &apex_events::SceneMatcher, img: &RgbImage) -> Option<f3
 pub(crate) struct SessionGeometry(Arc<Mutex<Option<FrameGeometry>>>);
 impl SessionGeometry {
     pub(crate) fn get(&self, w: u32, h: u32, mode: AspectMode) -> FrameGeometry {
-        if mode == AspectMode::Auto
-            && let Some(g) = *self.0.lock().unwrap()
+        if let Some(g) = *self.0.lock().unwrap()
             && (g.frame_width, g.frame_height) == (w, h)
+            && (mode == AspectMode::Auto || g.aspect_mode == mode)
         {
             return g;
         }
         FrameGeometry::new(w, h, mode)
     }
     fn confirm(&self, w: u32, h: u32, factor: f32) {
-        *self.0.lock().unwrap() = Some(FrameGeometry {
+        let mut shared = self.0.lock().unwrap();
+        let bars = shared
+            .filter(|g| (g.frame_width, g.frame_height) == (w, h))
+            .map_or_else(
+                || apex_vision::geometry::BlackBars::default(),
+                |g| g.black_bars,
+            );
+        *shared = Some(FrameGeometry {
             horizontal_stretch_factor: factor,
-            ..FrameGeometry::new(w, h, AspectMode::Auto)
+            ..FrameGeometry::new(w, h, AspectMode::Auto).with_black_bars(bars)
         });
+    }
+    fn confirm_black_bars(
+        &self,
+        w: u32,
+        h: u32,
+        mode: AspectMode,
+        bars: apex_vision::geometry::BlackBars,
+    ) {
+        let mut shared = self.0.lock().unwrap();
+        let mut geometry = shared
+            .filter(|g| (g.frame_width, g.frame_height) == (w, h) && g.aspect_mode == mode)
+            .unwrap_or_else(|| FrameGeometry::new(w, h, mode));
+        geometry.black_bars = bars;
+        *shared = Some(geometry);
     }
 }
 
@@ -1912,7 +2073,8 @@ impl LiveMatchAnalyzer {
             let matcher = crate::session::bundled_matcher().ok();
             let mut counters = HudCounterTracker::default();
             let mut next_full = 0;
-            let mut rp = RpPlateau::default();
+            let mut ranked = RankedObserver::default();
+            let mut page_calibrator = summary_ocr::PageCalibrator::default();
             let mut was_post = false;
             let mut hint = hint.filter(|s| !s.is_empty());
             let mut identity = PlayerIdentity::default();
@@ -1932,6 +2094,23 @@ impl LiveMatchAnalyzer {
                 // Green 2026 summary tab stays visible across recap, stats and RP.
                 // These pages can each last less than the normal four-second interval.
                 let post = post || summary_tabs(&source, geometry);
+                let (placement, kills, assists) = {
+                    let snap = data.lock().unwrap();
+                    (
+                        snap.summary.placement,
+                        snap.summary.kills,
+                        snap.summary.assists,
+                    )
+                };
+                if let Some(stats) = ranked
+                    .observe_for_match(t, &source, geometry, &ocr, post, placement, kills, assists)
+                {
+                    data.lock().unwrap().merge_card(
+                        stats,
+                        SummaryStats::default(),
+                        SummaryStats::default(),
+                    );
+                }
                 // The elimination banner precedes the animated squad ribbon.
                 // Detect the three large white glyphs of 排名第 before reading digits.
                 let recap = source.height() >= 720
@@ -1960,20 +2139,6 @@ impl LiveMatchAnalyzer {
                 }
                 if post || spec || recap {
                     recover_tail(&mut counters, &ocr_tail, &data, t);
-                }
-                let reading = post.then(|| rp_delta(&source, geometry, &ocr)).flatten();
-                let (placement, kills, assists) = {
-                    let snap = data.lock().unwrap();
-                    (
-                        snap.summary.placement,
-                        snap.summary.kills,
-                        snap.summary.assists,
-                    )
-                };
-                rp.update(t, plausible_rp_delta(reading, placement, kills, assists));
-                rp.confirmed = plausible_rp_delta(rp.confirmed, placement, kills, assists);
-                if let Some(value) = rp.confirmed {
-                    data.lock().unwrap().summary.rp_delta = Some(value);
                 }
                 if !post && !spec && !recap {
                     let sample = hud_counter::read_with_geometry(&source, &ocr, geometry);
@@ -2015,7 +2180,11 @@ impl LiveMatchAnalyzer {
                         continue;
                     }
                 }
-                let boxes = ocr.recognize_boxes(img).unwrap_or_default();
+                let mut boxes = ocr.recognize_boxes(img).unwrap_or_default();
+                if geometry.horizontal_stretch_factor == 1.0 {
+                    summary_ocr::reference_boxes_with_geometry(&mut boxes, geometry);
+                }
+                page_calibrator.calibrate(&mut boxes, geometry);
                 let kind = summary_ocr::classify_ocr_screen(&boxes);
                 if matches!(kind, summary_ocr::OcrScreenKind::Summary) {
                     let name = hint
@@ -2101,8 +2270,9 @@ impl LiveMatchAnalyzer {
                     }
                     if post && summary_ocr::ranked_progress(&boxes) {
                         enrich_ranked(&mut stats, &source, geometry, &ocr);
-                        stats.rp_delta =
-                            stats.breakdown_total_rp.or(rp.confirmed).or(stats.rp_delta);
+                        stats.top_rp_delta = stats.top_rp_delta.or(stats.rp_delta);
+                        stats.rp_delta = stats.top_rp_delta.or(stats.breakdown_total_rp);
+                        summary_ocr::reconcile_ranked_page(&mut stats, false);
                     }
                     let mut snap = data.lock().unwrap();
                     if snap.summary.placement.is_some()
@@ -2159,6 +2329,7 @@ impl LiveMatchAnalyzer {
             let mut wipe = -5000;
             let matcher = crate::session::bundled_matcher().ok();
             let mut votes = StretchVotes::default();
+            let mut bar_votes = BlackBarVotes::default();
             let mut size = (0, 0);
             for (t, read, post) in rx {
                 let Ok(img) = read() else { continue };
@@ -2193,7 +2364,10 @@ impl LiveMatchAnalyzer {
                     if size != img.dimensions() {
                         size = img.dimensions();
                         votes = StretchVotes::default();
+                        bar_votes = BlackBarVotes::default();
                     }
+                    let bars = bar_votes.vote(img.as_raw(), img.width(), img.height());
+                    session.confirm_black_bars(img.width(), img.height(), aspect_mode, bars);
                     let observed = matcher
                         .as_ref()
                         .filter(|_| !post && !spec)
@@ -2307,30 +2481,6 @@ impl LiveMatchAnalyzer {
     pub fn finish(self, video: &Path, db: &Path, end: i64) -> Result<Review> {
         Ok(self.finish_with_snapshot(video, db, end, None)?.review)
     }
-}
-
-#[test]
-fn rp_requires_a_quarter_second_plateau_not_a_rolling_value() {
-    let mut rp = RpPlateau::default();
-    rp.update(0, Some(174));
-    rp.update(250, Some(196));
-    assert_eq!(rp.confirmed, None);
-    rp.update(500, Some(196));
-    assert_eq!(rp.confirmed, Some(196));
-
-    let mut rolling = RpPlateau::default();
-    for (i, value) in [65, 109, 174, 240, 326].into_iter().enumerate() {
-        rolling.update(i as i64 * 250, Some(value));
-        assert_eq!(rolling.confirmed, None);
-    }
-
-    let mut settled = RpPlateau::default();
-    settled.update(0, Some(-48));
-    settled.update(250, Some(-48));
-    assert_eq!(settled.confirmed, Some(-48));
-    settled.update(500, Some(203));
-    settled.update(750, Some(203));
-    assert_eq!(settled.confirmed, Some(203));
 }
 
 #[test]
@@ -3166,6 +3316,149 @@ fn ranked_panel_prefers_enlarged_digits_over_repeated_full_frame_errors() {
     );
 }
 
+fn ranked_observer_test_boxes() -> Vec<summary_ocr::OcrBox> {
+    let bx = |x, y, text: &str| summary_ocr::OcrBox {
+        text: text.into(),
+        x,
+        y,
+        w: 0.08,
+        h: 0.02,
+    };
+    vec![
+        bx(0.35, 0.15, "排位点数"),
+        bx(0.44, 0.20, "-55"),
+        bx(0.44, 0.23, "失去的排位点数"),
+        bx(0.44, 0.277, "310 RP"),
+        bx(0.55, 0.277, "1000 RP"),
+        bx(0.55, 0.37, "690 RP > 钻石 III"),
+        bx(0.03, 0.59, "战斗 RP 总计"),
+        bx(0.28, 0.59, "0 RP"),
+        bx(0.36, 0.59, "奖励 RP 总计"),
+        bx(0.61, 0.59, "0 RP"),
+        bx(0.70, 0.59, "定级 RP 总计"),
+        bx(0.93, 0.59, "-55 RP"),
+        bx(0.70, 0.64, "定级"),
+        bx(0.93, 0.64, "10 RP"),
+        bx(0.70, 0.69, "参赛花费"),
+        bx(0.93, 0.69, "-65 RP"),
+    ]
+}
+
+#[test]
+fn ranked_observer_waits_for_pixel_stability_then_verifies_one_frame() {
+    struct Page {
+        reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl summary_ocr::OcrBackend for Page {
+        fn read(&self, img: &GrayImage) -> std::io::Result<String> {
+            Ok(if img.height() == 34 { "-55" } else { "310 RP" }.into())
+        }
+        fn recognize_layout(
+            &self,
+            _: &RgbImage,
+            _: apex_vision::ppocr::OcrLayout,
+        ) -> std::io::Result<Vec<summary_ocr::OcrBox>> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ranked_observer_test_boxes())
+        }
+    }
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ocr = Page {
+        reads: reads.clone(),
+    };
+    let mut observer = RankedObserver::default();
+    let frame = RgbImage::new(1920, 1080);
+    assert!(observer.observe(0, &frame, &ocr).is_none());
+    assert!(
+        observer
+            .observe(
+                100,
+                &RgbImage::from_pixel(1920, 1080, image::Rgb([20; 3])),
+                &ocr
+            )
+            .is_none()
+    );
+    let settled = RgbImage::from_pixel(1920, 1080, image::Rgb([20; 3]));
+    assert!(observer.observe(200, &settled, &ocr).is_none());
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let stats = observer.observe(450, &settled, &ocr).unwrap();
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(stats.rp_verified);
+    assert_eq!(stats.rp_delta, Some(-55));
+    assert_eq!(stats.rank_tier.as_deref(), Some("钻石 IV"));
+    assert_eq!(stats.placement_score_rp, Some(10));
+    assert_eq!(stats.entry_cost_rp, Some(-65));
+}
+
+#[test]
+fn ranked_observer_early_exit_reads_the_last_cached_frame_without_verifying() {
+    struct Page {
+        reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        last_pixel: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl summary_ocr::OcrBackend for Page {
+        fn read(&self, img: &GrayImage) -> std::io::Result<String> {
+            Ok(if img.height() == 34 { "-55" } else { "310 RP" }.into())
+        }
+        fn recognize_layout(
+            &self,
+            img: &RgbImage,
+            _: apex_vision::ppocr::OcrLayout,
+        ) -> std::io::Result<Vec<summary_ocr::OcrBox>> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.last_pixel.store(
+                img.get_pixel(0, 0)[0] as usize,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            Ok(ranked_observer_test_boxes())
+        }
+    }
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let last_pixel = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ocr = Page {
+        reads: reads.clone(),
+        last_pixel: last_pixel.clone(),
+    };
+    let mut observer = RankedObserver::default();
+    assert!(
+        observer
+            .observe(0, &RgbImage::new(1920, 1080), &ocr)
+            .is_none()
+    );
+    assert!(
+        observer
+            .observe(
+                100,
+                &RgbImage::from_pixel(1920, 1080, image::Rgb([1; 3])),
+                &ocr,
+            )
+            .is_none()
+    );
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let stats = observer
+        .observe_for_match(
+            200,
+            &RgbImage::new(1920, 1080),
+            FrameGeometry::new(1920, 1080, AspectMode::Native),
+            &ocr,
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(last_pixel.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(stats.breakdown_total_rp, Some(-55));
+    assert_eq!(stats.next_tier.as_deref(), Some("钻石 III"));
+    assert!(!stats.rp_verified);
+    assert!(
+        stats
+            .field_conflicts
+            .iter()
+            .any(|conflict| conflict.code == "early_exit_fallback")
+    );
+}
+
 #[test]
 fn ranked_rois_accept_native_ultrawide_and_stretched_resolutions() {
     struct Panel;
@@ -3305,16 +3598,8 @@ fn real_nas_ranked_and_summary_frames() {
     let img = image::open(dir.join("20125519-1057.2.png"))
         .unwrap()
         .to_rgb8();
-    let mut plateau = RpPlateau::default();
-    plateau.update(
-        0,
-        rp_delta(
-            &img,
-            FrameGeometry::from_frame(img.as_raw(), img.width(), img.height(), AspectMode::Auto),
-            &ocr,
-        ),
-    );
-    assert_eq!(plateau.confirmed, None);
+    let mut observer = RankedObserver::default();
+    assert!(observer.observe(0, &img, &ocr).is_none());
 
     for file in ["20114734-478.png", "20125519-1057.3.png"] {
         let img = image::open(dir.join(file)).unwrap().to_rgb8();
