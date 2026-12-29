@@ -1,4 +1,9 @@
 use apex_recorder::clipper::{ClipRequest, ClipResult, clip, default_clip_path};
+use apex_recorder::highlight::{
+    DEFAULT_MERGE_GAP_S, DEFAULT_POST_PADDING_S, DEFAULT_PRE_PADDING_S, HighlightEvent,
+    ReelRequest, ReelResult, default_highlight_path, export_highlight_reel as export_reel,
+    plan_highlights,
+};
 use std::path::{Path, PathBuf};
 use tauri::AppHandle;
 
@@ -25,6 +30,56 @@ pub async fn export_highlight_clip(
             output_path,
         })
         .map_err(|error| format!("{error:#}"))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn highlight_request(
+    source_video: &Path,
+    recording_dir: &Path,
+    duration_sec: f64,
+    events: &[HighlightEvent],
+    pre_padding_s: Option<f64>,
+    post_padding_s: Option<f64>,
+    merge_gap_s: Option<f64>,
+) -> Result<ReelRequest> {
+    let clips = plan_highlights(
+        duration_sec,
+        events,
+        pre_padding_s.unwrap_or(DEFAULT_PRE_PADDING_S),
+        post_padding_s.unwrap_or(DEFAULT_POST_PADDING_S),
+        merge_gap_s.unwrap_or(DEFAULT_MERGE_GAP_S),
+    )
+    .map_err(|error| format!("{error:#}"))?;
+    Ok(ReelRequest {
+        source_video: source_video.to_path_buf(),
+        output_path: default_highlight_path(source_video, recording_dir),
+        clips,
+    })
+}
+
+#[tauri::command]
+pub async fn export_highlight_reel(
+    app: AppHandle,
+    source_video: PathBuf,
+    duration_sec: f64,
+    events: Vec<HighlightEvent>,
+    pre_padding_s: Option<f64>,
+    post_padding_s: Option<f64>,
+    merge_gap_s: Option<f64>,
+) -> Result<ReelResult> {
+    let request = highlight_request(
+        &source_video,
+        &output_dir(&app),
+        duration_sec,
+        &events,
+        pre_padding_s,
+        post_padding_s,
+        merge_gap_s,
+    )?;
+    tauri::async_runtime::spawn_blocking(move || {
+        export_reel(request).map_err(|error| format!("{error:#}"))
     })
     .await
     .map_err(|error| error.to_string())?
@@ -94,4 +149,90 @@ pub async fn save_share_png(
     };
     std::fs::write(file.path(), bytes).map_err(|error| error.to_string())?;
     Ok(Some(file.path().to_string_lossy().into_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(ts_s: f64) -> HighlightEvent {
+        HighlightEvent {
+            ts_s,
+            kind: "kill".into(),
+            label: Some("击杀".into()),
+        }
+    }
+
+    #[test]
+    fn highlight_command_uses_defaults_and_plans_before_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("match.mp4");
+        std::fs::write(&source, b"source").unwrap();
+        let request = highlight_request(
+            &source,
+            dir.path(),
+            120.0,
+            &[event(30.0), event(32.0)],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(request.clips.len(), 1);
+        assert_eq!(request.clips[0].event_count, 2);
+        assert_eq!(request.clips[0].start_s, 22.0);
+        assert_eq!(request.clips[0].end_s, 36.0);
+        assert_eq!(
+            request.output_path.parent().unwrap(),
+            dir.path().join("highlights")
+        );
+    }
+
+    #[test]
+    fn highlight_command_rejects_invalid_parameters_and_missing_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("match.mp4");
+        std::fs::write(&source, b"source").unwrap();
+        for (pre, post, gap) in [
+            (Some(0.0), None, None),
+            (None, Some(31.0), None),
+            (None, None, Some(-1.0)),
+        ] {
+            assert!(
+                highlight_request(&source, dir.path(), 120.0, &[event(30.0)], pre, post, gap)
+                    .is_err()
+            );
+        }
+        assert!(highlight_request(&source, dir.path(), 120.0, &[], None, None, None).is_err());
+        assert!(
+            highlight_request(&source, dir.path(), 0.0, &[event(30.0)], None, None, None).is_err()
+        );
+        assert!(
+            highlight_request(
+                &dir.path().join("missing.mp4"),
+                dir.path(),
+                120.0,
+                &[event(30.0)],
+                None,
+                None,
+                None,
+            )
+            .and_then(|request| {
+                apex_recorder::highlight::export_highlight_reel(request)
+                    .map_err(|error| error.to_string())
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn highlight_event_wire_format_rejects_unknown_fields() {
+        assert!(serde_json::from_str::<HighlightEvent>(r#"{"ts_s":1.0,"kind":"kill"}"#).is_ok());
+        assert!(
+            serde_json::from_str::<HighlightEvent>(
+                r#"{"ts_s":1.0,"kind":"kill","path":"other.mp4"}"#
+            )
+            .is_err()
+        );
+    }
 }

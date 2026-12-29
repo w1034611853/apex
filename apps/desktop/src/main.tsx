@@ -47,6 +47,7 @@ import {
   RefreshCw,
   Settings as SettingsIcon,
   Share2,
+  Clapperboard,
 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
@@ -78,6 +79,7 @@ import UpdateModal from "./UpdateModal";
 import CommunityActivationModal from "./CommunityActivationModal";
 import ShareCardModal from "./ShareCardModal";
 import HighlightClipper, { EventClipButton } from "./HighlightClipper";
+import HighlightReelModal from "./HighlightReelModal";
 import InteractiveMapViewport from "./InteractiveMapViewport";
 import {
   analyzeRound,
@@ -481,6 +483,7 @@ export function Replay({ r }: { r: Review }) {
       "teammate_2",
     ]),
     [broken, error] = useState(false);
+  const [reelOpen, setReelOpen] = useState(false);
   const video = useRef<HTMLVideoElement>(null);
   const mapDataUrl = useMapImage(r.game.map_name);
   const path = r.game.video_path;
@@ -781,7 +784,26 @@ export function Replay({ r }: { r: Review }) {
           currentMs={t}
           durationMs={duration}
         />
-        <h3>战斗事件</h3>
+        <div className="events-heading">
+          <h3>战斗事件</h3>
+          <Tooltip
+            title={
+              path
+                ? "勾选自动打点或添加自定义时间点，合并导出高光视频"
+                : "此对局没有本地录像"
+            }
+          >
+            <Button
+              className="highlight-reel-entry"
+              size="small"
+              icon={<Clapperboard size={15} />}
+              disabled={!path}
+              onClick={() => setReelOpen(true)}
+            >
+              高光一键成片
+            </Button>
+          </Tooltip>
+        </div>
         <div className="events">
           {!r.combat_events.length && <Empty />}
           {r.combat_events.map((e) => (
@@ -808,6 +830,13 @@ export function Replay({ r }: { r: Review }) {
           ))}
         </div>
       </Card>
+      <HighlightReelModal
+        open={reelOpen}
+        videoPath={path}
+        durationMs={duration}
+        events={r.combat_events}
+        onClose={() => setReelOpen(false)}
+      />
     </div>
   );
 }

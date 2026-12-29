@@ -470,6 +470,7 @@ fn main() {
             desktop::open_folder,
             get_database_location,
             clip_share::export_highlight_clip,
+            clip_share::export_highlight_reel,
             clip_share::reveal_file_in_explorer,
             clip_share::save_share_png,
             desktop::analyze_match_auto,

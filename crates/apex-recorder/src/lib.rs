@@ -2,6 +2,7 @@
 //! All input times are milliseconds from a shared monotonic capture clock.
 pub mod clipper;
 pub mod config;
+pub mod highlight;
 pub mod session;
 pub mod state;
 #[cfg(windows)]
