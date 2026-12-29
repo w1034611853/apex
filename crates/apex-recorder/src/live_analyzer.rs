@@ -1096,6 +1096,18 @@ impl Snapshot {
                 review_snapshot_path: None,
                 capture: "live".into(),
                 edited: false,
+                rp_source: if s.rank_tier.is_some()
+                    && s.rank_points.is_some()
+                    && s.rp_delta.is_some()
+                {
+                    "verified_ranked_page"
+                } else if s.rp_delta.is_some() {
+                    "ranked_breakdown"
+                } else {
+                    "unknown"
+                }
+                .into(),
+                manual_locks: String::new(),
             },
             stats: Some(Stats {
                 placement: s.placement,
@@ -2601,7 +2613,7 @@ fn live_without_media() -> Result<()> {
         fn read(&self, img: &image::GrayImage) -> std::io::Result<String> {
             Ok(match img.get_pixel(0, 0)[0] {
                 100 => "SQUAD PLACED #3 DAMAGE 1620 ASSISTS 2",
-                200 => "Diamond III +128 RP Total RP 12450",
+                200 => "Diamond III +128 RP Total RP 13110",
                 _ => "",
             }
             .into())
@@ -2668,7 +2680,7 @@ fn live_without_media() -> Result<()> {
         engine.counts().unwrap().rank_tier.as_deref(),
         Some("Diamond III")
     );
-    assert_eq!(engine.counts().unwrap().rank_points, Some(12450));
+    assert_eq!(engine.counts().unwrap().rank_points, Some(13110));
     let tmp = tempfile::tempdir()?;
     let db = tmp.path().join("review.sqlite");
     let video = tmp.path().join("does-not-exist.mp4");
@@ -2685,7 +2697,7 @@ fn live_without_media() -> Result<()> {
     let stats = review.stats.unwrap();
     assert_eq!(
         (stats.kills, stats.damage, stats.rp_delta, stats.rank_points),
-        (Some(1), Some(1620), Some(128), Some(12450))
+        (Some(1), Some(1620), Some(128), Some(13110))
     );
     Ok(())
 }
@@ -3356,7 +3368,7 @@ fn complete_settlement_does_not_need_review() {
     state.summary.damage = Some(900);
     state.live_damage = Some(900);
     state.summary.rank_tier = Some("Platinum I".into());
-    state.summary.rank_points = Some(10450);
+    state.summary.rank_points = Some(11450);
     state.summary.rp_delta = Some(128);
     let review = state.review(1000, 2000, Path::new("match.mp4"));
     assert!(!review.game.needs_review);

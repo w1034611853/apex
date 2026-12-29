@@ -8,6 +8,7 @@ import {
   rankForRp,
   rankTiers,
   saveInitialRp,
+  type LobbyRpAnchor,
 } from "./rpTrend";
 
 const number = new Intl.NumberFormat("zh-CN");
@@ -17,18 +18,28 @@ const signed = (value: number) =>
 export function RpTrendCard({
   rows,
   accountKey,
+  lobbyAnchor,
 }: {
   rows: Row[];
   accountKey: string;
+  lobbyAnchor?: LobbyRpAnchor | null;
 }) {
   const [initialRp, setInitialRp] = useState(() => loadInitialRp(accountKey));
   const [editorOpen, setEditorOpen] = useState(false);
   const [draft, setDraft] = useState<number | null>(null);
-  const trend = useMemo(() => buildRpTrend(rows, initialRp), [rows, initialRp]);
+  const trend = useMemo(
+    () => buildRpTrend(rows, initialRp, lobbyAnchor),
+    [rows, initialRp, lobbyAnchor],
+  );
   const absolute = trend.mode !== "relative";
   const initialTier = absolute ? rankForRp(trend.initialRp) : null;
   const currentTier = absolute
-    ? rankForRp(trend.currentRp, trend.points.at(-1)?.row?.stats?.rank_tier)
+    ? rankForRp(
+        trend.currentRp,
+        trend.points.at(-1)?.lobby
+          ? lobbyAnchor?.rankTier
+          : trend.points.at(-1)?.row?.stats?.rank_tier,
+      )
     : null;
 
   useEffect(() => {
@@ -84,11 +95,13 @@ export function RpTrendCard({
               </span>
             </div>
             <Typography.Text className="rp-trend-subtitle" type="secondary">
-              {trend.mode === "relative"
-                ? "暂未检测到总 RP，点击右上角可设初始段位分"
-                : trend.mode === "detected"
-                  ? "已按识别到的总 RP 校准，并结合每场排位分变化推导"
-                  : "使用手动初始分 · 已按当前账号保存"}
+              {trend.points.at(-1)?.lobby
+                ? "已接入大厅实时总 RP 锚点，并结合每场排位分变化推导"
+                : trend.mode === "relative"
+                  ? "暂未检测到总 RP，点击右上角可设初始段位分"
+                  : trend.mode === "detected"
+                    ? "已按识别到的总 RP 校准，并结合每场排位分变化推导"
+                    : "使用手动初始分 · 已按当前账号保存"}
             </Typography.Text>
           </div>
         }

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 mod hwapex;
 pub use hwapex::*;
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Match {
     pub id: String,
     pub started_at: i64,
@@ -30,6 +30,38 @@ pub struct Match {
     pub capture: String,
     #[serde(default)]
     pub edited: bool,
+    #[serde(default = "default_rp_source")]
+    pub rp_source: String,
+    #[serde(default)]
+    pub manual_locks: String,
+}
+fn default_rp_source() -> String {
+    "unknown".into()
+}
+impl Default for Match {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            started_at: 0,
+            ended_at: None,
+            map_name: String::new(),
+            mode: String::new(),
+            legend: String::new(),
+            video_path: None,
+            pack_id: None,
+            status: String::new(),
+            account_name: String::new(),
+            teammate_1_name: None,
+            teammate_2_name: None,
+            needs_review: false,
+            review_note: None,
+            review_snapshot_path: None,
+            capture: String::new(),
+            edited: false,
+            rp_source: default_rp_source(),
+            manual_locks: String::new(),
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MatchDetails {
@@ -51,7 +83,7 @@ where
 {
     Ok(String::deserialize(deserializer)?.trim().to_owned())
 }
-const MATCH_SELECT: &str = "SELECT id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, TRIM(COALESCE(account_name, '')), teammate_1_name, teammate_2_name, needs_review, review_note, review_snapshot_path, capture, edited FROM matches";
+const MATCH_SELECT: &str = "SELECT id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, TRIM(COALESCE(account_name, '')), teammate_1_name, teammate_2_name, needs_review, review_note, review_snapshot_path, capture, edited, rp_source, manual_locks FROM matches";
 fn decode_match(row: &rusqlite::Row) -> Result<Match> {
     Ok(Match {
         id: row.get(0)?,
@@ -71,6 +103,8 @@ fn decode_match(row: &rusqlite::Row) -> Result<Match> {
         review_snapshot_path: row.get(14)?,
         capture: row.get(15)?,
         edited: row.get(16)?,
+        rp_source: row.get(17)?,
+        manual_locks: row.get(18)?,
     })
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -272,6 +306,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("007.sql"),
     include_str!("008.sql"),
     include_str!("009.sql"),
+    include_str!("010.sql"),
 ];
 const CURRENT_SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -384,8 +419,8 @@ impl Store {
         tx.execute("DELETE FROM matches WHERE id=?", [&m.id])?;
         tx.execute(
             "INSERT INTO matches
-                (id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, account_name, teammate_1_name, teammate_2_name, needs_review, review_note, review_snapshot_path,capture,edited)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, account_name, teammate_1_name, teammate_2_name, needs_review, review_note, review_snapshot_path,capture,edited,rp_source,manual_locks)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 m.id,
                 m.started_at,
@@ -401,7 +436,11 @@ impl Store {
                 m.teammate_2_name,
                 m.needs_review,
                 m.review_note,
-                m.review_snapshot_path, if m.id.starts_with("demo-") {"demo"} else {&m.capture}, m.edited
+                m.review_snapshot_path,
+                if m.id.starts_with("demo-") {"demo"} else {&m.capture},
+                m.edited,
+                if m.rp_source.trim().is_empty() { "unknown" } else { m.rp_source.trim() },
+                m.manual_locks
             ],
         )?;
         {
@@ -510,6 +549,30 @@ impl Store {
         rp_delta: Option<i64>,
         account_name: Option<&str>,
     ) -> Result<bool> {
+        let source = if rank_tier.is_some() && rank_points.is_some() && rp_delta.is_some() {
+            "verified_ranked_page"
+        } else {
+            "ranked_breakdown"
+        };
+        self.update_match_ranked_stats_with_source_for_account(
+            id,
+            rank_tier,
+            rank_points,
+            rp_delta,
+            account_name,
+            source,
+        )
+    }
+
+    pub fn update_match_ranked_stats_with_source_for_account(
+        &mut self,
+        id: &str,
+        rank_tier: Option<&str>,
+        rank_points: Option<i64>,
+        rp_delta: Option<i64>,
+        account_name: Option<&str>,
+        source: &str,
+    ) -> Result<bool> {
         let tx = self.0.transaction()?;
         if is_edited(&tx, id)? {
             return Ok(false);
@@ -526,6 +589,10 @@ impl Store {
         let rank_tier = rank.rank_tier;
         let rank_points = rank.rank_points;
         let rp_delta = plausible_rp_delta(&current, rp_delta);
+        let source = rp_delta.map(|_| match source {
+            "verified_ranked_page" => "verified_ranked_page",
+            _ => "ranked_breakdown",
+        });
         let stats_changed = tx.execute(
             "UPDATE match_stats SET
                 rank_tier=COALESCE(?2,rank_tier),
@@ -535,6 +602,10 @@ impl Store {
                 OR (?3 IS NOT NULL AND rank_points IS NOT ?3)
                 OR (?4 IS NOT NULL AND rp_delta IS NOT ?4))",
             params![id, rank_tier, rank_points, rp_delta],
+        )? > 0;
+        let source_changed = tx.execute(
+            "UPDATE matches SET rp_source=?2 WHERE id=?1 AND ?2 IS NOT NULL AND rp_source IS NOT ?2",
+            params![id, source],
         )? > 0;
         let account_changed = account_name
             .map(str::trim)
@@ -546,9 +617,13 @@ impl Store {
                 )
             })
             .transpose()?
-            .unwrap_or_default()
-            > 0;
-        let changed = stats_changed || account_changed;
+            .unwrap_or_default() > 0;
+        let review_changed = if rp_delta.is_some() {
+            update_rp_review_note(&tx, id, true, false)?
+        } else {
+            false
+        };
+        let changed = stats_changed || source_changed || account_changed || review_changed;
         if changed {
             tx.execute("UPDATE matches SET mode='Ranked' WHERE id=?1", [id])?;
         }
@@ -564,7 +639,9 @@ impl Store {
         let tx = self.0.transaction()?;
         let changed = tx.execute(
             "UPDATE matches SET map_name=?2, legend=?3, account_name=?4,
-                edited=1, needs_review=0, review_note=NULL WHERE id=?1",
+                edited=1, rp_source='manual',
+                manual_locks='map_name,legend,placement,kills,assists,knocks,damage,rank_tier,rank_points,rp_delta,account_name',
+                needs_review=0, review_note=NULL WHERE id=?1",
             params![
                 id,
                 details.map_name.trim(),
@@ -650,51 +727,56 @@ impl Store {
     ) -> Result<bool> {
         let tx = self.0.transaction()?;
         let current = read_stats(&tx, id)?.unwrap_or_default();
-        if is_edited(&tx, id)?
-            || (diff == 0
-                && current.rank_tier.is_none()
-                && current.rank_points.is_none()
-                && current.rp_delta.is_none())
+        let (edited, source, locks): (bool, String, String) = tx
+            .query_row(
+                "SELECT edited,rp_source,manual_locks FROM matches WHERE id=?",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .unwrap_or_else(|| (false, "unknown".into(), String::new()));
+        if (diff == 0
+            && current.rank_tier.is_none()
+            && current.rank_points.is_none()
+            && current.rp_delta.is_none())
+            || source == "manual"
         {
             return Ok(false);
         }
         let tier = rank_tier.trim();
         let trusted = valid_lobby_rank(tier, rank_points);
-        let mismatch = current
-            .rp_delta
-            .is_some_and(|ocr_delta| (ocr_delta - diff).abs() > 5);
-        let delta = if mismatch {
-            diff
+        let protected =
+            edited || source == "verified_ranked_page" || field_locked(&locks, "rp_delta");
+        let mismatch = !protected
+            && current
+                .rp_delta
+                .is_some_and(|ocr_delta| (ocr_delta - diff).abs() > 5);
+        let delta = if protected {
+            current.rp_delta
+        } else if mismatch {
+            Some(diff)
         } else {
-            current.rp_delta.unwrap_or(diff)
+            Some(current.rp_delta.unwrap_or(diff))
         };
-        let changed = trusted && tx.execute(
-            "UPDATE match_stats SET rank_tier=?2,rank_points=?3,rp_delta=?4
-             WHERE match_id=?1 AND (rank_tier IS NOT ?2 OR rank_points IS NOT ?3 OR rp_delta IS NOT ?4)",
-            params![id, tier, rank_points, delta],
+        let next_source = if !protected && (current.rp_delta.is_none() || mismatch) {
+            "lobby_diff"
+        } else {
+            source.as_str()
+        };
+        let stats_changed = trusted
+            && tx.execute(
+                "UPDATE match_stats SET rank_tier=?2,rank_points=?3,rp_delta=COALESCE(?4,rp_delta)
+             WHERE match_id=?1 AND (rank_tier IS NOT ?2 OR rank_points IS NOT ?3
+                OR (?4 IS NOT NULL AND rp_delta IS NOT ?4))",
+                params![id, tier, rank_points, delta],
+            )? > 0;
+        let source_changed = tx.execute(
+            "UPDATE matches SET rp_source=?2 WHERE id=?1 AND rp_source IS NOT ?2",
+            params![id, next_source],
         )? > 0;
-        let prior: Option<String> = tx
-            .query_row("SELECT review_note FROM matches WHERE id=?", [id], |r| {
-                r.get(0)
-            })
-            .optional()?
-            .flatten();
-        let rp_note = "排位分待核对";
-        let mut notes: Vec<_> = prior
-            .as_deref()
-            .unwrap_or("")
-            .split('；')
-            .filter(|s| !s.is_empty() && *s != rp_note)
-            .collect();
-        if !trusted || mismatch {
-            notes.push(rp_note);
-        }
-        let note = (!notes.is_empty()).then(|| notes.join("；"));
-        let note_changed=tx.execute(
-            "UPDATE matches SET needs_review=?2,review_note=?3 WHERE id=?1 AND review_note IS NOT ?3",
-            params![id,note.is_some(),note],
-        )?>0;
-        let changed = changed || note_changed;
+        let note_changed =
+            update_rp_review_note(&tx, id, trusted && delta.is_some(), !trusted || mismatch)?;
+        let changed = stats_changed || source_changed || note_changed;
         if trusted && changed {
             tx.execute("UPDATE matches SET mode='Ranked' WHERE id=?1", [id])?;
         }
@@ -704,6 +786,83 @@ impl Store {
             self.notify_hwapex_outbox();
         }
         Ok(changed)
+    }
+
+    pub fn record_lobby_rank(
+        &mut self,
+        account_name: &str,
+        rank_tier: &str,
+        rank_points: i64,
+        observed_at: i64,
+    ) -> Result<bool> {
+        let account_name = account_name.trim();
+        let rank_tier = rank_tier.trim();
+        if !valid_lobby_rank(rank_tier, rank_points) {
+            return Ok(false);
+        }
+        let tx = self.0.transaction()?;
+        let previous = tx
+            .query_row(
+                "SELECT observed_at,rank_tier,rank_points FROM lobby_rp_history
+                 WHERE account_name=? ORDER BY observed_at DESC,id DESC LIMIT 1",
+                [account_name],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if previous
+            .as_ref()
+            .is_some_and(|(_, tier, points)| tier == rank_tier && *points == rank_points)
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO lobby_rp_history(account_name,observed_at,rank_tier,rank_points)
+             VALUES (?,?,?,?)",
+            params![account_name, observed_at, rank_tier, rank_points],
+        )?;
+        let backfilled = if previous
+            .as_ref()
+            .is_some_and(|(before_at, before_tier, _)| {
+                apex_rank::major_floor(before_tier) == apex_rank::major_floor(rank_tier)
+                    && *before_at < observed_at
+            }) {
+            backfill_unique_lobby_gap(
+                &tx,
+                account_name,
+                previous.as_ref().unwrap().0,
+                previous.as_ref().unwrap().2,
+                observed_at,
+                rank_points,
+            )?
+        } else {
+            None
+        };
+        let enqueued = match backfilled {
+            Some(id) => hwapex::enqueue_for_match(&tx, &id)?,
+            None => false,
+        };
+        tx.commit()?;
+        if enqueued {
+            self.notify_hwapex_outbox();
+        }
+        Ok(true)
+    }
+
+    pub fn latest_lobby_rank(&self, account_name: &str) -> Result<Option<(String, i64, i64)>> {
+        self.0
+            .query_row(
+                "SELECT rank_tier,rank_points,observed_at FROM lobby_rp_history
+                 WHERE account_name=? ORDER BY observed_at DESC,id DESC LIMIT 1",
+                [account_name.trim()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
     }
 
     pub fn backfill_session_account(&mut self, ids: &[String], account_name: &str) -> Result<u64> {
@@ -810,6 +969,10 @@ impl Store {
             "DELETE FROM matches WHERE TRIM(COALESCE(account_name,''))=?1",
             [account_name],
         )?;
+        tx.execute(
+            "DELETE FROM lobby_rp_history WHERE account_name=?1",
+            [account_name],
+        )?;
         tx.commit()?;
         Ok(deleted as u64)
     }
@@ -828,6 +991,10 @@ impl Store {
         hwapex::forget_account(&tx, old_name.trim())?;
         let renamed = tx.execute(
             "UPDATE matches SET account_name=?2,edited=1 WHERE TRIM(COALESCE(account_name,''))=?1",
+            params![old_name.trim(), new_name],
+        )?;
+        tx.execute(
+            "UPDATE lobby_rp_history SET account_name=?2 WHERE account_name=?1",
             params![old_name.trim(), new_name],
         )?;
         tx.commit()?;
@@ -993,6 +1160,95 @@ mod video_path_tests {
         assert!(!store.has_video_path("/videos/other.mp4")?);
         Ok(())
     }
+}
+
+fn field_locked(locks: &str, field: &str) -> bool {
+    locks.split(',').any(|locked| locked == field)
+}
+
+fn update_rp_review_note(db: &Connection, id: &str, resolved: bool, add: bool) -> Result<bool> {
+    let prior: Option<String> = db
+        .query_row("SELECT review_note FROM matches WHERE id=?", [id], |row| {
+            row.get(0)
+        })
+        .optional()?
+        .flatten();
+    let mut notes: Vec<_> = prior
+        .as_deref()
+        .unwrap_or("")
+        .split('；')
+        .filter(|note| !note.is_empty() && !(resolved && *note == "排位分待核对"))
+        .collect();
+    if add && !notes.contains(&"排位分待核对") {
+        notes.push("排位分待核对");
+    }
+    let note = (!notes.is_empty()).then(|| notes.join("；"));
+    Ok(db.execute(
+        "UPDATE matches SET needs_review=?2,review_note=?3
+         WHERE id=?1 AND (review_note IS NOT ?3 OR needs_review!=?2)",
+        params![id, note.is_some(), note],
+    )? > 0)
+}
+
+fn backfill_unique_lobby_gap(
+    db: &Connection,
+    account_name: &str,
+    before_at: i64,
+    before_points: i64,
+    after_at: i64,
+    after_points: i64,
+) -> Result<Option<String>> {
+    let rows = db
+        .prepare(
+            "SELECT m.id,s.rp_delta,m.edited,m.rp_source,m.manual_locks FROM matches m
+             LEFT JOIN match_stats s ON s.match_id=m.id
+             WHERE TRIM(COALESCE(m.account_name,''))=?1 AND LOWER(m.mode)='ranked'
+             AND m.started_at>?2 AND COALESCE(m.ended_at,m.started_at)<=?3
+             ORDER BY m.started_at,m.id",
+        )?
+        .query_map(params![account_name, before_at, after_at], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>>>()?;
+    let mut missing = None;
+    let mut known = 0;
+    for (id, delta, edited, source, locks) in rows {
+        if let Some(delta) = delta {
+            known += delta;
+        } else if edited
+            || source == "verified_ranked_page"
+            || field_locked(&locks, "rp_delta")
+            || missing.is_some()
+        {
+            return Ok(None);
+        } else {
+            missing = Some(id);
+        }
+    }
+    let Some(id) = missing else { return Ok(None) };
+    let delta = after_points - before_points - known;
+    if !(-200..=600).contains(&delta) {
+        return Ok(None);
+    }
+    let changed = db.execute(
+        "UPDATE match_stats SET rp_delta=?2 WHERE match_id=?1 AND rp_delta IS NULL",
+        params![id, delta],
+    )? > 0;
+    if !changed {
+        return Ok(None);
+    }
+    db.execute(
+        "UPDATE matches SET rp_source='lobby_diff' WHERE id=?",
+        [&id],
+    )?;
+    update_rp_review_note(db, &id, true, false)?;
+    Ok(Some(id))
 }
 
 fn is_edited(db: &Connection, id: &str) -> Result<bool> {

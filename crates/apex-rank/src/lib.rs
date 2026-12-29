@@ -8,61 +8,188 @@ pub enum Language {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Major {
     pub base: i64,
-    pub division_span: i64,
     simplified: &'static str,
     traditional: &'static str,
     english: &'static str,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Division {
+    pub tier: &'static str,
+    pub division: u8,
+    pub start_rp: i64,
+    pub span_rp: i64,
+}
+
 const MAJORS: &[Major] = &[
     Major {
         base: 0,
-        division_span: 1000,
         simplified: "菜鸟",
         traditional: "菜鳥",
         english: "Rookie",
     },
     Major {
         base: 1000,
-        division_span: 500,
         simplified: "青铜",
         traditional: "青銅",
         english: "Bronze",
     },
     Major {
         base: 3000,
-        division_span: 500,
         simplified: "白银",
         traditional: "白銀",
         english: "Silver",
     },
     Major {
-        base: 5000,
-        division_span: 750,
+        base: 5250,
         simplified: "黄金",
         traditional: "黃金",
         english: "Gold",
     },
     Major {
-        base: 8000,
-        division_span: 750,
+        base: 8250,
         simplified: "白金",
         traditional: "鉑金",
         english: "Platinum",
     },
     Major {
-        base: 11000,
-        division_span: 1000,
+        base: 11750,
         simplified: "钻石",
         traditional: "鑽石",
         english: "Diamond",
     },
     Major {
-        base: 15000,
-        division_span: 0,
+        base: 15750,
         simplified: "大师",
         traditional: "大師",
         english: "Master",
+    },
+];
+
+pub const DIVISIONS: &[Division] = &[
+    Division { tier: "Rookie", division: 4, start_rp: 0, span_rp: 250 },
+    Division { tier: "Rookie", division: 3, start_rp: 250, span_rp: 250 },
+    Division { tier: "Rookie", division: 2, start_rp: 500, span_rp: 250 },
+    Division { tier: "Rookie", division: 1, start_rp: 750, span_rp: 250 },
+    Division {
+        tier: "Bronze",
+        division: 4,
+        start_rp: 1000,
+        span_rp: 500,
+    },
+    Division {
+        tier: "Bronze",
+        division: 3,
+        start_rp: 1500,
+        span_rp: 500,
+    },
+    Division {
+        tier: "Bronze",
+        division: 2,
+        start_rp: 2000,
+        span_rp: 500,
+    },
+    Division {
+        tier: "Bronze",
+        division: 1,
+        start_rp: 2500,
+        span_rp: 500,
+    },
+    Division {
+        tier: "Silver",
+        division: 4,
+        start_rp: 3000,
+        span_rp: 500,
+    },
+    Division {
+        tier: "Silver",
+        division: 3,
+        start_rp: 3500,
+        span_rp: 500,
+    },
+    Division {
+        tier: "Silver",
+        division: 2,
+        start_rp: 4000,
+        span_rp: 500,
+    },
+    Division {
+        tier: "Silver",
+        division: 1,
+        start_rp: 4500,
+        span_rp: 750,
+    },
+    Division {
+        tier: "Gold",
+        division: 4,
+        start_rp: 5250,
+        span_rp: 750,
+    },
+    Division {
+        tier: "Gold",
+        division: 3,
+        start_rp: 6000,
+        span_rp: 750,
+    },
+    Division {
+        tier: "Gold",
+        division: 2,
+        start_rp: 6750,
+        span_rp: 750,
+    },
+    Division {
+        tier: "Gold",
+        division: 1,
+        start_rp: 7500,
+        span_rp: 750,
+    },
+    Division {
+        tier: "Platinum",
+        division: 4,
+        start_rp: 8250,
+        span_rp: 750,
+    },
+    Division {
+        tier: "Platinum",
+        division: 3,
+        start_rp: 9000,
+        span_rp: 750,
+    },
+    Division {
+        tier: "Platinum",
+        division: 2,
+        start_rp: 9750,
+        span_rp: 1000,
+    },
+    Division {
+        tier: "Platinum",
+        division: 1,
+        start_rp: 10750,
+        span_rp: 1000,
+    },
+    Division {
+        tier: "Diamond",
+        division: 4,
+        start_rp: 11750,
+        span_rp: 1000,
+    },
+    Division {
+        tier: "Diamond",
+        division: 3,
+        start_rp: 12750,
+        span_rp: 1000,
+    },
+    Division {
+        tier: "Diamond",
+        division: 2,
+        start_rp: 13750,
+        span_rp: 1000,
+    },
+    Division {
+        tier: "Diamond",
+        division: 1,
+        start_rp: 14750,
+        span_rp: 1000,
     },
 ];
 
@@ -73,10 +200,10 @@ pub fn major(tier: &str) -> Option<Major> {
             major.simplified,
             major.traditional,
             major.english,
-            if major.base == 15000 { "猎杀" } else { "" },
-            if major.base == 15000 { "獵殺" } else { "" },
-            if major.base == 15000 { "predator" } else { "" },
-            if major.base == 8000 { "铂金" } else { "" },
+            if major.base == 15750 { "猎杀" } else { "" },
+            if major.base == 15750 { "獵殺" } else { "" },
+            if major.base == 15750 { "predator" } else { "" },
+            if major.base == 8250 { "铂金" } else { "" },
         ]
         .into_iter()
         .any(|name| !name.is_empty() && normalized.contains(&name.to_ascii_lowercase()))
@@ -118,23 +245,30 @@ pub fn division(tier: &str) -> Option<u8> {
     None
 }
 
+fn definition(tier: &str) -> Option<&'static Division> {
+    let current = major(tier)?;
+    let division = division(tier)?;
+    DIVISIONS.iter().find(|item| {
+        item.division == division && major(item.tier).is_some_and(|m| m.base == current.base)
+    })
+}
+
 pub fn division_floor(tier: &str) -> Option<i64> {
-    let major = major(tier)?;
-    if major.base > 0 && major.base < 15000 {
-        Some(major.base + i64::from(4 - division(tier)?) * major.division_span)
-    } else {
-        None
-    }
+    definition(tier).map(|division| division.start_rp)
+}
+
+pub fn division_span(tier: &str) -> Option<i64> {
+    definition(tier).map(|division| division.span_rp)
 }
 
 pub fn bounds(tier: &str) -> Option<(i64, i64)> {
     let major = major(tier)?;
     match major.base {
-        0 => Some((0, 999)),
-        15000 => Some((15000, 999_999)),
+        0 if division(tier).is_none() => Some((0, 999)),
+        15750 => Some((15750, 999_999)),
         _ => {
-            let minimum = division_floor(tier)?;
-            Some((minimum, minimum + major.division_span - 1))
+            let division = definition(tier)?;
+            Some((division.start_rp, division.start_rp + division.span_rp - 1))
         }
     }
 }
@@ -143,32 +277,34 @@ pub fn contains(tier: &str, points: i64) -> bool {
     let Some(major) = major(tier) else {
         return false;
     };
-    if division(tier).is_some() || matches!(major.base, 0 | 15000) {
+    if division(tier).is_some() || matches!(major.base, 0 | 15750) {
         return bounds(tier).is_some_and(|(low, high)| (low..=high).contains(&points));
     }
-    let high = if major.base == 15000 {
-        999_999
-    } else {
-        major.base + major.division_span * 4 - 1
-    };
+    let high = MAJORS
+        .iter()
+        .find(|item| item.base > major.base)
+        .map_or(999_999, |item| item.base - 1);
     (major.base..=high).contains(&points)
 }
 
 pub fn tier_for_points(points: i64, language: Language) -> Option<String> {
-    let major = MAJORS.iter().rev().find(|major| points >= major.base)?;
-    if points > 999_999 {
+    if !(0..=999_999).contains(&points) {
         return None;
     }
+    let current = MAJORS.iter().rev().find(|major| points >= major.base)?;
     let name = match language {
-        Language::Simplified => major.simplified,
-        Language::Traditional => major.traditional,
-        Language::English => major.english,
+        Language::Simplified => current.simplified,
+        Language::Traditional => current.traditional,
+        Language::English => current.english,
     };
-    if matches!(major.base, 0 | 15000) {
+    if current.base == 15750 {
         return Some(name.into());
     }
-    let division = 4 - (points - major.base) / major.division_span;
-    let suffix = match division {
+    let division = DIVISIONS.iter().find(|division| {
+        major(division.tier).is_some_and(|m| m.base == current.base)
+            && (division.start_rp..division.start_rp + division.span_rp).contains(&points)
+    })?;
+    let suffix = match division.division {
         4 => "IV",
         3 => "III",
         2 => "II",
@@ -193,41 +329,83 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_2026_division_boundaries_match_the_game() {
-        for &(base, span, simplified, english) in &[
-            (1000, 500, "青铜", "Bronze"),
-            (3000, 500, "白银", "Silver"),
-            (5000, 750, "黄金", "Gold"),
-            (8000, 750, "白金", "Platinum"),
-            (11000, 1000, "钻石", "Diamond"),
-        ] {
-            for (index, suffix) in ["IV", "III", "II", "I"].into_iter().enumerate() {
-                let low = base + index as i64 * span;
-                for (language, name) in [
-                    (Language::Simplified, simplified),
-                    (Language::English, english),
-                ] {
-                    let tier = format!("{name} {suffix}");
-                    assert_eq!(bounds(&tier), Some((low, low + span - 1)));
-                    assert!(contains(&tier, low));
-                    assert!(contains(&tier, low + span - 1));
-                    assert!(!contains(&tier, low - 1));
-                    assert!(!contains(&tier, low + span));
-                    assert_eq!(tier_for_points(low, language).as_deref(), Some(&*tier));
-                    assert_eq!(
-                        tier_for_points(low + span - 1, language).as_deref(),
-                        Some(&*tier)
-                    );
+    fn every_division_round_trips_across_both_boundaries() {
+        let mut previous_end = None;
+        for division in DIVISIONS {
+            if let Some(end) = previous_end {
+                assert_eq!(division.start_rp, end + 1, "{}", division.tier);
+            }
+            previous_end = Some(division.start_rp + division.span_rp - 1);
+            for language in [
+                Language::Simplified,
+                Language::Traditional,
+                Language::English,
+            ] {
+                let name = match language {
+                    Language::Simplified => major(division.tier).unwrap().simplified,
+                    Language::Traditional => major(division.tier).unwrap().traditional,
+                    Language::English => major(division.tier).unwrap().english,
+                };
+                let tier = format!(
+                    "{name} {}",
+                    ["", "I", "II", "III", "IV"][division.division as usize]
+                );
+                let low = division.start_rp;
+                let high = low + division.span_rp - 1;
+                assert_eq!(bounds(&tier), Some((low, high)));
+                assert_eq!(division_floor(&tier), Some(low));
+                assert_eq!(division_span(&tier), Some(division.span_rp));
+                for points in [low - 1, low, high, high + 1] {
+                    assert_eq!(contains(&tier, points), (low..=high).contains(&points));
+                    if let Some(inferred) = tier_for_points(points, language) {
+                        assert!(contains(&inferred, points));
+                        if (low..=high).contains(&points) {
+                            assert_eq!(inferred, tier);
+                        } else {
+                            assert_ne!(inferred, tier);
+                        }
+                    }
                 }
             }
         }
-        assert_eq!(bounds("菜鸟"), Some((0, 999)));
-        assert_eq!(bounds("Master"), Some((15000, 999_999)));
+        assert_eq!(previous_end, Some(15749));
+        assert_eq!(bounds("Master"), Some((15750, 999_999)));
+        assert_eq!(
+            tier_for_points(15749, Language::English).as_deref(),
+            Some("Diamond I")
+        );
+        assert_eq!(
+            tier_for_points(15750, Language::English).as_deref(),
+            Some("Master")
+        );
+        assert_eq!(
+            tier_for_points(15751, Language::English).as_deref(),
+            Some("Master")
+        );
     }
 
     #[test]
-    fn diamond_totals_cannot_be_overridden_by_a_stale_division() {
-        for points in [11393, 11792, 11999] {
+    fn key_2026_non_uniform_boundaries_are_explicit() {
+        for (tier, low, high) in [
+            ("菜鸟", 0, 999),
+            ("Silver I", 4500, 5249),
+            ("Platinum II", 9750, 10749),
+            ("Platinum I", 10750, 11749),
+            ("Diamond IV", 11750, 12749),
+            ("Diamond III", 12750, 13749),
+            ("Master", 15750, 999_999),
+        ] {
+            assert_eq!(bounds(tier), Some((low, high)));
+            assert!(!contains(tier, low - 1));
+            assert!(contains(tier, low));
+            assert!(contains(tier, high));
+            assert!(!contains(tier, high + 1));
+        }
+    }
+
+    #[test]
+    fn totals_override_a_stale_division() {
+        for points in [11750, 12310, 12749] {
             assert_eq!(
                 tier_for_points(points, Language::Simplified).as_deref(),
                 Some("钻石 IV")
@@ -236,7 +414,7 @@ mod tests {
             assert!(contains("钻石 IV", points));
         }
         assert_eq!(
-            tier_for_points(12000, Language::Simplified).as_deref(),
+            tier_for_points(12750, Language::Simplified).as_deref(),
             Some("钻石 III")
         );
         assert_eq!(

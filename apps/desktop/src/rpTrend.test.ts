@@ -11,6 +11,7 @@ function match(startedAt: number, rpDelta: number | null, rankPoints?: number) {
   const row = structuredClone(sample[0]) as Row;
   row.game.id = `match-${startedAt}`;
   row.game.started_at = startedAt;
+  row.game.ended_at = startedAt;
   row.stats = {
     ...row.stats!,
     rp_delta: rpDelta,
@@ -45,8 +46,8 @@ describe("buildRpTrend", () => {
         match(4, 10),
       ]).points.map((p) => p.rp),
     ).toEqual([10170, 10200, 10450, 10470, 10480]);
-    expect(rankForRp(10450).name).toBe("白金 I");
-    expect(rankForRp(10450, "白金 I").name).toBe("白金 I");
+    expect(rankForRp(10450).name).toBe("白金 II");
+    expect(rankForRp(10450, "白金 II").name).toBe("白金 II");
     expect(rankForRp(14999).name).toBe("钻石 I");
     expect(rankForRp(11792, "钻石 III").name).toBe("钻石 IV");
   });
@@ -77,23 +78,45 @@ describe("buildRpTrend", () => {
     });
   });
 
-  test("maps every 2026 division boundary to Apex rank names and colors", () => {
-    for (const [base, span, name] of [
-      [1000, 500, "青铜"],
-      [3000, 500, "白银"],
-      [5000, 750, "黄金"],
-      [8000, 750, "白金"],
-      [11000, 1000, "钻石"],
-    ] as const) {
-      for (const [index, division] of ["IV", "III", "II", "I"].entries()) {
-        const low = base + index * span;
-        expect(rankForRp(low).name).toBe(`${name} ${division}`);
-        expect(rankForRp(low + span - 1).name).toBe(`${name} ${division}`);
-      }
+  test("round trips every non-uniform 2026 division boundary", async () => {
+    const { rankDivisions } = await import("./rpTrend");
+    let previousEnd = -1;
+    for (const division of rankDivisions) {
+      expect(division.rp).toBe(previousEnd + 1);
+      const name = `${division.name}${division.division ? ` ${division.division}` : ""}`;
+      const high = division.span ? division.rp + division.span - 1 : 999999;
+      expect(rankForRp(division.rp).name).toBe(name);
+      expect(rankForRp(high).name).toBe(name);
+      if (division.rp > 0)
+        expect(rankForRp(division.rp - 1).name).not.toBe(name);
+      if (high < 999999) expect(rankForRp(high + 1).name).not.toBe(name);
+      previousEnd = high;
     }
-    expect(rankForRp(11393, "钻石 III").name).toBe("钻石 IV");
-    expect(rankForRp(11792, "钻石 III").name).toBe("钻石 IV");
-    expect(rankForRp(12000).name).toBe("钻石 III");
-    expect(rankForRp(15000)).toMatchObject({ name: "大师", color: "#b58ce2" });
+    expect(previousEnd).toBe(999999);
+    expect(rankForRp(5249).name).toBe("白银 I");
+    expect(rankForRp(5250).name).toBe("黄金 IV");
+    expect(rankForRp(10749).name).toBe("白金 II");
+    expect(rankForRp(10750).name).toBe("白金 I");
+    expect(rankForRp(11749).name).toBe("白金 I");
+    expect(rankForRp(11750, "钻石 III").name).toBe("钻石 IV");
+    expect(rankForRp(12750).name).toBe("钻石 III");
+    expect(rankForRp(15749).name).toBe("钻石 I");
+    expect(rankForRp(15750)).toMatchObject({ name: "大师", color: "#b58ce2" });
+  });
+
+  test("uses a same-account live lobby total as the latest trend anchor", () => {
+    const rows = [match(1, 50, 3000), match(2, null)];
+    const trend = buildRpTrend(rows, null, {
+      accountName: "account-a",
+      rankTier: "白银 III",
+      rankPoints: 3100,
+      observedAt: 3,
+    });
+    expect(trend.points.map((point) => point.rp)).toEqual([
+      2950, 3000, 3000, 3100,
+    ]);
+    expect(trend.points.at(-1)).toMatchObject({ lobby: true, rp: 3100 });
+    expect(trend.currentRp).toBe(3100);
+    expect(trend.mode).toBe("detected");
   });
 });

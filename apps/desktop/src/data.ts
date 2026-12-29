@@ -13,6 +13,8 @@ export type Row = {
     needs_review: boolean;
     review_note: string | null;
     review_snapshot_path: string | null;
+    rp_source: string;
+    manual_locks: string;
   };
   stats:
     | ({ [K in keyof Demo["stats"]]: number | null } & {
@@ -174,6 +176,8 @@ export const sample = demos.map((r) => ({
     needs_review: false,
     review_note: null,
     review_snapshot_path: null,
+    rp_source: "unknown",
+    manual_locks: "",
   },
   track_points: r.track_points as TrackPoint[],
   deaths: r.combat_events.filter((e) => e.kind === "death").length,
@@ -267,6 +271,9 @@ export async function updateMatchDetails(
     account_name: details.account_name,
     needs_review: false,
     review_note: null,
+    rp_source: "manual",
+    manual_locks:
+      "map_name,legend,placement,kills,assists,knocks,damage,rank_tier,rank_points,rp_delta,account_name",
   });
   Object.assign(row.stats, {
     placement: details.placement,

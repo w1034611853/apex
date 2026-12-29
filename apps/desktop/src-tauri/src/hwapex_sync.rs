@@ -1346,7 +1346,7 @@ mod tests {
                 },
                 stats: Some(Stats {
                     rank_tier: Some("Diamond III".into()),
-                    rank_points: Some(12_000),
+                    rank_points: Some(13_000),
                     rp_delta: Some(86),
                     ..Default::default()
                 }),

@@ -93,6 +93,7 @@ export function chartOption(trend: RpTrend): EChartsCoreOption {
     Math.max(actualMax + padding, ...nearbyTiers.map((tier) => tier.rp + 40)),
   );
   const labels = trend.points.map((point) => {
+    if (point.lobby) return "大厅实时";
     if (!point.row) return "初始";
     const date = new Date(point.row.game.started_at).toLocaleDateString(
       "zh-CN",
@@ -118,7 +119,7 @@ export function chartOption(trend: RpTrend): EChartsCoreOption {
         : ""
     }</div>`;
     if (!point.row)
-      return `<div class="rp-tooltip-title">初始段位分</div>${total}`;
+      return `<div class="rp-tooltip-title">${point.lobby ? "大厅实时总 RP" : "初始段位分"}</div>${total}`;
     const { game, stats } = point.row;
     const delta = stats?.rp_delta;
     return [

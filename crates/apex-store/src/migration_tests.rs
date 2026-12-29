@@ -11,7 +11,8 @@ fn legacy_db(path: &Path, version: usize) -> Result<Connection> {
          INSERT INTO matches(id,started_at,status,map_name,mode,legend)
              VALUES('old',123,'complete','Olympus','ranked','Ash');
          INSERT INTO match_stats(match_id,kills) VALUES('old',4);
-         INSERT INTO ring_zones VALUES('old',1,15,21,22,400,'next',1);
+         INSERT INTO ring_zones(match_id,round,timestamp_ms,center_x,center_y,radius,kind,confidence)
+             VALUES('old',1,15,21,22,400,'next',1);
          INSERT INTO hwapex_rank_outbox(local_match_id,origin,user_id,remote_account_id,
              client_match_uuid,payload_json,payload_digest)
              VALUES('old','origin','user','remote','uuid','{}','digest');",
@@ -54,7 +55,7 @@ fn upgrades_preserve_committed_wal_rows_and_old_schema_backup() -> Result<()> {
                 > 0
         );
         let mut upgraded = Store::open(&path)?;
-        assert_eq!(schema_version(&old)?, 9);
+        assert_eq!(schema_version(&old)?, 10);
         let review = upgraded.review("old")?.unwrap();
         assert_eq!(review.game.account_name, "");
         assert_eq!(review.stats.unwrap().kills, Some(4));
@@ -85,6 +86,35 @@ fn upgrades_preserve_committed_wal_rows_and_old_schema_backup() -> Result<()> {
 }
 
 #[test]
+fn v9_upgrade_adds_provenance_locks_and_lobby_history_without_data_loss() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("review.sqlite");
+    let old = legacy_db(&path, 9)?;
+    let upgraded = Store::open(&path)?;
+    assert_eq!(schema_version(&old)?, 10);
+    let game = upgraded.list(Filter::default())?.remove(0);
+    assert_eq!(game.rp_source, "unknown");
+    assert_eq!(game.manual_locks, "");
+    assert_eq!(upgraded.stats("old")?.unwrap().kills, Some(4));
+    let columns = old
+        .prepare("PRAGMA table_info(lobby_rp_history)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(
+        columns,
+        [
+            "id",
+            "account_name",
+            "observed_at",
+            "rank_tier",
+            "rank_points"
+        ]
+    );
+    assert!(dir.path().join("review.sqlite.pre-v9.bak").is_file());
+    Ok(())
+}
+
+#[test]
 fn failed_migration_rolls_back_and_retry_keeps_first_backup() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("review.sqlite");
@@ -97,7 +127,7 @@ fn failed_migration_rolls_back_and_retry_keeps_first_backup() -> Result<()> {
     assert!(db.prepare("SELECT capture FROM matches").is_err());
     db.execute_batch("ALTER TABLE ring_zones DROP COLUMN source;")?;
     Store::open(&path)?;
-    assert_eq!(schema_version(&db)?, 9);
+    assert_eq!(schema_version(&db)?, 10);
     assert_eq!(std::fs::read(backup).unwrap(), original);
     Ok(())
 }

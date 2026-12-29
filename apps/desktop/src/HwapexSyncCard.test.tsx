@@ -18,14 +18,14 @@ const accounts: AccountSummary[] = [
     match_count: 18,
     latest_started_at: 1,
     latest_rank_tier: "Diamond III",
-    latest_rank_points: 12000,
+    latest_rank_points: 13000,
   },
   {
     account_name: "MisakaMikoto6606",
     match_count: 7,
     latest_started_at: 2,
     latest_rank_tier: "Platinum II",
-    latest_rank_points: 9200,
+    latest_rank_points: 10000,
   },
 ];
 
