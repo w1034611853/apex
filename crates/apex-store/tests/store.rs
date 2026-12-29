@@ -44,6 +44,7 @@ fn sample(id: &str, map: &str) -> Review {
             closed_at_ms: Some(40),
             ..Default::default()
         }],
+        squad_members: Vec::new(),
     }
 }
 #[test]
@@ -320,7 +321,7 @@ fn account_migration_is_safe_for_fresh_and_v3_databases() -> rusqlite::Result<()
     let raw = rusqlite::Connection::open(&fresh)?;
     assert_eq!(
         raw.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-        10
+        11
     );
     assert_eq!(
         raw.query_row(
@@ -1375,6 +1376,97 @@ fn full_rank_form_round_trip() -> rusqlite::Result<()> {
             (stats.rank_tier.as_deref(), stats.rank_points),
             (legacy.then_some(tier), legacy.then_some(points))
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn squad_members_round_trip_and_empty_legacy_reviews() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let mut review = sample("squad", "Olympus");
+    review.squad_members = vec![
+        SquadMember {
+            player_name: "Local".into(),
+            legend: Some("Wraith".into()),
+            is_local: true,
+            kills: Some(5),
+            assists: Some(2),
+            knocks: Some(3),
+            damage: Some(1800),
+            survival_time_s: Some(788),
+        },
+        SquadMember {
+            player_name: "Teammate".into(),
+            is_local: false,
+            kills: Some(1),
+            damage: Some(340),
+            ..Default::default()
+        },
+    ];
+    db.save(&review)?;
+    assert_eq!(
+        db.review("squad")?.unwrap().squad_members,
+        review.squad_members
+    );
+    assert_eq!(
+        serde_json::to_value(review).unwrap()["squad_members"][0]["survival_time_s"],
+        788
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_non_ranked_matches_never_write_or_sync_rp() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    db.upsert_hwapex_binding(&hwapex_binding("A"))?;
+    for mode in ["pubs", "mixtape", "ltm"] {
+        let mut review = gap_match(mode, "A", 200, None);
+        review.game.mode = mode.into();
+        review.game.needs_review = true;
+        review.game.review_note = Some("排位分待核对".into());
+        review.stats = Some(Stats {
+            kills: Some(2),
+            damage: Some(500),
+            rp_delta: Some(0),
+            ..Default::default()
+        });
+        db.save(&review)?;
+        assert_eq!(db.review(mode)?.unwrap().game.mode, mode);
+        assert!(
+            !db.update_match_ranked_stats(mode, Some("Platinum II"), Some(10000), Some(100))?,
+            "{mode}"
+        );
+        assert!(!db.apply_lobby_differential(mode, "Platinum II", 10000, 100)?);
+        let saved = db.review(mode)?.unwrap();
+        assert_eq!(saved.stats.unwrap().rp_delta, None);
+        assert!(!saved.game.needs_review);
+        assert_eq!(saved.game.review_note, None);
+        assert!(
+            db.next_hwapex_outbox_job("http://localhost:18080", "7", 0)?
+                .is_none()
+        );
+    }
+    let mut ranked = gap_match("ranked-account", "A", 100, Some(50));
+    ranked.stats = Some(Stats {
+        rp_delta: Some(50),
+        rank_tier: Some("Platinum II".into()),
+        rank_points: Some(10000),
+        ..Default::default()
+    });
+    db.save(&ranked)?;
+    db.save(&gap_match("ranked-gap", "A", 60, None))?;
+    let account = db
+        .list_accounts()?
+        .into_iter()
+        .find(|account| account.account_name == "A")
+        .unwrap();
+    assert_eq!(account.latest_rank_tier.as_deref(), Some("Platinum II"));
+    assert_eq!(account.latest_rank_points, Some(10000));
+    db.record_lobby_rank("A", "Platinum II", 10000, 50)?;
+    db.record_lobby_rank("A", "Platinum II", 10100, 400)?;
+    assert_eq!(db.stats("ranked-gap")?.unwrap().rp_delta, Some(50));
+    for mode in ["pubs", "mixtape", "ltm"] {
+        assert_eq!(db.stats(mode)?.unwrap().rp_delta, None);
     }
     Ok(())
 }

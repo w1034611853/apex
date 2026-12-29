@@ -37,6 +37,63 @@ pub struct Match {
     #[serde(default = "default_rank_table_version")]
     pub rank_table_version: String,
 }
+fn canonical_mode(raw: &str, ranked_evidence: bool) -> &'static str {
+    if ranked_evidence {
+        return "ranked";
+    }
+    let lower = raw.to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains("ranked") || compact.contains("排位赛") || compact.contains("排位賽")
+    {
+        "ranked"
+    } else if [
+        "pubs",
+        "trios",
+        "duos",
+        "battleroyale",
+        "三人组",
+        "三人組",
+        "双人组",
+        "雙人組",
+    ]
+    .iter()
+    .any(|name| compact.contains(name))
+    {
+        "pubs"
+    } else if [
+        "tdm",
+        "control",
+        "gunrun",
+        "mixtape",
+        "团队死斗",
+        "團隊死鬥",
+        "控制",
+        "子弹时间",
+        "子彈時間",
+        "混战",
+        "混戰",
+    ]
+    .iter()
+    .any(|name| compact.contains(name))
+    {
+        "mixtape"
+    } else if ["wildcard", "ltm", "外卡", "限时", "限時"]
+        .iter()
+        .any(|name| compact.contains(name))
+    {
+        "ltm"
+    } else {
+        "unknown"
+    }
+}
+
+fn non_ranked_mode(mode: &str) -> bool {
+    matches!(
+        mode.to_ascii_lowercase().as_str(),
+        "pubs" | "mixtape" | "ltm"
+    )
+}
+
 fn default_rank_table_version() -> String {
     "current_v2".into()
 }
@@ -114,6 +171,18 @@ fn decode_match(row: &rusqlite::Row) -> Result<Match> {
         rank_table_version: row.get(19)?,
     })
 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SquadMember {
+    pub player_name: String,
+    pub legend: Option<String>,
+    pub is_local: bool,
+    pub kills: Option<i64>,
+    pub assists: Option<i64>,
+    pub knocks: Option<i64>,
+    pub damage: Option<i64>,
+    pub survival_time_s: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Stats {
     pub placement: Option<i64>,
@@ -281,6 +350,8 @@ pub struct Review {
     pub combat_events: Vec<CombatEvent>,
     pub track_points: Vec<TrackPoint>,
     pub ring_zones: Vec<RingZone>,
+    #[serde(default)]
+    pub squad_members: Vec<SquadMember>,
 }
 #[derive(Default, Clone, Copy)]
 pub struct Filter<'a> {
@@ -314,6 +385,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("008.sql"),
     include_str!("009.sql"),
     include_str!("010.sql"),
+    include_str!("011.sql"),
 ];
 const CURRENT_SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -455,6 +527,31 @@ impl Store {
     pub fn save(&mut self, bundle: &Review) -> Result<()> {
         let tx = self.0.transaction()?;
         let m = &bundle.game;
+        let detected_mode = canonical_mode(&m.mode, false);
+        let ranked_evidence = bundle.stats.as_ref().is_some_and(|stats| {
+            stats.rank_points.is_some()
+                || stats.rank_tier.is_some()
+                || stats
+                    .rp_delta
+                    .is_some_and(|delta| delta != 0 || !non_ranked_mode(detected_mode))
+        });
+        let mode = canonical_mode(&m.mode, ranked_evidence);
+        let review_note = if non_ranked_mode(mode) {
+            m.review_note.as_deref().map(|note| {
+                note.split('；')
+                    .filter(|note| !note.is_empty() && *note != "排位分待核对")
+                    .collect::<Vec<_>>()
+                    .join("；")
+            })
+        } else {
+            m.review_note.clone()
+        };
+        let review_note = review_note.filter(|note| !note.is_empty());
+        let needs_review = if non_ranked_mode(mode) && review_note != m.review_note {
+            review_note.is_some()
+        } else {
+            m.needs_review
+        };
         let mut account_name = m.account_name.trim().to_owned();
         if account_name.is_empty() {
             account_name = tx
@@ -479,7 +576,7 @@ impl Store {
                 m.started_at,
                 m.ended_at,
                 m.map_name,
-                m.mode,
+                mode,
                 m.legend,
                 m.video_path,
                 m.pack_id,
@@ -487,12 +584,12 @@ impl Store {
                 account_name,
                 m.teammate_1_name,
                 m.teammate_2_name,
-                m.needs_review,
-                m.review_note,
+                needs_review,
+                review_note,
                 m.review_snapshot_path,
                 if m.id.starts_with("demo-") {"demo"} else {&m.capture},
                 m.edited,
-                if m.rp_source.trim().is_empty() { "unknown" } else { m.rp_source.trim() },
+                if non_ranked_mode(mode) { "unknown" } else if m.rp_source.trim().is_empty() { "unknown" } else { m.rp_source.trim() },
                 m.manual_locks,
                 m.rank_table_version
             ],
@@ -502,11 +599,17 @@ impl Store {
                 (match_id, placement, kills, assists, participations, damage, survival_secs, rp_delta, rank_tier, rank_points, knocks)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?)")?;
             for v in bundle.stats.iter().cloned().map(|stats| {
-                if m.rank_table_version == "legacy_v1" {
+                let mut stats = if m.rank_table_version == "legacy_v1" {
                     stats
                 } else {
                     stats.sanitized()
+                };
+                if non_ranked_mode(mode) {
+                    stats.rp_delta = None;
+                    stats.rank_tier = None;
+                    stats.rank_points = None;
                 }
+                stats
             }) {
                 stmt.execute(params![
                     m.id,
@@ -583,6 +686,28 @@ impl Store {
             }
         }
 
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO match_squad_members
+                (match_id,slot,player_name,legend,is_local,kills,assists,knocks,damage,survival_time_s)
+                VALUES (?,?,?,?,?,?,?,?,?,?)",
+            )?;
+            for (slot, member) in bundle.squad_members.iter().enumerate() {
+                stmt.execute(params![
+                    m.id,
+                    slot as i64,
+                    member.player_name,
+                    member.legend,
+                    member.is_local,
+                    member.kills,
+                    member.assists,
+                    member.knocks,
+                    member.damage,
+                    member.survival_time_s,
+                ])?;
+            }
+        }
+
         let enqueued = hwapex::enqueue_for_match(&tx, &m.id)?;
         tx.commit()?;
         if enqueued {
@@ -636,6 +761,15 @@ impl Store {
         review_required: bool,
     ) -> Result<bool> {
         let tx = self.0.transaction()?;
+        let mode = tx
+            .query_row("SELECT mode FROM matches WHERE id=?", [id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+            .unwrap_or_default();
+        if non_ranked_mode(&mode) {
+            return Ok(false);
+        }
         if is_edited(&tx, id)? {
             return Ok(false);
         }
@@ -755,11 +889,16 @@ impl Store {
             details.rank_tier = details.rank_tier.or_else(|| current.rank_tier.clone());
             details.rank_points = details.rank_points.or(current.rank_points);
         }
-        let legacy = tx.query_row(
-            "SELECT rank_table_version FROM matches WHERE id=?",
+        let (legacy, mode): (bool, String) = tx.query_row(
+            "SELECT rank_table_version='legacy_v1',mode FROM matches WHERE id=?",
             [id],
-            |row| row.get::<_, String>(0),
-        )? == "legacy_v1";
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if non_ranked_mode(&mode) {
+            details.rank_tier = None;
+            details.rank_points = None;
+            details.rp_delta = None;
+        }
         if !legacy
             && (details
                 .rank_points
@@ -835,14 +974,17 @@ impl Store {
     ) -> Result<bool> {
         let tx = self.0.transaction()?;
         let current = read_stats(&tx, id)?.unwrap_or_default();
-        let (edited, source, locks): (bool, String, String) = tx
+        let (edited, source, locks, mode): (bool, String, String, String) = tx
             .query_row(
-                "SELECT edited,rp_source,manual_locks FROM matches WHERE id=?",
+                "SELECT edited,rp_source,manual_locks,mode FROM matches WHERE id=?",
                 [id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?
-            .unwrap_or_else(|| (false, "unknown".into(), String::new()));
+            .unwrap_or_else(|| (false, "unknown".into(), String::new(), String::new()));
+        if non_ranked_mode(&mode) {
+            return Ok(false);
+        }
         if (diff == 0
             && current.rank_tier.is_none()
             && current.rank_points.is_none()
@@ -1105,10 +1247,12 @@ impl Store {
                     (SELECT s.rank_tier FROM matches lm
                      LEFT JOIN match_stats s ON s.match_id=lm.id
                      WHERE TRIM(COALESCE(lm.account_name,''))=TRIM(COALESCE(m.account_name,''))
+                     AND LOWER(lm.mode)='ranked'
                      ORDER BY lm.started_at DESC,lm.id DESC LIMIT 1),
                     (SELECT s.rank_points FROM matches lm
                      LEFT JOIN match_stats s ON s.match_id=lm.id
                      WHERE TRIM(COALESCE(lm.account_name,''))=TRIM(COALESCE(m.account_name,''))
+                     AND LOWER(lm.mode)='ranked'
                      ORDER BY lm.started_at DESC,lm.id DESC LIMIT 1)
                  FROM matches m GROUP BY TRIM(COALESCE(m.account_name,''))
                  ORDER BY MAX(m.started_at) DESC,TRIM(COALESCE(m.account_name,''))",
@@ -1241,6 +1385,24 @@ impl Store {
                 })
             })?
             .collect::<Result<Vec<_>>>()?;
+        let squad_members = tx
+            .prepare(
+                "SELECT player_name,legend,is_local,kills,assists,knocks,damage,survival_time_s
+                 FROM match_squad_members WHERE match_id=? ORDER BY slot",
+            )?
+            .query_map([id], |row| {
+                Ok(SquadMember {
+                    player_name: row.get(0)?,
+                    legend: row.get(1)?,
+                    is_local: row.get(2)?,
+                    kills: row.get(3)?,
+                    assists: row.get(4)?,
+                    knocks: row.get(5)?,
+                    damage: row.get(6)?,
+                    survival_time_s: row.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>>>()?;
 
         tx.commit()?;
         Ok(Some(Review {
@@ -1249,6 +1411,7 @@ impl Store {
             combat_events,
             track_points,
             ring_zones,
+            squad_members,
         }))
     }
     pub fn landing_spots_for_account(
@@ -1377,6 +1540,7 @@ fn backfill_unique_lobby_gap(
              FROM matches m
              LEFT JOIN match_stats s ON s.match_id=m.id
              WHERE TRIM(COALESCE(m.account_name,''))=?1
+             AND LOWER(m.mode) NOT IN ('pubs','mixtape','ltm')
              AND m.started_at>?2 AND m.started_at<=?3
              AND (m.ended_at IS NULL OR m.ended_at<=?3)
              ORDER BY m.started_at,m.id",

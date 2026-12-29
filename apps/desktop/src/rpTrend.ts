@@ -1,4 +1,4 @@
-import type { Row } from "./data";
+import { gameMode, type Row } from "./data";
 
 const colors = {
   rookie: "#95ac9b",
@@ -328,6 +328,7 @@ export function buildRpTrend(
   lobbyAnchor?: LobbyRpAnchor | null,
 ): RpTrend {
   const matches = rows
+    .filter((row) => gameMode(row) === "ranked")
     .map((row, index) => ({ row, index }))
     .sort(
       (a, b) =>

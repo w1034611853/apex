@@ -724,6 +724,177 @@ pub fn summary_player_name(boxes: &[OcrBox], hint: &str) -> Option<String> {
     (common_prefix >= 3 && length > 0 && best * 100 <= length * 35).then_some(best_name)
 }
 
+fn summary_columns(boxes: &[OcrBox]) -> Vec<f32> {
+    let mut anchors: Vec<_> = boxes
+        .iter()
+        .filter(|b| (0.22..=0.82).contains(&b.y) && (has(&b.key(), K) || has(&b.key(), D)))
+        .map(OcrBox::center)
+        .collect();
+    anchors.sort_by(f32::total_cmp);
+    let mut clusters: Vec<(f32, usize)> = vec![];
+    for x in anchors {
+        if let Some((c, n)) = clusters.last_mut()
+            && x - *c < 0.12
+        {
+            *c = (*c * *n as f32 + x) / (*n + 1) as f32;
+            *n += 1;
+        } else {
+            clusters.push((x, 1))
+        }
+    }
+    clusters.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let mut columns: Vec<_> = clusters.into_iter().take(3).map(|(x, _)| x).collect();
+    columns.sort_by(f32::total_cmp);
+    columns
+}
+
+fn nearest_summary_column(columns: &[f32], x: f32) -> usize {
+    columns
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - x).abs().total_cmp(&(*b - x).abs()))
+        .unwrap()
+        .0
+}
+
+fn parse_summary_column(boxes: &[OcrBox], columns: &[f32], chosen: usize) -> SummaryStats {
+    let mut stats = SummaryStats::default();
+    let card = || {
+        boxes
+            .iter()
+            .filter(|b| b.y >= 0.22 && nearest_summary_column(columns, b.center()) == chosen)
+    };
+    for b in card() {
+        let key = b.key();
+        let s = semantic(&b.text);
+        if b.y + b.h / 2. <= 0.75 {
+            stats.legend = stats.legend.or(s.legend);
+        }
+        if has(&key, K) {
+            let triple = nearby(b, card(), super::card_counts);
+            stats.kills = s.kills.or(triple.map(|v| v[0])).or(stats.kills);
+            stats.assists = s.assists.or(triple.map(|v| v[1])).or(stats.assists);
+            if key.contains("PARTICIPATIONS") {
+                stats.participations = s.participations.or(triple.map(|v| v[2]))
+            } else {
+                stats.knocks = s.knocks.or(triple.map(|v| v[2]))
+            }
+        }
+        if has(&key, D) {
+            stats.damage = s
+                .damage
+                .or_else(|| {
+                    nearby(
+                        b,
+                        card().filter(|v| {
+                            (v.x - b.x).abs() < 0.045 && (-0.01..0.08).contains(&(v.y - b.y))
+                        }),
+                        super::card_damage,
+                    )
+                })
+                .or(stats.damage)
+        }
+        if has(
+            &key,
+            &["生存时间", "生存時間", "存活时间", "存活時間", "SURVIVED"],
+        ) {
+            stats.survival_secs = s
+                .survival_secs
+                .or_else(|| nearby(b, card(), |v| super::parse_value("survival_time", v)))
+                .or(stats.survival_secs)
+        }
+    }
+    stats
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct SummarySquadMember {
+    pub player_name: String,
+    pub legend: Option<String>,
+    pub is_local: bool,
+    pub kills: Option<i64>,
+    pub assists: Option<i64>,
+    pub knocks: Option<i64>,
+    pub damage: Option<i64>,
+    pub survival_time_s: Option<i64>,
+}
+
+pub fn parse_spatial_squad(
+    boxes: &[OcrBox],
+    local_player_hint: Option<&str>,
+) -> Vec<SummarySquadMember> {
+    let joined = rejoin_split_words(boxes);
+    let boxes = joined.as_slice();
+    if classify_ocr_screen(boxes) != OcrScreenKind::Summary {
+        return Vec::new();
+    }
+    let columns = summary_columns(boxes);
+    if columns.is_empty() {
+        return Vec::new();
+    }
+    let local = local_player_hint
+        .and_then(|hint| player_column(boxes, hint))
+        .map(|x| nearest_summary_column(&columns, x))
+        .unwrap_or_else(|| {
+            if columns.len() == 3 {
+                1
+            } else {
+                nearest_summary_column(&columns, 0.5)
+            }
+        });
+    columns
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &x)| {
+            let name = boxes
+                .iter()
+                .filter(|b| {
+                    (0.22..0.36).contains(&b.y)
+                        && nearest_summary_column(&columns, b.center()) == index
+                        && !has(&b.key(), K)
+                        && !has(&b.key(), D)
+                        && !has(&b.key(), PLACE)
+                        && semantic(&b.text).legend.is_none()
+                        && !has(&b.key(), &["生存时间", "生存時間", "TIMESURVIVED"])
+                })
+                .min_by(|a, b| (a.center() - x).abs().total_cmp(&(b.center() - x).abs()))?;
+            let player_name = name
+                .text
+                .trim()
+                .rsplit_once(']')
+                .map_or_else(|| name.text.trim(), |(_, name)| name)
+                .split_whitespace()
+                .collect::<String>();
+            if player_name.is_empty() {
+                return None;
+            }
+            let stats = parse_summary_column(boxes, &columns, index);
+            if [
+                stats.kills,
+                stats.assists,
+                stats.knocks,
+                stats.damage,
+                stats.survival_secs,
+            ]
+            .into_iter()
+            .all(|value| value.is_none())
+            {
+                return None;
+            }
+            Some(SummarySquadMember {
+                player_name,
+                legend: stats.legend,
+                is_local: index == local,
+                kills: stats.kills,
+                assists: stats.assists,
+                knocks: stats.knocks.or(stats.participations),
+                damage: stats.damage,
+                survival_time_s: stats.survival_secs,
+            })
+        })
+        .collect()
+}
+
 pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) -> SummaryStats {
     let joined = rejoin_split_words(boxes);
     let boxes = joined.as_slice();
@@ -884,86 +1055,16 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
         super::reconcile_ranked_page(&mut stats, false);
         return stats;
     }
-    let mut anchors: Vec<_> = boxes
-        .iter()
-        .filter(|b| (0.22..=0.82).contains(&b.y) && (has(&b.key(), K) || has(&b.key(), D)))
-        .map(OcrBox::center)
-        .collect();
-    anchors.sort_by(f32::total_cmp);
-    let mut clusters: Vec<(f32, usize)> = vec![];
-    for x in anchors {
-        if let Some((c, n)) = clusters.last_mut()
-            && x - *c < 0.12
-        {
-            *c = (*c * *n as f32 + x) / (*n + 1) as f32;
-            *n += 1;
-        } else {
-            clusters.push((x, 1))
-        }
-    }
-    clusters.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-    let mut columns: Vec<_> = clusters.into_iter().take(3).map(|(x, _)| x).collect();
-    columns.sort_by(f32::total_cmp);
+    let columns = summary_columns(boxes);
     if columns.is_empty() {
         return stats;
     }
-    let nearest = |x: f32| {
-        columns
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| (*a - x).abs().total_cmp(&(*b - x).abs()))
-            .unwrap()
-            .0
-    };
+    let nearest = |x: f32| nearest_summary_column(&columns, x);
     let chosen = local_player_hint
         .and_then(|hint| player_column(boxes, hint))
         .map(nearest)
         .unwrap_or_else(|| if columns.len() == 3 { 1 } else { nearest(0.5) });
-    let card = || {
-        boxes
-            .iter()
-            .filter(|b| b.y >= 0.22 && nearest(b.center()) == chosen)
-    };
-    for b in card() {
-        let key = b.key();
-        let s = semantic(&b.text);
-        if b.y + b.h / 2. <= 0.75 {
-            stats.legend = stats.legend.or(s.legend);
-        }
-        if has(&key, K) {
-            let triple = nearby(b, card(), super::card_counts);
-            stats.kills = s.kills.or(triple.map(|v| v[0])).or(stats.kills);
-            stats.assists = s.assists.or(triple.map(|v| v[1])).or(stats.assists);
-            if key.contains("PARTICIPATIONS") {
-                stats.participations = s.participations.or(triple.map(|v| v[2]))
-            } else {
-                stats.knocks = s.knocks.or(triple.map(|v| v[2]))
-            }
-        }
-        if has(&key, D) {
-            stats.damage = s
-                .damage
-                .or_else(|| {
-                    nearby(
-                        b,
-                        card().filter(|v| {
-                            (v.x - b.x).abs() < 0.045 && (-0.01..0.08).contains(&(v.y - b.y))
-                        }),
-                        super::card_damage,
-                    )
-                })
-                .or(stats.damage)
-        }
-        if has(
-            &key,
-            &["生存时间", "生存時間", "存活时间", "存活時間", "SURVIVED"],
-        ) {
-            stats.survival_secs = s
-                .survival_secs
-                .or_else(|| nearby(b, card(), |v| super::parse_value("survival_time", v)))
-                .or(stats.survival_secs)
-        }
-    }
+    stats.merge_from(&parse_summary_column(boxes, &columns, chosen));
     stats
 }
 #[test]
@@ -1669,4 +1770,65 @@ fn unequal_progress_boundaries() {
             "{stats:?}"
         );
     }
+}
+
+#[test]
+fn summary_squad_reads_all_visible_cards_without_changing_local_stats() {
+    let bx = |x, y, text: &str| OcrBox {
+        x,
+        y,
+        text: text.into(),
+        w: 0.12,
+        h: 0.02,
+    };
+    let mut boxes = vec![bx(0.65, 0.12, "小队排名"), bx(0.78, 0.12, "#4")];
+    for (x, name, legend, counts, damage, time) in [
+        (0.06, "Alpha", "Wraith", "2 / 1 / 3", "340", "10:01"),
+        (0.37, "Bravo", "Horizon", "5 / 4 / 6", "1,800", "13:08"),
+        (0.68, "Charlie", "Lifeline", "1 / 2 / 1", "500", "08:02"),
+    ] {
+        boxes.extend([
+            bx(x, 0.30, name),
+            bx(x, 0.34, &format!("传奇：{legend}")),
+            bx(x, 0.40, "伤害"),
+            bx(x, 0.46, damage),
+            bx(x, 0.55, "击杀 / 助攻 / 击倒"),
+            bx(x, 0.60, counts),
+            bx(x, 0.70, "生存时间"),
+            bx(x, 0.75, time),
+        ]);
+    }
+    let local = parse_spatial_summary(&boxes, Some("Bravo"));
+    assert_eq!(
+        (
+            local.kills,
+            local.assists,
+            local.knocks,
+            local.damage,
+            local.survival_secs
+        ),
+        (Some(5), Some(4), Some(6), Some(1800), Some(788))
+    );
+    let squad = parse_spatial_squad(&boxes, Some("Bravo"));
+    assert_eq!(squad.len(), 3);
+    assert_eq!(squad.iter().filter(|member| member.is_local).count(), 1);
+    assert_eq!(squad[0].player_name, "Alpha");
+    assert_eq!(
+        (squad[0].damage, squad[0].survival_time_s),
+        (Some(340), Some(601))
+    );
+    assert_eq!(squad[1].legend.as_deref(), Some("Horizon"));
+    assert_eq!(
+        (squad[1].kills, squad[1].assists, squad[1].knocks),
+        (Some(5), Some(4), Some(6))
+    );
+    assert_eq!(squad[2].player_name, "Charlie");
+
+    boxes.retain(|b| b.x < 0.60 || b.y < 0.22);
+    let duo = parse_spatial_squad(&boxes, Some("Bravo"));
+    assert_eq!(duo.len(), 2);
+    assert!(duo.iter().all(|member| member.player_name != "Charlie"));
+
+    let name_only = [bx(0.37, 0.30, "Bravo"), bx(0.37, 0.40, "伤害")];
+    assert!(parse_spatial_squad(&name_only, Some("Bravo")).is_empty());
 }

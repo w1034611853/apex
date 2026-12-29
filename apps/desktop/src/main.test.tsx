@@ -161,3 +161,50 @@ test("replay renders detected R1-R6 controls and timeline analysis", () => {
     expect(markup).toContain(text);
   }
 });
+
+test("overview labels modes and replay conditionally renders squad cards", () => {
+  const ranked = structuredClone(sample[0]) as Review;
+  const empty = renderToStaticMarkup(<Replay r={ranked} />);
+  expect(empty).not.toContain("本局小队战绩");
+
+  ranked.squad_members = [
+    {
+      player_name: "Local",
+      legend: "Wraith",
+      is_local: true,
+      kills: 5,
+      assists: 2,
+      knocks: 3,
+      damage: 1800,
+      survival_time_s: 788,
+    },
+    {
+      player_name: "Teammate",
+      legend: "Horizon",
+      is_local: false,
+      kills: 2,
+      assists: 4,
+      knocks: 1,
+      damage: 900,
+      survival_time_s: 788,
+    },
+  ];
+  const squad = renderToStaticMarkup(<Replay r={ranked} />);
+  expect(squad).toContain("本局小队战绩");
+  expect(squad).toContain("Local");
+  expect(squad).toContain("Teammate");
+  expect(squad).toContain("本人");
+  expect(squad).toContain("1,800");
+
+  const pubs = structuredClone(sample[0]) as Row;
+  pubs.game.mode = "pubs";
+  pubs.stats = { ...pubs.stats!, rank_tier: null, rank_points: null, rp_delta: 0 };
+  const rankedRow = structuredClone(sample[0]) as Row;
+  const overview = renderToStaticMarkup(
+    <Overview rows={[rankedRow, pubs]} open={() => {}} edit={() => {}} />,
+  );
+  expect(overview).toContain("全部模式");
+  expect(overview).toContain("普通匹配");
+  expect(overview).toContain("混战/娱乐");
+  expect(overview).toContain("仅统计排位赛对局");
+});

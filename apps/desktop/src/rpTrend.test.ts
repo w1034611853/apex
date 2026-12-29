@@ -196,3 +196,21 @@ test("mixed versions keep only anchored balances and preserve single lobby point
         if (lobby) expect(trend.points.at(-1)?.lobby).toBe(true);
       }
 });
+
+test("RP trends ignore pubs, mixtape and LTM rows including zero deltas", () => {
+  const ranked = match(1, 50, 3000);
+  const pubs = match(2, 0);
+  pubs.game.mode = "pubs";
+  pubs.stats!.rank_tier = null;
+  const control = match(3, 0);
+  control.game.mode = "Control";
+  control.stats!.rank_tier = null;
+  const wildcard = match(4, 0);
+  wildcard.game.mode = "Wildcard";
+  wildcard.stats!.rank_tier = null;
+
+  const trend = buildRpTrend([wildcard, control, ranked, pubs]);
+  expect(trend.points.map((point) => point.rp)).toEqual([2950, 3000]);
+  expect(trend.netChange).toBe(50);
+  expect(trend.points[1].row?.game.id).toBe("match-1");
+});

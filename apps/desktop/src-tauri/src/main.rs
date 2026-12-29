@@ -95,7 +95,9 @@ fn get_stats_overview(app: AppHandle, account_name: Option<String>) -> Result<se
                 n += 1;
                 damage += d;
             }
-            rp += s.rp_delta.unwrap_or_default();
+            if r.game.mode.eq_ignore_ascii_case("ranked") {
+                rp += s.rp_delta.unwrap_or_default();
+            }
             if let Some(p) = s.placement {
                 ranked += 1;
                 wins += i64::from(p == 1);

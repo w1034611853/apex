@@ -55,7 +55,7 @@ fn upgrades_preserve_committed_wal_rows_and_old_schema_backup() -> Result<()> {
                 > 0
         );
         let mut upgraded = Store::open(&path)?;
-        assert_eq!(schema_version(&old)?, 10);
+        assert_eq!(schema_version(&old)?, 11);
         let review = upgraded.review("old")?.unwrap();
         assert_eq!(review.game.account_name, "");
         assert_eq!(review.stats.unwrap().kills, Some(4));
@@ -91,7 +91,7 @@ fn v9_upgrade_adds_provenance_locks_and_lobby_history_without_data_loss() -> Res
     let path = dir.path().join("review.sqlite");
     let old = legacy_db(&path, 9)?;
     let upgraded = Store::open(&path)?;
-    assert_eq!(schema_version(&old)?, 10);
+    assert_eq!(schema_version(&old)?, 11);
     let game = upgraded.list(Filter::default())?.remove(0);
     assert_eq!(game.rp_source, "unknown");
     assert_eq!(game.manual_locks, "");
@@ -132,7 +132,7 @@ fn v9_upgrade_preserves_legacy_rank_values_and_manual_protection() -> Result<()>
              VALUES('manual','Diamond III',13120,80);",
     )?;
     let mut upgraded = Store::open(&path)?;
-    assert_eq!(schema_version(&old)?, 10);
+    assert_eq!(schema_version(&old)?, 11);
     for (id, tier, points) in [
         ("old", "Diamond IV", 11310),
         ("platinum", "Platinum I", 10450),
@@ -204,7 +204,7 @@ fn failed_migration_rolls_back_and_retry_keeps_first_backup() -> Result<()> {
     assert!(db.prepare("SELECT capture FROM matches").is_err());
     db.execute_batch("ALTER TABLE ring_zones DROP COLUMN source;")?;
     Store::open(&path)?;
-    assert_eq!(schema_version(&db)?, 10);
+    assert_eq!(schema_version(&db)?, 11);
     assert_eq!(std::fs::read(backup).unwrap(), original);
     Ok(())
 }
@@ -237,5 +237,39 @@ fn future_schema_explains_old_program_without_migrating() -> Result<()> {
     let message = Store::open(&path).err().unwrap().to_string();
     assert!(message.contains("42") && message.contains("旧版程序"));
     assert!(!dir.path().join("review.sqlite.pre-v42.bak").exists());
+    Ok(())
+}
+
+#[test]
+fn v11_upgrade_normalizes_modes_and_preserves_rank_evidence() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("review.sqlite");
+    let old = legacy_db(&path, 10)?;
+    old.execute_batch(
+        "UPDATE matches SET mode='Trios' WHERE id='old';
+         INSERT INTO matches(id,started_at,status,map_name,mode,legend,account_name,capture,needs_review,review_note)
+             VALUES('ranked-evidence',124,'complete','Olympus','Trios','Ash','A','live',0,NULL);
+         INSERT INTO match_stats(match_id,kills,rank_tier,rank_points,rp_delta)
+             VALUES('ranked-evidence',2,'Platinum II',10000,50);
+         INSERT INTO matches(id,started_at,status,map_name,mode,legend,needs_review,review_note)
+             VALUES('control',125,'complete','Olympus','Control','Ash',1,'排位分待核对');
+         INSERT INTO match_stats(match_id,kills,rp_delta) VALUES('control',2,0);",
+    )?;
+    let mut upgraded = Store::open(&path)?;
+    assert_eq!(schema_version(&old)?, 11);
+    let games = upgraded.list(Filter::default())?;
+    assert_eq!(games.iter().find(|g| g.id == "old").unwrap().mode, "pubs");
+    let ranked = games.iter().find(|g| g.id == "ranked-evidence").unwrap();
+    assert_eq!(ranked.mode, "ranked");
+    assert_eq!(
+        upgraded.stats("ranked-evidence")?.unwrap().rp_delta,
+        Some(50)
+    );
+    let control = games.iter().find(|g| g.id == "control").unwrap();
+    assert_eq!(control.mode, "mixtape");
+    assert!(!control.needs_review);
+    assert_eq!(upgraded.stats("control")?.unwrap().rp_delta, None);
+    assert!(upgraded.review("old")?.unwrap().squad_members.is_empty());
+    assert!(dir.path().join("review.sqlite.pre-v10.bak").is_file());
     Ok(())
 }

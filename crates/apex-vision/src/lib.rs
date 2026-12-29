@@ -1,6 +1,7 @@
 pub mod calibration;
 pub mod death;
 pub mod digit_template;
+pub mod game_mode;
 pub mod geometry;
 pub mod hud_counter;
 pub mod layout;

@@ -389,6 +389,7 @@ fn analyze_inner(
         combat_events,
         track_points,
         ring_zones,
+        squad_members: Vec::new(),
     };
     if auto {
         store.save(&review)?;
