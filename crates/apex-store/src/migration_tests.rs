@@ -274,3 +274,33 @@ fn v11_upgrade_normalizes_modes_and_preserves_rank_evidence() -> Result<()> {
     assert!(dir.path().join("review.sqlite.pre-v10.bak").is_file());
     Ok(())
 }
+
+#[test]
+fn legacy_imports_recover_only_valid_batches() -> Result<()> {
+    for version in [9, 10, 11] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        let db = legacy_db(&path, version)?;
+        // The second ID crosses a millisecond boundary.
+        for (id, start, end, path) in [
+            (1700000000000999_i64, 0, 600000, "good.mp4"),
+            (1700000000001000, 1200000, 1800000, "good.mp4"),
+            (1700000000010000, 10, 600010, "bad.mp4"),
+            (1700000000010001, 1200010, 1800010, "bad.mp4"),
+        ] {
+            db.execute("INSERT INTO matches(id,started_at,ended_at,video_path,capture,status,map_name,mode,legend) VALUES(?,?,?,?, 'import','complete','Olympus','pubs','Ash')",params![id.to_string(),1700000000000_i64+start,1700000000000_i64+end,path])?;
+        }
+        db.execute_batch("INSERT INTO combat_events(match_id,id,timestamp_ms,kind,confidence,counted) VALUES ('1700000000001000','kill',1250000,'kill',1,1),('1700000000010001','kill',50000,'kill',1,1);")?;
+        let mut store = Store::open(&path)?;
+        let r = store.review("1700000000001000")?.unwrap();
+        assert_eq!(r.game.video_start_ms, Some(1200000));
+        assert_eq!(
+            r.combat_events[0].timestamp_ms,
+            r.game.video_start_ms.unwrap() + 50000
+        );
+        for id in ["1700000000010000", "1700000000010001"] {
+            assert_eq!(store.review(id)?.unwrap().game.video_start_ms, None);
+        }
+    }
+    Ok(())
+}

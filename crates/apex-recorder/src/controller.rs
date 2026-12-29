@@ -3361,3 +3361,48 @@ fn marked_twelve_second_auto_recording_survives() -> Result<()> {
     assert!(path.with_extension("bookmarks.json").exists());
     Ok(())
 }
+
+#[test]
+fn selected_short_game_locks_hud_with_or_without_marker() -> Result<()> {
+    use apex_events::SceneFrame;
+    let dir = tempfile::tempdir()?;
+    for marked in [false, true] {
+        let path = dir.path().join(format!("{marked}.mp4"));
+        fs::write(&path, b"video")?;
+        let config = RecorderConfig {
+            mode: RecordingMode::PerMatch,
+            db_path: dir.path().join(format!("{marked}.db")),
+            ..Default::default()
+        };
+        let mut s = Session::live(FileSink([path.clone()].into()), 10000)?;
+        for t in 0..2 {
+            s.feed_live(t * 1000, &SceneFrame::legend_select(), None)?;
+        }
+        for t in 2..6 {
+            s.feed_live(t * 1000, &SceneFrame::new("in_match_hud"), None)?;
+        }
+        if marked {
+            s.bookmark(5000)?;
+        }
+        for t in 6..8 {
+            s.feed_live(t * 1000, &SceneFrame::new("lobby"), None)?;
+        }
+        let job = s.feed_live(8000, &SceneFrame::new("lobby"), None)?.unwrap();
+        assert!(job.confirmed_hud);
+        assert_eq!(job.bookmarks.len(), usize::from(marked));
+        assert!(
+            persist_evidence(
+                Some(crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(10000)),
+                &config,
+                &Shared::default(),
+                &path,
+                job.ended_at,
+                job.bookmarks.len(),
+                job.confirmed_hud
+            )
+            .is_some()
+        );
+        assert!(path.exists());
+    }
+    Ok(())
+}

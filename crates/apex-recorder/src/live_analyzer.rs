@@ -1283,6 +1283,8 @@ impl Snapshot {
             _ => false,
         };
         let field_conflicts = s.field_conflicts.clone();
+        let ambiguous =
+            !self.squad_members.is_empty() && !self.squad_members.iter().any(|m| m.is_local);
         let squad_members = self
             .squad_members
             .into_iter()
@@ -1325,7 +1327,7 @@ impl Snapshot {
             game: Match {
                 session_start_ms: None,
                 shared_video: false,
-                video_start_ms: 0,
+                video_start_ms: Some(0),
                 id: format!("apex-{start}"),
                 started_at: start,
                 ended_at: Some(end),
@@ -1370,9 +1372,15 @@ impl Snapshot {
             },
             stats: Some(Stats {
                 placement: s.placement,
-                kills: s.kills.or(Some(counts.kills)),
-                assists: s.assists.or(Some(counts.assists)),
-                knocks: s.knocks.or(Some(counts.knocks)),
+                kills: s
+                    .kills
+                    .or((!ambiguous || counts.kills > 0).then_some(counts.kills)),
+                assists: s
+                    .assists
+                    .or((!ambiguous || counts.assists > 0).then_some(counts.assists)),
+                knocks: s
+                    .knocks
+                    .or((!ambiguous || counts.knocks > 0).then_some(counts.knocks)),
                 damage: s.damage.or(self.live_damage),
                 participations: s.participations.or(self.live_participations),
                 survival_secs: s.survival_secs,
@@ -2550,9 +2558,14 @@ impl LiveMatchAnalyzer {
                         .and_then(|hint| summary_ocr::summary_player_name(&boxes, hint))
                 })
                 .flatten();
+                let squad = matches!(kind, summary_ocr::OcrScreenKind::Summary)
+                    .then(|| summary_ocr::parse_spatial_squad(&boxes, hint.as_deref()))
+                    .unwrap_or_default();
+                let ambiguous = !squad.is_empty() && !squad.iter().any(|m| m.is_local);
                 let mut local = SummaryStats::default();
                 let mut template = SummaryStats::default();
                 if post
+                    && !ambiguous
                     && (shape.is_some() || matches!(&kind, summary_ocr::OcrScreenKind::Summary))
                     && !hint
                         .as_deref()
@@ -2619,7 +2632,7 @@ impl LiveMatchAnalyzer {
                         {
                             snap.mode = mode;
                         }
-                        snap.merge_squad(summary_ocr::parse_spatial_squad(&boxes, hint.as_deref()));
+                        snap.merge_squad(squad);
                     }
                     if snap.summary_player_name.is_some() || snap.player_name.is_some() {
                         snap.capture_roster(summary_ocr::squad_player_names(&boxes));
@@ -3258,7 +3271,7 @@ fn live_without_media() -> Result<()> {
 
 #[test]
 fn summary_flash_150ms_drains_into_original_match() -> Result<()> {
-    struct SummaryPage;
+    struct SummaryPage(bool);
     impl summary_ocr::OcrBackend for SummaryPage {
         fn read(&self, _: &GrayImage) -> std::io::Result<String> {
             Ok(String::new())
@@ -3295,6 +3308,9 @@ fn summary_flash_150ms_drains_into_original_match() -> Result<()> {
                 (0.37, "Bravo", "Horizon", "4 / 2 / 3", "1,620", "13:08"),
                 (0.68, "Charlie", "Lifeline", "1 / 2 / 1", "500", "08:02"),
             ] {
+                if self.0 && name == "Bravo" {
+                    continue;
+                }
                 boxes.extend([
                     bx(x, 0.30, name),
                     bx(x, 0.34, &format!("传奇：{legend}")),
@@ -3309,8 +3325,8 @@ fn summary_flash_150ms_drains_into_original_match() -> Result<()> {
             Ok(boxes)
         }
     }
-    for phase in [0, 17, 42] {
-        let engine = LiveMatchAnalyzer::spawn(10000, SummaryPage, Vec::new);
+    for (phase, missing) in [(0, false), (17, false), (42, false), (21, true)] {
+        let engine = LiveMatchAnalyzer::spawn(10000, SummaryPage(missing), Vec::new);
         let g = FrameGeometry::new(1920, 1080, AspectMode::Auto);
         assert_eq!(settlement_row(g), 45);
         let mut next = 0;
@@ -3334,6 +3350,31 @@ fn summary_flash_150ms_drains_into_original_match() -> Result<()> {
         }
         let dir = tempfile::tempdir()?;
         let db = dir.path().join("review.sqlite");
+        if missing {
+            engine.finish_with_snapshot(
+                Path::new("flash.mp4"),
+                &db,
+                11300,
+                Some(("Bravo", 100)),
+            )?;
+            let r = Store::open(&db)?.review("apex-10000")?.unwrap();
+            assert_eq!(r.game.account_name, "Bravo");
+            assert_eq!(r.game.mode, "pubs");
+            let stats = r.stats.unwrap();
+            assert_eq!(
+                (
+                    stats.placement,
+                    stats.kills,
+                    stats.assists,
+                    stats.knocks,
+                    stats.damage
+                ),
+                (Some(3), None, None, None, None)
+            );
+            assert_eq!(r.squad_members.len(), 2);
+            assert!(r.squad_members.iter().all(|m| !m.is_local));
+            continue;
+        }
         let review = engine.finish(Path::new("flash.mp4"), &db, 11300)?;
         assert_eq!(review.game.id, "apex-10000");
         assert!(review.game.needs_review);

@@ -83,6 +83,9 @@ impl MatchTracker {
         self.confirm_next_opening = true;
         self
     }
+    pub fn sustained_hud(&self) -> bool {
+        matches!((self.hud_first, self.last), (Some(first), Some(last)) if last - first >= 3.)
+    }
     fn event(&mut self, kind: &str, t: f64, reason: &str) {
         self.events.push(MatchEvent {
             r#type: kind.into(),
@@ -246,7 +249,13 @@ impl MatchTracker {
                 }
                 self.end_pending = None;
                 self.post_match = false;
-                if let Some(pending) = self.pending.take() {
+                if self.live {
+                    let start = *self.hud_first.get_or_insert(t);
+                    if self.active.is_none() && self.sustained_hud() {
+                        self.pending = None;
+                        self.start(start, "hud_resume");
+                    }
+                } else if let Some(pending) = self.pending.take() {
                     self.start(
                         if self.confirm_next_opening {
                             t
@@ -255,7 +264,7 @@ impl MatchTracker {
                         },
                         "opening_confirmed",
                     );
-                } else if self.active.is_none() && self.recover_initial && !self.live {
+                } else if self.active.is_none() && self.recover_initial {
                     self.start(first, "initial_match");
                 } else if self.active.is_none() {
                     let start = *self.hud_first.get_or_insert(t);

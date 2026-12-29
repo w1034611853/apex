@@ -228,6 +228,7 @@ impl<S: RecordingSink> Session<S> {
         let events = self.tracker.feed(t as f64 / 1000., scene)?;
         self.last = Some(t);
         let done = self.apply(events)?;
+        self.confirmed_hud |= self.tracker.sustained_hud();
         if scene.kind != "in_match_hud" {
             self.alive_hud_since = None;
         }
@@ -283,8 +284,7 @@ impl<S: RecordingSink> Session<S> {
                     }
                     self.sink.start(t)?;
                     self.start = t;
-                    self.confirmed_hud =
-                        matches!(e.reason.as_str(), "hud_resume" | "opening_confirmed");
+                    self.confirmed_hud = e.reason == "hud_resume";
                     self.state = State::InMatch
                 }
                 "match_end" => {
@@ -624,5 +624,22 @@ fn live_hud_after_idle_and_between_games() -> Result<()> {
             assert_eq!(session.state(), State::Idle);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn loading_single_hud_never_records() -> Result<()> {
+    let mut s = Session::live(FileSink(Default::default()), 0)?;
+    for (i, kind) in ["pre_match", "in_match_hud", "lobby", "lobby", "lobby"]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(
+            s.feed_live(i as u64 * 1000, &SceneFrame::new(kind), None)?
+                .is_none()
+        );
+        assert!(!matches!(s.state(), State::InMatch | State::TentativeEnd));
+    }
+    assert_eq!(s.state(), State::Idle);
     Ok(())
 }

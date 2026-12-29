@@ -31,7 +31,7 @@ pub struct Match {
     #[serde(default)]
     pub shared_video: bool,
     #[serde(default)]
-    pub video_start_ms: i64,
+    pub video_start_ms: Option<i64>,
     #[serde(skip)]
     pub session_start_ms: Option<i64>,
     #[serde(default)]
@@ -126,7 +126,7 @@ impl Default for Match {
             review_snapshot_path: None,
             capture: String::new(),
             shared_video: false,
-            video_start_ms: 0,
+            video_start_ms: Some(0),
             session_start_ms: None,
             edited: false,
             rp_source: default_rp_source(),
@@ -915,6 +915,7 @@ impl Store {
             && rank_points.is_none()
             && (source == "verified_ranked_page"
                 || rp_delta.is_some_and(|v| Some(v) != current.rp_delta));
+        let clear_tier = clear_estimate && rank_tier.is_none();
         let clear_rank_points = clear_estimate
             || matches!(
                 current_source.as_str(),
@@ -928,7 +929,7 @@ impl Store {
         let rank = Stats {
             rank_tier: rank_tier
                 .map(str::to_owned)
-                .or_else(|| current.rank_tier.clone()),
+                .or_else(|| current.rank_tier.clone().filter(|_| !clear_tier)),
             rank_points: if clear_rank_points {
                 None
             } else {
@@ -964,14 +965,21 @@ impl Store {
         });
         let stats_changed = tx.execute(
             "UPDATE match_stats SET
-                rank_tier=COALESCE(?2,rank_tier),
+                rank_tier=CASE WHEN ?6 THEN NULL ELSE COALESCE(?2,rank_tier) END,
                 rank_points=CASE WHEN ?5 THEN NULL ELSE COALESCE(?3,rank_points) END,
                 rp_delta=COALESCE(?4,rp_delta)
              WHERE match_id=?1 AND ((?2 IS NOT NULL AND rank_tier IS NOT ?2)
                 OR (?3 IS NOT NULL AND rank_points IS NOT ?3)
-                OR (?5 AND rank_points IS NOT NULL)
+                OR (?6 AND rank_tier IS NOT NULL) OR (?5 AND rank_points IS NOT NULL)
                 OR (?4 IS NOT NULL AND rp_delta IS NOT ?4))",
-            params![id, rank_tier, rank_points, rp_delta, clear_rank_points],
+            params![
+                id,
+                rank_tier,
+                rank_points,
+                rp_delta,
+                clear_rank_points,
+                clear_tier
+            ],
         )? > 0;
         let source_changed = tx.execute(
             "UPDATE matches SET rp_source=?2 WHERE id=?1 AND ?2 IS NOT NULL AND rp_source IS NOT ?2",
@@ -998,6 +1006,9 @@ impl Store {
         let changed = stats_changed || source_changed || account_changed || review_changed;
         if changed {
             tx.execute("UPDATE matches SET mode='Ranked' WHERE id=?1", [id])?;
+        }
+        if clear_tier {
+            hwapex::cancel_pending(&tx, id)?;
         }
         let enqueued = changed && !review_required && hwapex::enqueue_for_match(&tx, id)?;
         tx.commit()?;

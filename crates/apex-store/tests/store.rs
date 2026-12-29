@@ -1600,14 +1600,17 @@ fn shared_import_preserves_original() -> Result<(), Box<dyn std::error::Error>> 
     for (id, start) in [("one", 0), ("two", 1200000)] {
         let mut r = sample(id, "map");
         r.game.capture = "import".into();
-        r.game.video_start_ms = start;
+        r.game.video_start_ms = Some(start);
         r.game.video_path = Some(path.display().to_string());
         db.save(&r)?;
     }
     assert!(db.review("one")?.unwrap().game.shared_video);
     assert_eq!(db.delete_match_status("one", true)?, "protected");
     assert!(path.exists());
-    assert_eq!(db.review("two")?.unwrap().game.video_start_ms, 1200000);
+    assert_eq!(
+        db.review("two")?.unwrap().game.video_start_ms,
+        Some(1200000)
+    );
     Ok(())
 }
 
@@ -1679,5 +1682,38 @@ fn weak_page_cannot_replace_verified_tuple() -> rusqlite::Result<()> {
     let saved = db.review("verified")?.unwrap();
     assert!(!saved.game.needs_review);
     assert_eq!(saved.stats, r.stats);
+    Ok(())
+}
+
+#[test]
+fn verified_delta_revokes_estimated_promotion() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    db.upsert_hwapex_binding(&hwapex_binding("A"))?;
+    db.record_lobby_rank("A", "黄金 I", 8230, 100)?;
+    let mut r = gap_match("promotion", "A", 200, Some(80));
+    r.game.session_start_ms = Some(1);
+    r.game.rp_source = "ranked_breakdown".into();
+    db.save(&r)?;
+    let before = db.stats("promotion")?.unwrap();
+    assert_eq!(before.rank_points, Some(8310));
+    assert_eq!(before.rank_tier.as_deref(), Some("白金 IV"));
+    db.update_match_ranked_stats_with_source_for_account(
+        "promotion",
+        None,
+        None,
+        Some(-55),
+        None,
+        "verified_ranked_page",
+        false,
+    )?;
+    let after = db.stats("promotion")?.unwrap();
+    assert_eq!(
+        (after.rank_points, after.rank_tier, after.rp_delta),
+        (None, None, Some(-55))
+    );
+    assert!(
+        db.next_hwapex_outbox_job("http://localhost:18080", "7", 0)?
+            .is_none()
+    );
     Ok(())
 }

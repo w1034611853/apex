@@ -258,3 +258,44 @@ test("second imported match uses original timestamps for automatic and manual cl
     }),
   );
 });
+
+test("unverified legacy import uses the entire media timeline and warns before manual entry", async () => {
+  await render(
+    <HighlightReelModal
+      open
+      videoPath="legacy.mp4"
+      durationMs={600000}
+      offsetMs={null}
+      mediaDurationMs={2100000}
+      events={[{ ...hits[0], timestamp_ms: 1250000 }]}
+      onClose={() => {}}
+    />,
+  );
+  expect(document.body.textContent).toContain("原片绝对时间");
+  await changeInput("自定义高光秒数", 1250);
+  await click(button("添加"));
+  await click(button("导出高光 MP4"));
+  expect(invoke).toHaveBeenCalledWith(
+    "export_highlight_reel",
+    expect.objectContaining({
+      durationSec: 2100,
+      events: [
+        expect.objectContaining({ ts_s: 1250 }),
+        expect.objectContaining({ ts_s: 1250 }),
+      ],
+    }),
+  );
+});
+test("unknown offset without media metadata cannot export", async () => {
+  await render(
+    <HighlightReelModal
+      open
+      videoPath="legacy.mp4"
+      durationMs={600000}
+      offsetMs={null}
+      events={hits}
+      onClose={() => {}}
+    />,
+  );
+  expect(button("导出高光 MP4").hasAttribute("disabled")).toBe(true);
+});

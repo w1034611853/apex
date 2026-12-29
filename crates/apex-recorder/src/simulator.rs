@@ -188,7 +188,7 @@ impl Segment {
         // The workbench seeks in the original, untrimmed video.
         review.game.id = id.to_string();
         review.game.capture = "import".into();
-        review.game.video_start_ms = self.start;
+        review.game.video_start_ms = Some(self.start);
         if let Some(store) = db {
             let _write_guard = req.db_write_lock.as_ref().map(|lock| lock.lock().unwrap());
             crate::live_analyzer::save_review_snapshot(

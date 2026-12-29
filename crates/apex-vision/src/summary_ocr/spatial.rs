@@ -763,11 +763,12 @@ fn local_summary_column(boxes: &[OcrBox], columns: &[f32], hint: Option<&str>) -
         let index = nearest_summary_column(columns, x);
         return ((columns[index] - x).abs() < 0.15).then_some(index);
     }
-    Some(if columns.len() == 3 {
-        1
-    } else {
-        nearest_summary_column(columns, 0.5)
-    })
+    let mut center = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| (0.35..0.63).contains(*x));
+    let (index, _) = center.next()?;
+    center.next().is_none().then_some(index)
 }
 
 fn parse_summary_column(boxes: &[OcrBox], columns: &[f32], chosen: usize) -> SummaryStats {
@@ -1153,10 +1154,17 @@ fn spatial() {
             bx(x, 0.75, "13:08"),
         ]);
         let s = parse_spatial_summary(&boxes, None);
-        assert_eq!(
-            (s.placement, s.damage, s.kills, s.assists, s.survival_secs),
-            (Some(4), Some(expected), Some(5), Some(5), Some(788))
-        );
+        if name == "Alice" {
+            assert_eq!(
+                (s.placement, s.damage, s.kills, s.assists, s.survival_secs),
+                (Some(4), None, None, None, None)
+            );
+        } else {
+            assert_eq!(
+                (s.placement, s.damage, s.kills, s.assists, s.survival_secs),
+                (Some(4), Some(expected), Some(5), Some(5), Some(788))
+            );
+        }
         assert_eq!(
             parse_spatial_summary(&boxes, Some("Alice")).damage,
             Some(340)

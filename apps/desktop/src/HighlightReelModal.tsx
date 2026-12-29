@@ -154,19 +154,26 @@ export async function exportHighlightReel(
 export default function HighlightReelModal({
   open,
   videoPath,
-  offsetMs = 0,
+  offsetMs: segmentStart = 0,
+  mediaDurationMs,
   durationMs,
   events,
   onClose,
 }: {
   open: boolean;
   videoPath?: string | null;
-  offsetMs?: number;
+  offsetMs?: number | null;
+  mediaDurationMs?: number;
   durationMs: number;
   events: Hit[];
   onClose: () => void;
 }) {
-  const durationS = Math.max(0, (durationMs + offsetMs) / 1000);
+  const unknown = segmentStart === null;
+  const offsetMs = segmentStart ?? 0;
+  const endMs = unknown
+    ? (mediaDurationMs ?? 0)
+    : Math.min(durationMs + offsetMs, mediaDurationMs ?? Infinity);
+  const durationS = Math.max(0, endMs / 1000);
   const automaticEvents = useMemo<HighlightReelEvent[]>(
     () =>
       events.map((event) => ({
@@ -235,7 +242,7 @@ export default function HighlightReelModal({
   useEffect(() => {
     setCustomEvents([]);
     setCustomSeconds(0);
-  }, [videoPath, offsetMs]);
+  }, [videoPath, segmentStart]);
   function selectKinds(kinds?: string[]) {
     setSelectedIds(
       allEvents
@@ -333,6 +340,17 @@ export default function HighlightReelModal({
         </Button>,
       ]}
     >
+      {unknown && (
+        <Alert
+          type="warning"
+          showIcon
+          message={
+            durationS > 0
+              ? "旧导入无法确认本局起点。自动事件和手填秒数均按原片绝对时间计算，请从原片开头计时。"
+              : "旧导入无法确认本局起点，尚未读取到原片时长，无法导出。"
+          }
+        />
+      )}
       <div className="highlight-reel-layout" aria-busy={busy}>
         <section className="highlight-reel-events" aria-label="高光事件选择">
           <div className="highlight-reel-section-heading">
@@ -388,12 +406,14 @@ export default function HighlightReelModal({
             ))}
           </div>
           <div className="highlight-reel-custom">
-            <Typography.Text strong>补充自定义时间点</Typography.Text>
+            <Typography.Text strong>
+              {unknown ? "原片绝对时间（秒）" : "补充自定义时间点"}
+            </Typography.Text>
             <Space.Compact block>
               <InputNumber
                 aria-label="自定义高光秒数"
                 min={0}
-                max={durationMs / 1000}
+                max={Math.max(0, (endMs - offsetMs) / 1000)}
                 precision={1}
                 value={customSeconds}
                 onChange={(value) => setCustomSeconds(value ?? 0)}

@@ -483,6 +483,21 @@ mod tests {
     }
 
     #[test]
+    fn legacy_segment_and_absolute_media_use_the_same_original_frame() {
+        for (duration, manual) in [(1800., 1200. + 50.), (2100., 1250.)] {
+            let clips = plan(
+                duration,
+                &[event(1250., "kill"), event(manual, "custom")],
+                2.,
+            )
+            .unwrap();
+            assert_eq!(
+                (clips[0].start_s, clips[0].end_s, clips[0].event_count),
+                (1242., 1254., 2)
+            );
+        }
+    }
+    #[test]
     fn rapid_kills_merge_into_one_clip_without_duplicate_playback() {
         let clips = plan(
             120.0,

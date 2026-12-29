@@ -550,6 +550,7 @@ export function Replay({ r }: { r: Review }) {
     [broken, error] = useState(false);
   const [reelOpen, setReelOpen] = useState(false);
   const video = useRef<HTMLVideoElement>(null);
+  const [media, setMedia] = useState<{ path: string; ms: number }>();
   const mapDataUrl = useMapImage(r.game.map_name);
   const path = r.game.video_path;
   const duration = Math.max(
@@ -815,6 +816,11 @@ export function Replay({ r }: { r: Review }) {
                 ? convertFileSrc(path, "apexmedia")
                 : path
             }
+            onDurationChange={(e) => {
+              const seconds = e.currentTarget.duration;
+              if (Number.isFinite(seconds) && seconds > 0)
+                setMedia({ path, ms: seconds * 1000 });
+            }}
             onTimeUpdate={(e) => time(e.currentTarget.currentTime * 1000)}
             onEnded={() => play(false)}
             onError={() => {
@@ -901,6 +907,7 @@ export function Replay({ r }: { r: Review }) {
         open={reelOpen}
         videoPath={path}
         durationMs={duration}
+        mediaDurationMs={media && media.path === path ? media.ms : undefined}
         offsetMs={r.game.video_start_ms}
         events={r.combat_events}
         onClose={() => setReelOpen(false)}

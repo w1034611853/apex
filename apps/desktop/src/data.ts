@@ -28,7 +28,7 @@ export type Row = {
     rp_source: string;
     capture?: string;
     shared_video?: boolean;
-    video_start_ms?: number;
+    video_start_ms?: number | null;
     manual_locks: string;
     rank_table_version?: "legacy_v1" | "current_v2" | string;
   };
