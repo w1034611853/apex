@@ -1,5 +1,7 @@
 //! WGC, WASAPI and MFT run on the owning capture thread.
-use crate::live_analyzer::{Counts, LiveMatchAnalyzer, ReadFrame, tail_sample_due};
+use crate::live_analyzer::{
+    Counts, LiveMatchAnalyzer, ReadFrame, SETTLEMENT_SAMPLE_INTERVAL_MS, tail_sample_due,
+};
 use crate::mf_writer::Recording;
 use crate::*;
 use anyhow::{Context, Result};
@@ -47,7 +49,11 @@ pub struct NativeSink {
 }
 impl NativeSink {
     pub(crate) fn post_match(&self, post: bool) {
-        self.analysis.borrow_mut().post = post;
+        let mut analysis = self.analysis.borrow_mut();
+        if analysis.post != post {
+            analysis.post = post;
+            analysis.next = 0;
+        }
     }
     pub(crate) fn completed(&self) -> Option<LiveMatchAnalyzer> {
         self.analysis.borrow_mut().completed.take()
@@ -312,7 +318,12 @@ impl LiveCapture {
                     if ms >= a.next
                         && let Some(gpu) = frame.texture.clone()
                     {
-                        let t = ms / 250 * 250;
+                        let interval = if a.post {
+                            SETTLEMENT_SAMPLE_INTERVAL_MS
+                        } else {
+                            250
+                        };
+                        let t = ms / interval * interval;
                         if let Some(engine) = &a.active {
                             if engine.submit(
                                 t,
@@ -322,7 +333,7 @@ impl LiveCapture {
                                 }),
                                 a.post,
                             ) {
-                                a.next = t + 250;
+                                a.next = t + interval;
                             }
                         }
                     }
@@ -335,7 +346,7 @@ impl LiveCapture {
                     } else if t >= tail.next
                         && let Some(gpu) = frame.texture.clone()
                     {
-                        tail.next = t + 250;
+                        tail.next = t + SETTLEMENT_SAMPLE_INTERVAL_MS as u64;
                         let (w, h) = (frame.width, frame.height);
                         let _ = tail.frames.try_send((
                             t as i64,

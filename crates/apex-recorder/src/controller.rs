@@ -996,12 +996,12 @@ fn persist_ranked_stats(
     if next == *saved {
         return;
     }
-    let account_name = shared
-        .lock()
-        .unwrap()
-        .status
-        .last_saved_account_name
-        .clone();
+    let account_name = {
+        let guard = shared.lock().unwrap();
+        (guard.status.last_saved_match_id.as_deref() == Some(id))
+            .then(|| guard.status.last_saved_account_name.clone())
+            .flatten()
+    };
     let source = if stats.rp_verified && stats.rp_delta.is_some() {
         "verified_ranked_page"
     } else {
@@ -1062,6 +1062,21 @@ fn persist_ranked_stats(
     }
 }
 
+#[cfg(any(windows, test))]
+fn accumulate_ranked_stats(
+    pending: &mut apex_vision::summary_ocr::SummaryStats,
+    stats: apex_vision::summary_ocr::SummaryStats,
+) {
+    if pending.rp_verified {
+        return;
+    }
+    if stats.rp_verified {
+        *pending = stats;
+    } else {
+        pending.merge_from(&stats);
+    }
+}
+
 // A closed sender drains only frames captured for this saved id. Neither
 // inference nor SQLite access runs on the WGC thread.
 #[cfg(any(windows, test))]
@@ -1074,59 +1089,44 @@ fn ranked_worker(
     session: crate::live_analyzer::SessionGeometry,
     aspect_mode: apex_vision::geometry::AspectMode,
 ) -> std::sync::mpsc::SyncSender<(i64, crate::live_analyzer::ReadFrame)> {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(i64, crate::live_analyzer::ReadFrame)>(1);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(i64, crate::live_analyzer::ReadFrame)>(2);
+    let (placement, kills, assists) = {
+        let guard = shared.lock().unwrap();
+        (
+            guard.status.live_placement,
+            Some(guard.status.live_kills),
+            Some(guard.status.live_assists),
+        )
+    };
     thread::spawn(move || {
-        if saved.is_some_and(|saved| !saved.recv().unwrap_or(false)) {
-            return;
-        }
         #[cfg(windows)]
         let _runtime = apex_pipeline::decode::Runtime::start().ok();
+        let (ocr_tx, ocr_rx) = std::sync::mpsc::sync_channel(2);
+        let capture = crate::live_analyzer::spawn_flash_capture(rx, ocr_tx, session, aspect_mode);
+        let save_gate = saved;
+        let mut pending = apex_vision::summary_ocr::SummaryStats::default();
+        let mut persisted = apex_vision::summary_ocr::SummaryStats::default();
         let mut observer = crate::live_analyzer::RankedObserver::default();
-        let mut saved = apex_vision::summary_ocr::SummaryStats::default();
-        for (t, read) in rx {
-            let Ok(img) = read() else { continue };
-            let (post_match, placement, kills, assists) = {
-                let guard = shared.lock().unwrap();
-                if guard
-                    .lobby_rp
-                    .active
-                    .as_ref()
-                    .is_some_and(|current| current != &id)
-                    || guard
-                        .status
-                        .last_saved_match_id
-                        .as_ref()
-                        .is_some_and(|saved| saved != &id)
-                {
-                    break;
-                }
-                let post_match = matches!(
-                    guard.status.match_state.as_str(),
-                    "" | "idle" | "tentative_end"
-                );
-                (
-                    post_match,
-                    guard.status.live_placement,
-                    Some(guard.status.live_kills),
-                    Some(guard.status.live_assists),
-                )
-            };
-            let geometry = session.get(img.width(), img.height(), aspect_mode);
+        for frame in ocr_rx {
             let Some(stats) = observer.observe_for_match(
-                t, &img, geometry, &ocr, post_match, placement, kills, assists,
+                frame.t,
+                frame.image.as_ref(),
+                frame.geometry,
+                &ocr,
+                true,
+                placement,
+                kills,
+                assists,
             ) else {
                 continue;
             };
-            persist_ranked_stats(&id, &db, &shared, stats, &mut saved);
+            if save_gate.is_none() {
+                persist_ranked_stats(&id, &db, &shared, stats, &mut persisted);
+            } else {
+                accumulate_ranked_stats(&mut pending, stats);
+            }
         }
-        let (placement, kills, assists) = {
-            let guard = shared.lock().unwrap();
-            (
-                guard.status.live_placement,
-                Some(guard.status.live_kills),
-                Some(guard.status.live_assists),
-            )
-        };
+        capture.join().expect("flash capture worker panicked");
         if let Some(stats) = observer.observe_for_match(
             i64::MAX,
             &image::RgbImage::new(1, 1),
@@ -1137,7 +1137,17 @@ fn ranked_worker(
             kills,
             assists,
         ) {
-            persist_ranked_stats(&id, &db, &shared, stats, &mut saved);
+            if save_gate.is_none() {
+                persist_ranked_stats(&id, &db, &shared, stats, &mut persisted);
+            } else {
+                accumulate_ranked_stats(&mut pending, stats);
+            }
+        }
+        if let Some(saved) = save_gate {
+            if !saved.recv().unwrap_or(false) {
+                return;
+            }
+            persist_ranked_stats(&id, &db, &shared, pending, &mut persisted);
         }
         let mut guard = shared.lock().unwrap();
         if guard.status.last_saved_match_id.as_ref() == Some(&id)
@@ -1739,8 +1749,8 @@ fn continuous_live_matches_update_counts_finalize_and_persist() -> Result<()> {
     impl apex_vision::summary_ocr::OcrBackend for Ranked {
         fn read(&self, image: &image::GrayImage) -> std::io::Result<String> {
             Ok(match image.get_pixel(0, 0)[0] {
-                0 => "小队排名 第12 造成伤害 664 排位",
-                1 => "Gold III -20 RP Total RP 429",
+                20 => "小队排名 第12 造成伤害 664 排位",
+                21 => "Gold III -20 RP Total RP 429",
                 _ => "Gold III -38 RP Total RP 429",
             }
             .into())
@@ -1755,7 +1765,7 @@ fn continuous_live_matches_update_counts_finalize_and_persist() -> Result<()> {
         Default::default(),
         Default::default(),
     );
-    for (t, v) in [(0, 0), (500, 1), (1000, 2), (1500, 2)] {
+    for (t, v) in [(0, 20), (500, 21), (1000, 22), (1500, 22)] {
         tx.send((
             t,
             Box::new(move || Ok(image::RgbImage::from_pixel(640, 360, image::Rgb([v; 3])))),
@@ -2211,8 +2221,11 @@ fn recorder_status_tracks_live_identity_prompts_and_resets_per_match_cleanly() -
         Default::default(),
     );
     for t in [0, 500] {
-        tx.send((t, Box::new(|| Ok(image::RgbImage::new(640, 360)))))
-            .unwrap();
+        tx.send((
+            t,
+            Box::new(|| Ok(image::RgbImage::from_pixel(640, 360, image::Rgb([20; 3])))),
+        ))
+        .unwrap();
     }
     drop(tx);
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -2588,8 +2601,11 @@ fn ranked_worker_flushes_cached_frame_on_close_and_tab_switch() -> Result<()> {
             Default::default(),
             Default::default(),
         );
-        tx.send((0, Box::new(|| Ok(image::RgbImage::new(640, 360)))))
-            .unwrap();
+        tx.send((
+            0,
+            Box::new(|| Ok(image::RgbImage::from_pixel(640, 360, image::Rgb([20; 3])))),
+        ))
+        .unwrap();
         if tab_switch {
             for t in [250, 500, 750, 1000] {
                 tx.send((
@@ -2625,6 +2641,282 @@ fn ranked_worker_flushes_cached_frame_on_close_and_tab_switch() -> Result<()> {
             assert!(Instant::now() < deadline, "{id} did not flush");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+struct FlashRankedPage {
+    animated: bool,
+    started: Option<std::sync::mpsc::Sender<()>>,
+    release: Option<std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
+}
+
+#[cfg(test)]
+impl apex_vision::summary_ocr::OcrBackend for FlashRankedPage {
+    fn read(&self, img: &image::GrayImage) -> std::io::Result<String> {
+        Ok(if img.height() == 34 {
+            if img.get_pixel(0, 0)[0] == 40 {
+                "-5"
+            } else {
+                "-55"
+            }
+        } else {
+            "310 RP"
+        }
+        .into())
+    }
+
+    fn recognize_layout(
+        &self,
+        img: &image::RgbImage,
+        _: apex_vision::ppocr::OcrLayout,
+    ) -> std::io::Result<Vec<apex_vision::summary_ocr::OcrBox>> {
+        if let Some(started) = &self.started {
+            let _ = started.send(());
+        }
+        if let Some(release) = &self.release {
+            let (lock, wake) = &**release;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = wake.wait(released).unwrap();
+            }
+        }
+        let pixel = img.get_pixel(0, 0)[0];
+        if !matches!(pixel, 40 | 80) {
+            return Ok(vec![]);
+        }
+        let mut boxes = crate::live_analyzer::ranked_observer_test_boxes();
+        if self.animated {
+            boxes[1].text = "-5".into();
+        }
+        Ok(boxes)
+    }
+}
+
+#[cfg(test)]
+fn save_live_match(store: &mut apex_store::Store, id: &str) -> Result<()> {
+    store.save(&apex_store::Review {
+        game: apex_store::Match {
+            id: id.into(),
+            account_name: "A".into(),
+            capture: "live".into(),
+            mode: "ranked".into(),
+            status: "complete".into(),
+            ..Default::default()
+        },
+        stats: Some(apex_store::Stats::default()),
+        ..Default::default()
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn ranked_flash_150ms(animated: bool) -> Result<apex_store::Review> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("review.sqlite");
+    let mut store = apex_store::Store::open(&db)?;
+    save_live_match(&mut store, "old")?;
+    let shared = Shared::default();
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.status.last_saved_match_id = Some("old".into());
+        guard.status.last_saved_account_name = Some("A".into());
+        guard.status.match_state = "idle".into();
+        guard.status.live_ranked_watching = true;
+    }
+    let (saved_tx, saved_rx) = std::sync::mpsc::sync_channel(1);
+    let tx = ranked_worker(
+        "old".into(),
+        db,
+        shared.clone(),
+        FlashRankedPage {
+            animated,
+            started: None,
+            release: None,
+        },
+        Some(saved_rx),
+        Default::default(),
+        Default::default(),
+    );
+    let pixel = if animated { 40 } else { 80 };
+    for (t, value) in [(0, 0), (50, pixel), (100, pixel), (150, 0)] {
+        tx.send((
+            t,
+            Box::new(move || {
+                Ok(image::RgbImage::from_pixel(
+                    1920,
+                    1080,
+                    image::Rgb([value; 3]),
+                ))
+            }),
+        ))
+        .unwrap();
+    }
+    drop(tx);
+    assert_eq!(store.stats("old")?.unwrap().rp_delta, None);
+    saved_tx.send(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let review = store.review("old")?.unwrap();
+        if review
+            .stats
+            .as_ref()
+            .is_some_and(|stats| stats.rp_delta == Some(-55))
+            && !shared.lock().unwrap().status.live_ranked_watching
+        {
+            assert_eq!(review.game.rp_source, "ranked_breakdown");
+            return Ok(review);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "150ms ranked flash did not drain"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn ranked_flash_150ms_saves_delta_tier_and_points_after_lobby_close() -> Result<()> {
+    let review = ranked_flash_150ms(false)?;
+    let stats = review.stats.unwrap();
+    assert_eq!(stats.rp_delta, Some(-55));
+    assert_eq!(stats.rank_tier.as_deref(), Some("钻石 IV"));
+    assert_eq!(stats.rank_points, Some(12060));
+    Ok(())
+}
+
+#[test]
+fn ranked_flash_150ms_prefers_static_breakdown_over_rolling_top() -> Result<()> {
+    let review = ranked_flash_150ms(true)?;
+    let stats = review.stats.unwrap();
+    assert_eq!(stats.rp_delta, Some(-55));
+    assert_ne!(stats.rp_delta, Some(-5));
+    Ok(())
+}
+
+#[test]
+fn pending_verified_rank_supersedes_early_and_late_fallbacks() {
+    let mut pending = apex_vision::summary_ocr::SummaryStats::default();
+    accumulate_ranked_stats(
+        &mut pending,
+        apex_vision::summary_ocr::SummaryStats {
+            rp_delta: Some(-55),
+            field_conflicts: vec![apex_vision::summary_ocr::FieldConflict {
+                field: "rp_delta",
+                code: "early_exit_fallback",
+                message: String::new(),
+            }],
+            ..Default::default()
+        },
+    );
+    accumulate_ranked_stats(
+        &mut pending,
+        apex_vision::summary_ocr::SummaryStats {
+            rp_delta: Some(-55),
+            rp_verified: true,
+            ..Default::default()
+        },
+    );
+    accumulate_ranked_stats(
+        &mut pending,
+        apex_vision::summary_ocr::SummaryStats {
+            rp_delta: Some(-5),
+            ..Default::default()
+        },
+    );
+    assert!(pending.rp_verified);
+    assert_eq!(pending.rp_delta, Some(-55));
+    assert!(pending.field_conflicts.is_empty());
+}
+
+#[test]
+fn late_ranked_ocr_writes_only_old_match_and_respects_protected_fields() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("review.sqlite");
+    let mut store = apex_store::Store::open(&db)?;
+    for id in ["old", "new", "verified", "manual"] {
+        save_live_match(&mut store, id)?;
+    }
+    for (id, edited, source) in [
+        ("verified", false, "verified_ranked_page"),
+        ("manual", true, "manual"),
+    ] {
+        let mut review = store.review(id)?.unwrap();
+        review.game.edited = edited;
+        review.game.rp_source = source.into();
+        review.stats = Some(apex_store::Stats {
+            rp_delta: Some(80),
+            ..Default::default()
+        });
+        store.save(&review)?;
+    }
+    let shared = Shared::default();
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.status.last_saved_match_id = Some("old".into());
+        guard.status.last_saved_account_name = Some("A".into());
+        guard.status.match_state = "idle".into();
+    }
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let release = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let tx = ranked_worker(
+        "old".into(),
+        db.clone(),
+        shared.clone(),
+        FlashRankedPage {
+            animated: true,
+            started: Some(started_tx),
+            release: Some(release.clone()),
+        },
+        None,
+        Default::default(),
+        Default::default(),
+    );
+    for (t, pixel) in [(0, 0), (50, 40), (100, 40), (150, 0)] {
+        tx.send((
+            t,
+            Box::new(move || {
+                Ok(image::RgbImage::from_pixel(
+                    1920,
+                    1080,
+                    image::Rgb([pixel; 3]),
+                ))
+            }),
+        ))
+        .unwrap();
+    }
+    drop(tx);
+    started_rx.recv_timeout(Duration::from_secs(15))?;
+    begin(&shared, PathBuf::from("apex-new.mp4"), Instant::now());
+    shared.lock().unwrap().status.last_saved_match_id = Some("new".into());
+    {
+        let (lock, wake) = &*release;
+        *lock.lock().unwrap() = true;
+        wake.notify_all();
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while store.stats("old")?.unwrap().rp_delta != Some(-55) {
+        assert!(
+            Instant::now() < deadline,
+            "late old-match OCR did not finish"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(store.stats("new")?.unwrap().rp_delta, None);
+    assert_eq!(shared.lock().unwrap().status.live_rp_delta, None);
+    for id in ["verified", "manual"] {
+        persist_ranked_stats(
+            id,
+            &db,
+            &shared,
+            apex_vision::summary_ocr::SummaryStats {
+                rp_delta: Some(-55),
+                ..Default::default()
+            },
+            &mut apex_vision::summary_ocr::SummaryStats::default(),
+        );
+        assert_eq!(store.stats(id)?.unwrap().rp_delta, Some(80), "{id}");
     }
     Ok(())
 }
