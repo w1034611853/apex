@@ -1,4 +1,5 @@
 use super::{SummaryStats, semantic};
+use crate::geometry::FrameGeometry;
 #[derive(Clone, Debug)]
 pub struct OcrBox {
     pub text: String,
@@ -18,6 +19,166 @@ pub(crate) fn reference_boxes(boxes: &mut [OcrBox], (w, h): (u32, u32)) {
         b.w *= scale;
     }
 }
+pub fn reference_boxes_with_geometry(boxes: &mut [OcrBox], geometry: FrameGeometry) {
+    let (content_width, content_height) = geometry.content_size();
+    if content_width == 0 || content_height == 0 {
+        return;
+    }
+    for b in &mut *boxes {
+        b.x = (b.x * geometry.frame_width as f32 - geometry.black_bars.left as f32)
+            / content_width as f32;
+        b.w *= geometry.frame_width as f32 / content_width as f32;
+        b.y = (b.y * geometry.frame_height as f32 - geometry.black_bars.top as f32)
+            / content_height as f32;
+        b.h *= geometry.frame_height as f32 / content_height as f32;
+    }
+    reference_boxes(boxes, (content_width, content_height));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CalibrationPage {
+    Summary,
+    Ranked,
+}
+
+pub struct PageCalibrator {
+    geometry: Option<FrameGeometry>,
+    summary: (f32, f32),
+    ranked: (f32, f32),
+}
+
+impl Default for PageCalibrator {
+    fn default() -> Self {
+        Self {
+            geometry: None,
+            summary: (0., 0.),
+            ranked: (0., 0.),
+        }
+    }
+}
+
+impl PageCalibrator {
+    pub fn calibrate(&mut self, boxes: &mut Vec<OcrBox>, geometry: FrameGeometry) {
+        if self.geometry != Some(geometry) {
+            self.geometry = Some(geometry);
+            self.summary = (0., 0.);
+            self.ranked = (0., 0.);
+        }
+        let page = match classify_ocr_screen(boxes) {
+            OcrScreenKind::Summary => CalibrationPage::Summary,
+            OcrScreenKind::Ranked => CalibrationPage::Ranked,
+            _ => return,
+        };
+        let original = boxes.clone();
+        let offset = match page {
+            CalibrationPage::Summary => self.summary,
+            CalibrationPage::Ranked => self.ranked,
+        };
+        if offset != (0., 0.) {
+            shift_boxes(boxes, offset);
+            if calibration_valid(boxes, page) {
+                return;
+            }
+            boxes.clone_from(&original);
+        }
+        let Some(offset) = estimate_page_offset(boxes, page) else {
+            return;
+        };
+        shift_boxes(boxes, offset);
+        if calibration_valid(boxes, page) {
+            match page {
+                CalibrationPage::Summary => self.summary = offset,
+                CalibrationPage::Ranked => self.ranked = offset,
+            }
+        } else {
+            boxes.clone_from(&original);
+        }
+    }
+}
+
+fn shift_boxes(boxes: &mut [OcrBox], (dx, dy): (f32, f32)) {
+    for b in boxes {
+        b.x += dx;
+        b.y += dy;
+    }
+}
+
+fn calibration_valid(boxes: &[OcrBox], page: CalibrationPage) -> bool {
+    match page {
+        CalibrationPage::Summary => {
+            let stats = parse_spatial_summary(boxes, None);
+            stats.damage.is_some()
+                || stats.kills.is_some()
+                || stats.survival_secs.is_some()
+                || stats.placement.is_some()
+        }
+        CalibrationPage::Ranked => {
+            let mut stats = parse_spatial_summary(boxes, None);
+            super::reconcile_ranked_page(&mut stats, true);
+            stats.rp_verified
+                && stats
+                    .field_conflicts
+                    .iter()
+                    .all(|conflict| conflict.field != "rank_points")
+        }
+    }
+}
+
+fn estimate_page_offset(boxes: &[OcrBox], page: CalibrationPage) -> Option<(f32, f32)> {
+    let mut candidates = Vec::new();
+    for b in boxes {
+        let key = b.key();
+        let expected = match page {
+            CalibrationPage::Ranked if has(&key, &["排位点数", "排位點數"]) => {
+                Some((0.35, 0.15))
+            }
+            CalibrationPage::Ranked
+                if has(&key, &["战斗RP总计", "戰鬥RP總計", "COMBATRPTOTAL"]) =>
+            {
+                Some((0.03, 0.59))
+            }
+            CalibrationPage::Ranked if has(&key, &["奖励RP总计", "獎勵RP總計", "BONUSRPTOTAL"]) => {
+                Some((0.36, 0.59))
+            }
+            CalibrationPage::Ranked
+                if has(&key, &["定级RP总计", "定級RP總計", "PLACEMENTRPTOTAL"]) =>
+            {
+                Some((0.70, 0.59))
+            }
+            CalibrationPage::Summary if has(&key, PLACE) => Some((0.65, 0.12)),
+            CalibrationPage::Summary if has(&key, D) => Some((nearest_column(b.x), 0.40)),
+            CalibrationPage::Summary if has(&key, K) => Some((nearest_column(b.x), 0.55)),
+            _ => None,
+        };
+        if let Some((x, y)) = expected {
+            let dx = (x - b.x).clamp(-0.03, 0.03);
+            let dy = (y - b.y).clamp(-0.03, 0.03);
+            candidates.push((dx, dy));
+        }
+    }
+    for &a in &candidates {
+        let agreeing: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|b| (a.0 - b.0).abs() <= 0.012 && (a.1 - b.1).abs() <= 0.012)
+            .collect();
+        if agreeing.len() >= 2 {
+            return Some((
+                agreeing.iter().map(|v| v.0).sum::<f32>() / agreeing.len() as f32,
+                agreeing.iter().map(|v| v.1).sum::<f32>() / agreeing.len() as f32,
+            ));
+        }
+    }
+    None
+}
+
+fn nearest_column(x: f32) -> f32 {
+    [0.03, 0.36, 0.70]
+        .into_iter()
+        .min_by(|a, b| (x - a).abs().total_cmp(&(x - b).abs()))
+        .unwrap()
+}
+
 #[test]
 fn progress_slots_after_unstretch() {
     for w in [1440, 1728, 1920, 2560] {
@@ -248,7 +409,14 @@ fn rp_amount(text: &str) -> Option<i64> {
         .next()
 }
 
-fn ranked_breakdown_total(boxes: &[OcrBox]) -> Option<i64> {
+#[derive(Default)]
+struct RankedBreakdown {
+    combat: Option<i64>,
+    bonus: Option<i64>,
+    placement: Option<i64>,
+}
+
+fn ranked_breakdown(boxes: &[OcrBox]) -> RankedBreakdown {
     let labels: &[&[&str]] = &[
         &["战斗RP总计", "戰鬥RP總計", "COMBATRPTOTAL"],
         &["奖励RP总计", "獎勵RP總計", "BONUSRPTOTAL"],
@@ -259,16 +427,18 @@ fn ranked_breakdown_total(boxes: &[OcrBox]) -> Option<i64> {
             "ENTRYRPTOTAL",
         ],
     ];
-    let mut total = 0;
+    let mut totals = [None; 3];
     for (column, names) in labels.iter().enumerate() {
         let column_right = [0.34, 0.68, 1.01][column];
-        let label = boxes.iter().find(|b| b.y > 0.45 && has(&b.key(), names))?;
+        let Some(label) = boxes.iter().find(|b| b.y > 0.45 && has(&b.key(), names)) else {
+            continue;
+        };
         let key = label.key();
         let inline = names
             .iter()
             .find_map(|name| key.split_once(name).map(|(_, after)| after))
             .and_then(rp_amount);
-        let value = inline.or_else(|| {
+        totals[column] = inline.or_else(|| {
             boxes
                 .iter()
                 .filter(|b| {
@@ -280,9 +450,18 @@ fn ranked_breakdown_total(boxes: &[OcrBox]) -> Option<i64> {
                 .filter_map(|b| Some((b.x, rp_amount(&b.key())?)))
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, value)| value)
-        })?;
-        total += value;
+        });
     }
+    RankedBreakdown {
+        combat: totals[0],
+        bonus: totals[1],
+        placement: totals[2],
+    }
+}
+
+fn ranked_breakdown_total(boxes: &[OcrBox]) -> Option<i64> {
+    let breakdown = ranked_breakdown(boxes);
+    let total = breakdown.combat? + breakdown.bonus? + breakdown.placement?;
     (-150..=1000).contains(&total).then_some(total)
 }
 
@@ -306,6 +485,26 @@ fn next_tier_progress(boxes: &[OcrBox]) -> Option<(String, i64)> {
             })?;
             (1..=1000).contains(&remaining).then_some((tier, remaining))
         })
+}
+
+fn placement_details(boxes: &[OcrBox]) -> (Option<i64>, Option<i64>) {
+    let mut score = None;
+    let mut cost = None;
+    for label in boxes.iter().filter(|b| b.x > 0.65 && b.y > 0.45) {
+        let key = label.key();
+        let target = if has(&key, ENTRY_COST) {
+            &mut cost
+        } else if has(&key, &["定级", "定級", "PLACEMENT"])
+            && !has(&key, &["RP总计", "RP總計", "RPTOTAL"])
+        {
+            &mut score
+        } else {
+            continue;
+        };
+        *target = nearby(label, boxes.iter(), |text| rp_amount(text))
+            .or_else(|| nearby_signed_rp(label, boxes.iter()));
+    }
+    (score, cost)
 }
 
 fn nearby_signed_rp<'a>(label: &OcrBox, items: impl Iterator<Item = &'a OcrBox>) -> Option<i64> {
@@ -533,6 +732,11 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
         });
     }
     if classify_ocr_screen(boxes) == OcrScreenKind::Ranked {
+        let breakdown = ranked_breakdown(boxes);
+        stats.combat_rp = breakdown.combat;
+        stats.bonus_rp = breakdown.bonus;
+        stats.placement_rp = breakdown.placement;
+        (stats.placement_score_rp, stats.entry_cost_rp) = placement_details(boxes);
         stats.breakdown_total_rp = ranked_breakdown_total(boxes);
         // Current RP is under the left edge of the bar. The right label is
         // the tier ceiling and the lower arrow shows the amount still needed.
@@ -561,21 +765,31 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
                     .filter(|b| balance_slot(b))
                     .find_map(|b| unsigned_balance(&b.key()))
             });
-            stats.rp_delta = stats.breakdown_total_rp.or_else(|| {
-                boxes
-                    .iter()
-                    .filter(|b| change_slot(b))
-                    .find_map(|b| nearby_signed_rp(b, boxes.iter()))
-            });
+            stats.top_rp_delta = boxes
+                .iter()
+                .filter(|b| change_slot(b))
+                .find_map(|b| nearby_signed_rp(b, boxes.iter()));
+            stats.rp_delta = stats.top_rp_delta.or(stats.breakdown_total_rp);
             stats.rank_tier = boxes
                 .iter()
                 .filter(|b| b.x < 0.50)
                 .find_map(|b| semantic(&b.text).rank_tier);
             if let Some((next, remaining)) = next_tier_progress(boxes) {
+                stats.next_tier = Some(next.clone());
+                stats.remaining_rp = Some(remaining);
                 stats.rank_tier = super::previous_rank_tier(&next).or(stats.rank_tier);
                 if let Some(points) = super::next_tier_threshold(&next)
                     .and_then(|threshold| threshold.checked_sub(remaining))
                 {
+                    if stats.rank_points.is_some_and(|old| old != points) {
+                        stats.field_conflicts.push(super::FieldConflict {
+                            field: "rank_points",
+                            code: "progress_balance_mismatch",
+                            message: format!(
+                                "当前积分与下一段位剩余 {remaining} RP 矛盾：进度反推为 {points} RP"
+                            ),
+                        });
+                    }
                     stats.rank_points = Some(points);
                     let language = stats
                         .rank_tier
@@ -584,10 +798,10 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
                     stats.rank_tier =
                         apex_rank::tier_for_points(points, language).or(stats.rank_tier);
                 }
-                stats.next_tier = Some(next);
             }
             stats.rank_points =
                 super::absolute_rank_points(stats.rank_tier.as_deref(), stats.rank_points);
+            super::reconcile_ranked_page(&mut stats, false);
             return stats;
         }
         let fees: Vec<_> = boxes.iter().filter(|b| has(&b.key(), ENTRY_COST)).collect();
@@ -631,9 +845,11 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
                 });
             }
         }
-        stats.rp_delta = stats.breakdown_total_rp.or(stats.rp_delta);
+        stats.top_rp_delta = stats.top_rp_delta.or(stats.rp_delta);
+        stats.rp_delta = stats.top_rp_delta.or(stats.breakdown_total_rp);
         stats.rank_points =
             super::absolute_rank_points(stats.rank_tier.as_deref(), stats.rank_points);
+        super::reconcile_ranked_page(&mut stats, false);
         return stats;
     }
     let mut anchors: Vec<_> = boxes
@@ -929,7 +1145,7 @@ fn next_tier_inversion_crosses_major_rank_boundaries() {
 }
 
 #[test]
-fn static_breakdown_total_reconciles_animated_delta_and_requires_all_columns() {
+fn static_breakdown_total_preserves_top_mismatch_and_requires_all_columns() {
     let bx = |x, y, text: &str| OcrBox {
         text: text.into(),
         x,
@@ -964,7 +1180,10 @@ fn static_breakdown_total_reconciles_animated_delta_and_requires_all_columns() {
             .collect::<Vec<_>>();
         let stats = parse_spatial_summary(&boxes, None);
         assert_eq!(stats.breakdown_total_rp, Some(expected));
-        assert_eq!(stats.rp_delta, Some(expected));
+        assert_eq!(stats.top_rp_delta, Some(-5));
+        assert_eq!(stats.rp_delta, Some(-5));
+        assert!(!stats.rp_verified);
+        assert_eq!(stats.field_conflicts[0].code, "rp_sum_mismatch");
     }
     let boxes = base
         .iter()
@@ -993,6 +1212,114 @@ fn static_breakdown_total_reconciles_animated_delta_and_requires_all_columns() {
 }
 
 #[test]
+fn placement_detail_and_progress_conflicts_name_their_fields() {
+    let mut stats = SummaryStats {
+        top_rp_delta: Some(-55),
+        combat_rp: Some(0),
+        bonus_rp: Some(0),
+        placement_rp: Some(-55),
+        placement_score_rp: Some(20),
+        entry_cost_rp: Some(-65),
+        ..Default::default()
+    };
+    super::reconcile_ranked_page(&mut stats, true);
+    assert!(!stats.rp_verified);
+    assert_eq!(stats.field_conflicts[0].field, "placement_rp");
+    assert_eq!(stats.field_conflicts[0].code, "placement_sum_mismatch");
+
+    let bx = |x, y, text: &str| OcrBox {
+        text: text.into(),
+        x,
+        y,
+        w: 0.12,
+        h: 0.02,
+    };
+    let balance_boxes = [
+        bx(0.35, 0.15, "排位点数"),
+        bx(0.44, 0.20, "-16"),
+        bx(0.42, 0.277, "总积分 12000"),
+    ];
+    assert_eq!(
+        parse_spatial_summary(&balance_boxes, None).rank_points,
+        Some(12000)
+    );
+    let stats = parse_spatial_summary(
+        &[
+            bx(0.35, 0.15, "排位点数"),
+            bx(0.44, 0.20, "-16"),
+            bx(0.44, 0.23, "失去的排位点数"),
+            bx(0.42, 0.277, "总积分 12000"),
+            bx(0.56, 0.37, "321 RP > 黄金 II"),
+        ],
+        None,
+    );
+    assert!(
+        stats
+            .field_conflicts
+            .iter()
+            .any(|conflict| conflict.code == "progress_balance_mismatch"
+                && conflict.field == "rank_points"),
+        "{stats:#?}"
+    );
+}
+
+#[test]
+fn page_calibration_is_constraint_checked_and_reset_by_geometry() {
+    let bx = |x, y, text: &str| OcrBox {
+        text: text.into(),
+        x,
+        y,
+        w: 0.08,
+        h: 0.02,
+    };
+    let ranked = || {
+        vec![
+            bx(0.35, 0.15, "排位点数"),
+            bx(0.44, 0.20, "-55"),
+            bx(0.44, 0.23, "失去的排位点数"),
+            bx(0.03, 0.59, "战斗 RP 总计"),
+            bx(0.28, 0.59, "0 RP"),
+            bx(0.36, 0.59, "奖励 RP 总计"),
+            bx(0.61, 0.59, "0 RP"),
+            bx(0.70, 0.59, "定级 RP 总计"),
+            bx(0.93, 0.59, "-55 RP"),
+        ]
+    };
+    let geometry = FrameGeometry::new(1920, 1080, crate::geometry::AspectMode::Native);
+    let mut calibrator = PageCalibrator::default();
+    let mut shifted = ranked();
+    shift_boxes(&mut shifted, (0.01, 0.01));
+    calibrator.calibrate(&mut shifted, geometry);
+    assert!((shifted[0].x - 0.35).abs() < 1e-6);
+    assert!((shifted[3].y - 0.59).abs() < 1e-6);
+
+    let mut unchanged = ranked();
+    calibrator.calibrate(&mut unchanged, geometry);
+    assert!((unchanged[0].x - 0.34).abs() < 1e-6);
+    let new_geometry = FrameGeometry::new(2560, 1440, crate::geometry::AspectMode::Native);
+    calibrator.calibrate(&mut unchanged, new_geometry);
+    assert!((unchanged[0].x - 0.35).abs() < 1e-6);
+
+    let mut invalid = ranked();
+    invalid[1].text = "-54".into();
+    shift_boxes(&mut invalid, (0.01, 0.01));
+    calibrator.calibrate(&mut invalid, geometry);
+    assert!((invalid[0].x - 0.36).abs() < 1e-6);
+
+    let mut summary = vec![
+        bx(0.66, 0.13, "小队排名"),
+        bx(0.75, 0.13, "#4"),
+        bx(0.37, 0.41, "伤害"),
+        bx(0.40, 0.47, "1800"),
+        bx(0.37, 0.56, "击杀 / 助攻 / 击倒"),
+        bx(0.40, 0.61, "5 / 5 / 5"),
+    ];
+    PageCalibrator::default().calibrate(&mut summary, geometry);
+    assert_eq!(parse_spatial_summary(&summary, None).damage, Some(1800));
+    assert!((summary[0].x - 0.65).abs() < 1e-6);
+}
+
+#[test]
 #[ignore = "requires APEX_RANKED_JPEG and the embedded PP-OCR model"]
 fn real_ranked_progress_reads_current_tier_and_static_delta() {
     use super::OcrBackend;
@@ -1001,8 +1328,10 @@ fn real_ranked_progress_reads_current_tier_and_static_delta() {
         .unwrap()
         .to_rgb8();
     let boxes = crate::ppocr::PpOcrBackend.recognize_boxes(&img).unwrap();
-    let stats = parse_spatial_summary(&boxes, None);
+    let mut stats = parse_spatial_summary(&boxes, None);
+    super::reconcile_ranked_page(&mut stats, true);
     println!("{stats:#?}");
+    assert!(stats.rp_verified, "{:?}", stats.field_conflicts);
     assert_eq!(stats.rank_tier.as_deref(), Some("钻石 IV"));
     assert_eq!(stats.next_tier.as_deref(), Some("钻石 III"));
     assert_eq!(stats.rank_points, Some(11310));

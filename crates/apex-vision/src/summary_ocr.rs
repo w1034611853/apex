@@ -601,6 +601,13 @@ fn windows_lines(img: &GrayImage) -> io::Result<Vec<OcrBox>> {
     Err(io::Error::other("No usable Windows OCR result"))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct FieldConflict {
+    pub field: &'static str,
+    pub code: &'static str,
+    pub message: String,
+}
+
 #[derive(Default, Clone, Debug, PartialEq, serde::Serialize)]
 pub struct SummaryStats {
     pub placement: Option<i64>,
@@ -615,6 +622,15 @@ pub struct SummaryStats {
     pub next_tier: Option<String>,
     pub rank_points: Option<i64>,
     pub breakdown_total_rp: Option<i64>,
+    pub top_rp_delta: Option<i64>,
+    pub combat_rp: Option<i64>,
+    pub bonus_rp: Option<i64>,
+    pub placement_rp: Option<i64>,
+    pub placement_score_rp: Option<i64>,
+    pub entry_cost_rp: Option<i64>,
+    pub remaining_rp: Option<i64>,
+    pub rp_verified: bool,
+    pub field_conflicts: Vec<FieldConflict>,
     pub legend: Option<String>,
 }
 impl SummaryStats {
@@ -633,10 +649,87 @@ impl SummaryStats {
             next_tier,
             rank_points,
             breakdown_total_rp,
+            top_rp_delta,
+            combat_rp,
+            bonus_rp,
+            placement_rp,
+            placement_score_rp,
+            entry_cost_rp,
+            remaining_rp,
             legend
         );
+        self.rp_verified |= other.rp_verified;
+        for conflict in &other.field_conflicts {
+            if !self.field_conflicts.contains(conflict) {
+                self.field_conflicts.push(conflict.clone());
+            }
+        }
     }
 }
+
+pub fn reconcile_ranked_page(stats: &mut SummaryStats, stable: bool) {
+    stats.rp_verified = false;
+    stats.field_conflicts.retain(|conflict| {
+        !matches!(
+            conflict.code,
+            "rp_sum_mismatch" | "placement_sum_mismatch" | "placement_detail_incomplete"
+        )
+    });
+    let mut conflict = |field, code, message: String| {
+        let conflict = FieldConflict {
+            field,
+            code,
+            message,
+        };
+        if !stats.field_conflicts.contains(&conflict) {
+            stats.field_conflicts.push(conflict);
+        }
+    };
+    let sum = match (stats.combat_rp, stats.bonus_rp, stats.placement_rp) {
+        (Some(combat), Some(bonus), Some(placement)) => Some(combat + bonus + placement),
+        _ => None,
+    };
+    stats.breakdown_total_rp = sum;
+    let arithmetic = match (stats.top_rp_delta, sum) {
+        (Some(top), Some(sum)) if top == sum => true,
+        (Some(top), Some(sum)) => {
+            conflict(
+                "rp_delta",
+                "rp_sum_mismatch",
+                format!("顶部净变化 {top} RP 与战斗/奖励/定级三栏之和 {sum} RP 不相等"),
+            );
+            false
+        }
+        _ => false,
+    };
+    let placement_detail = match (
+        stats.placement_rp,
+        stats.placement_score_rp,
+        stats.entry_cost_rp,
+    ) {
+        (Some(total), Some(score), Some(cost)) if total == score + cost => true,
+        (Some(total), Some(score), Some(cost)) => {
+            conflict(
+                "placement_rp",
+                "placement_sum_mismatch",
+                format!("定级 RP 总计 {total} RP 与定级分 {score} RP + 参赛花费 {cost} RP 不相等"),
+            );
+            false
+        }
+        (Some(_), None, None) => true,
+        (Some(_), score, cost) => {
+            conflict(
+                "placement_rp",
+                "placement_detail_incomplete",
+                format!("定级明细不完整：定级分 {score:?}，参赛花费 {cost:?}，无法完成算术互证"),
+            );
+            false
+        }
+        _ => true,
+    };
+    stats.rp_verified = stable && arithmetic && placement_detail;
+}
+
 pub fn player_card_image(img: &RgbImage) -> Option<RgbImage> {
     let (x, y, w, h) = crate::layout::bounds(
         img.width(),
@@ -659,11 +752,15 @@ pub fn current_rank_badge(img: &RgbImage, geometry: FrameGeometry) -> Option<Str
     if img.height() < 720 {
         return None;
     }
-    let scale = img.height() as f32 / 1080.0;
+    let (content_width, content_height) = geometry.content_size();
+    let scale = content_height as f32 / 1080.0;
     let horizontal = scale * geometry.horizontal_stretch_factor;
     let pixel = |x: u32, y: u32| {
-        let x = (img.width() as f32 / 2.0 + (x as f32 - 960.0) * horizontal).round();
-        let y = (y as f32 * scale).round();
+        let x = (content_width as f32 / 2.0
+            + (x as f32 - 960.0) * horizontal
+            + geometry.black_bars.left as f32)
+            .round();
+        let y = (y as f32 * scale + geometry.black_bars.top as f32).round();
         if x < 0.0 || y < 0.0 {
             return [0; 3];
         }
@@ -845,6 +942,7 @@ pub(crate) fn semantic(raw: &str) -> SummaryStats {
             .filter(|_| participation)
             .or_else(|| num(capture!(r"(?:参与|參與|participations):?([0-9]+)"))),
         damage: capture!(r"(?:伤害|傷害|damage(?:dealt)?):?([0-9,]+)").and_then(card_damage),
+        ..Default::default()
     }
 }
 #[test]
