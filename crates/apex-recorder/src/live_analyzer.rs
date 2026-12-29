@@ -689,6 +689,7 @@ fn enrich_ranked(
 }
 
 struct RankedFrame {
+    repeated: bool,
     at: i64,
     image: RgbImage,
     geometry: FrameGeometry,
@@ -697,13 +698,12 @@ struct RankedFrame {
 
 #[derive(Default)]
 pub(crate) struct RankedObserver {
-    active: bool,
     verified: bool,
     stable_since: Option<i64>,
     last_at: Option<i64>,
     reference: Option<[Vec<u8>; 4]>,
     best: Option<RankedFrame>,
-    previous: Option<RankedFrame>,
+    previous: [Option<RankedFrame>; 2],
     calibrator: summary_ocr::PageCalibrator,
 }
 
@@ -747,6 +747,34 @@ impl RankedObserver {
         self.reference = None;
     }
 
+    fn flush_candidates(
+        &mut self,
+        ocr: &dyn summary_ocr::OcrBackend,
+        placement: Option<i64>,
+        kills: Option<i64>,
+        assists: Option<i64>,
+    ) -> Option<SummaryStats> {
+        let [recent, older] = std::mem::take(&mut self.previous);
+        let mut candidates = [self.best.take(), recent, older];
+        if std::mem::take(&mut self.verified) {
+            return None;
+        }
+        // Stable sort keeps newest first within each confidence group.
+        candidates.sort_by_key(|frame| !frame.as_ref().is_some_and(|f| f.repeated));
+        candidates.into_iter().flatten().find_map(|frame| {
+            self.read_frame(
+                &frame.image,
+                frame.geometry,
+                ocr,
+                false,
+                true,
+                placement,
+                kills,
+                assists,
+            )
+        })
+    }
+
     fn observe_inner(
         &mut self,
         t: i64,
@@ -760,32 +788,8 @@ impl RankedObserver {
     ) -> Option<SummaryStats> {
         if !post_match {
             self.reset_stability();
-            let was_active = self.active;
-            let cached = self.best.take();
-            let previous = self.previous.take();
-            self.active = false;
-            if !was_active {
-                self.verified = false;
-                return None;
-            }
-            if self.verified {
-                self.verified = false;
-                return None;
-            }
-            return [cached, previous].into_iter().flatten().find_map(|cached| {
-                self.read_frame(
-                    &cached.image,
-                    cached.geometry,
-                    ocr,
-                    false,
-                    true,
-                    placement,
-                    kills,
-                    assists,
-                )
-            });
+            return self.flush_candidates(ocr, placement, kills, assists);
         }
-        self.active = true;
         let regions = ranked_stability_regions(img, geometry)?;
         if self
             .last_at
@@ -801,16 +805,21 @@ impl RankedObserver {
                 .all(|(old, new)| mean_absolute_difference(old, new) <= 3.0)
         });
         if !stable {
-            let old = self.best.take();
-            if !self.verified && old.is_some() && self.previous.is_none() {
-                self.previous = old;
+            if let Some(old) = self.best.take()
+                && !self.verified
+            {
+                self.previous[1] = self.previous[0].take();
+                self.previous[0] = Some(old);
             }
+        } else if let Some(best) = &mut self.best {
+            best.repeated = true;
         }
         let sharpness = frame_sharpness(img);
         if self.best.as_ref().is_none_or(|best| {
             sharpness >= best.sharpness * 0.95 || t.saturating_sub(best.at) > 1500
         }) {
             self.best = Some(RankedFrame {
+                repeated: stable,
                 at: t,
                 image: img.clone(),
                 geometry,
@@ -827,22 +836,12 @@ impl RankedObserver {
             return None;
         }
         let stats = self.read_frame(img, geometry, ocr, true, false, placement, kills, assists);
-        let previous = self.previous.take();
         if stats.is_none() {
-            self.active = false;
+            // The settled non-ranked page was already read above.
             self.best = None;
-            let old = previous?;
-            return self.read_frame(
-                &old.image,
-                old.geometry,
-                ocr,
-                false,
-                true,
-                placement,
-                kills,
-                assists,
-            );
+            return self.flush_candidates(ocr, placement, kills, assists);
         }
+        self.previous = Default::default();
         self.verified = stats.as_ref().is_some_and(|stats| stats.rp_verified);
         stats
     }
@@ -3477,6 +3476,81 @@ fn ranked_observer_early_exit_reads_the_last_cached_frame_without_verifying() {
             .iter()
             .any(|conflict| conflict.code == "early_exit_fallback")
     );
+}
+
+#[test]
+fn ranked_observer_fast_tabs_consume_recent_pair_once() {
+    struct Page;
+    impl summary_ocr::OcrBackend for Page {
+        fn read(&self, _: &GrayImage) -> std::io::Result<String> {
+            Ok(String::new())
+        }
+        fn recognize_layout(
+            &self,
+            img: &RgbImage,
+            _: apex_vision::ppocr::OcrLayout,
+        ) -> std::io::Result<Vec<summary_ocr::OcrBox>> {
+            let mut boxes = ranked_observer_test_boxes();
+            match img.get_pixel(0, 0)[0] {
+                40 => boxes[1].text = "-5".into(),
+                80 => {}
+                _ => boxes.clear(),
+            }
+            Ok(boxes)
+        }
+    }
+    // Idle keeps post_match true across tabs. Only sender closure sets it false.
+    for (first, summary_count) in [(0, 3), (0, 1), (40, 3)] {
+        let mut observer = RankedObserver::default();
+        let mut results = Vec::new();
+        let geometry = FrameGeometry::new(1920, 1080, AspectMode::Native);
+        let frames = [first, 80, 80]
+            .into_iter()
+            .chain(std::iter::repeat_n(200, summary_count));
+        for (i, pixel) in frames.enumerate() {
+            let frame = RgbImage::from_pixel(1920, 1080, image::Rgb([pixel; 3]));
+            if let Some(stats) = observer.observe_for_match(
+                i as i64 * 250,
+                &frame,
+                geometry,
+                &Page,
+                true,
+                None,
+                None,
+                None,
+            ) {
+                results.push((i, stats));
+            }
+        }
+        let close = 3 + summary_count;
+        if let Some(stats) = observer.observe_for_match(
+            close as i64 * 250,
+            &RgbImage::new(1, 1),
+            geometry,
+            &Page,
+            false,
+            None,
+            None,
+            None,
+        ) {
+            results.push((close, stats));
+        }
+        assert_eq!(
+            results.len(),
+            1,
+            "first={first}, summary_count={summary_count}"
+        );
+        let (index, stats) = results.pop().unwrap();
+        assert_eq!(index, if summary_count == 3 { 5 } else { close });
+        assert_eq!(stats.rp_delta, Some(-55));
+        assert!(!stats.rp_verified);
+        assert!(
+            stats
+                .field_conflicts
+                .iter()
+                .any(|c| c.field == "rp_delta" && c.code == "early_exit_fallback")
+        );
+    }
 }
 
 #[test]
