@@ -759,7 +759,7 @@ fn spatial() {
             ],
             None,
         );
-        assert_eq!(actual.rank_points, Some(6179));
+        assert_eq!(actual.rank_points, Some(6429));
         assert_eq!(actual.rp_delta, Some(-38));
         assert_eq!(actual.rank_tier.as_deref(), Some("黄金 III"));
         assert_eq!(actual.next_tier.as_deref(), Some("黄金 II"));
@@ -777,7 +777,7 @@ fn spatial() {
     );
     assert_eq!(
         (change.rp_delta, change.rank_tier, change.rank_points),
-        (Some(-16), Some("白金 II".into()), Some(10234))
+        (Some(-16), Some("白金 I".into()), Some(10984))
     );
     assert_eq!(
         parse_spatial_summary(&[bx(0.95, 0.10, "-48 RP")], None).rp_delta,
@@ -832,7 +832,7 @@ fn spatial() {
     let r = parse_spatial_summary(
         &[
             bx(0.3, 0.2, "Diamond III"),
-            bx(0.3, 0.25, "12,345"),
+            bx(0.3, 0.25, "13,345"),
             bx(0.6, 0.4, "TOTAL RP CHANGE"),
             bx(0.7, 0.4, "-45"),
         ],
@@ -840,7 +840,7 @@ fn spatial() {
     );
     assert_eq!(
         (r.rank_tier.as_deref(), r.rank_points, r.rp_delta),
-        (Some("Diamond III"), Some(12345), Some(-45))
+        (Some("Diamond III"), Some(13345), Some(-45))
     );
 }
 
@@ -881,7 +881,7 @@ fn next_tier_arrow_infers_current_rank_and_absolute_points() {
             (
                 Some("钻石 IV"),
                 Some("钻石 III"),
-                Some(11310),
+                Some(12060),
                 Some(-55),
                 Some(-55)
             ),
@@ -900,11 +900,11 @@ fn next_tier_inversion_crosses_major_rank_boundaries() {
         h: 0.02,
     };
     for (next, current, remaining, points) in [
-        ("钻石 IV", "白金 I", 690, 10310),
-        ("白金 IV", "黄金 I", 250, 7750),
-        ("大师", "钻石 I", 100, 14900),
-        ("Diamond IV", "Platinum I", 690, 10310),
-        ("Master", "Diamond I", 100, 14900),
+        ("钻石 IV", "白金 I", 690, 11060),
+        ("白金 IV", "黄金 I", 250, 8000),
+        ("大师", "钻石 I", 100, 15650),
+        ("Diamond IV", "Platinum I", 690, 11060),
+        ("Master", "Diamond I", 100, 15650),
     ] {
         let stats = parse_spatial_summary(
             &[
@@ -1005,7 +1005,7 @@ fn real_ranked_progress_reads_current_tier_and_static_delta() {
     println!("{stats:#?}");
     assert_eq!(stats.rank_tier.as_deref(), Some("钻石 IV"));
     assert_eq!(stats.next_tier.as_deref(), Some("钻石 III"));
-    assert_eq!(stats.rank_points, Some(11310));
+    assert_eq!(stats.rank_points, Some(12060));
     assert_eq!(stats.breakdown_total_rp, Some(-55));
     assert_eq!(stats.rp_delta, Some(-55));
 }

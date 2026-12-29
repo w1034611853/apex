@@ -80,6 +80,14 @@ pub struct RecorderStatus {
     #[serde(default)]
     pub live_rank_tier: Option<String>,
     #[serde(default)]
+    pub live_lobby_rank_tier: Option<String>,
+    #[serde(default)]
+    pub live_lobby_rank_points: Option<i64>,
+    #[serde(default)]
+    pub live_lobby_observed_at: Option<i64>,
+    #[serde(default)]
+    pub live_lobby_account_name: Option<String>,
+    #[serde(default)]
     pub live_map_name: Option<String>,
     #[serde(default)]
     pub live_rings_count: u32,
@@ -432,6 +440,10 @@ impl RecorderController {
         i.status.scene_kind = "other".into();
         i.status.match_state = "idle".into();
         i.status.live_ranked_watching = false;
+        i.status.live_lobby_rank_tier = None;
+        i.status.live_lobby_rank_points = None;
+        i.status.live_lobby_observed_at = None;
+        i.status.live_lobby_account_name = None;
         i.status.live_match_elapsed_secs = 0;
         i.stop = None;
         i.marks.clear();
@@ -1021,12 +1033,21 @@ fn ranked_worker(
                 continue;
             }
             let result = apex_store::Store::open(&db).and_then(|mut store| {
-                store.update_match_ranked_stats_for_account(
+                let source = if stats.rank_tier.is_some()
+                    && stats.rank_points.is_some()
+                    && stats.rp_delta.is_some()
+                {
+                    "verified_ranked_page"
+                } else {
+                    "ranked_breakdown"
+                };
+                store.update_match_ranked_stats_with_source_for_account(
                     &id,
                     stats.rank_tier.as_deref(),
                     stats.rank_points,
                     stats.rp_delta,
                     account_name.as_deref(),
+                    source,
                 )
             });
             let mut guard = shared.lock().unwrap();
@@ -1099,7 +1120,7 @@ fn lobby_worker(
             };
             let Ok(img) = read() else { continue };
             let reading = apex_vision::lobby::read_lobby_rank_panel(&img, &ocr);
-            let (next, backfill, image) = {
+            let (next, backfill, image, rank, account) = {
                 let mut guard = shared.lock().unwrap();
                 guard.lobby_rp.expire_image();
                 if guard.session_account_pid != pid {
@@ -1115,57 +1136,75 @@ fn lobby_worker(
                 let Some(rank) = stabilizer.observe(t, reading) else {
                     continue;
                 };
+                guard.status.live_lobby_rank_tier = Some(rank.rank_tier.clone());
+                guard.status.live_lobby_rank_points = Some(rank.rank_points);
+                guard.status.live_lobby_observed_at = Some(epoch + t);
+                let account = guard
+                    .session_account_name
+                    .clone()
+                    .or_else(|| guard.status.last_saved_account_name.clone())
+                    .or_else(|| guard.lobby_rp.owner.clone())
+                    .unwrap_or_default();
+                guard.status.live_lobby_account_name =
+                    (!account.is_empty()).then_some(account.clone());
                 let mut next = guard.lobby_rp.clone();
                 // A late return to a ranked lobby is only a fresh baseline.
                 if next.pending_match.is_some() && epoch + t - next.after_ms > 60_000 {
                     next.last = None;
                 }
                 let image = next.image.take();
-                let backfill = next.observe(rank);
-                next.owner = guard.session_account_name.clone();
-                let Some(backfill) = backfill else {
-                    guard.lobby_rp = next;
-                    continue;
-                };
-                (next, backfill, image)
+                let backfill = next.observe(rank.clone());
+                next.owner = (!account.is_empty()).then_some(account.clone());
+                (next, backfill, image, rank, account)
             };
             let result = apex_store::Store::open(&db).and_then(|mut store| {
-                store
-                    .apply_lobby_differential(
+                let recorded = !account.is_empty()
+                    && store.record_lobby_rank(
+                        &account,
+                        &rank.rank_tier,
+                        rank.rank_points,
+                        epoch + t,
+                    )?;
+                let changed = if let Some(backfill) = &backfill {
+                    store.apply_lobby_differential(
                         &backfill.match_id,
                         &backfill.rank.rank_tier,
                         backfill.rank.rank_points,
                         backfill.diff,
-                    )
-                    .map(|changed| {
-                        if changed
-                            && let Some((when, img)) = image
-                            && when.elapsed() <= Duration::from_secs(60)
-                            && let Ok(Some(mut review)) = store.review(&backfill.match_id)
-                            && review.game.needs_review
-                            && review.game.review_snapshot_path.is_none()
-                        {
-                            crate::live_analyzer::save_review_snapshot(
-                                &mut review,
-                                Some(&img),
-                                &db,
-                            );
-                            if let Some(path) = review.game.review_snapshot_path
-                                && let Err(error) =
-                                    store.attach_review_snapshot(&backfill.match_id, &path)
-                            {
-                                eprintln!("待核对快照关联失败: {error}");
-                            }
-                        }
-                        changed
-                    })
+                    )?
+                } else {
+                    false
+                };
+                if changed
+                    && let Some(backfill) = &backfill
+                    && let Some((when, img)) = image
+                    && when.elapsed() <= Duration::from_secs(60)
+                    && let Ok(Some(mut review)) = store.review(&backfill.match_id)
+                    && review.game.needs_review
+                    && review.game.review_snapshot_path.is_none()
+                {
+                    crate::live_analyzer::save_review_snapshot(&mut review, Some(&img), &db);
+                    if let Some(path) = review.game.review_snapshot_path
+                        && let Err(error) = store.attach_review_snapshot(&backfill.match_id, &path)
+                    {
+                        eprintln!("待核对快照关联失败: {error}");
+                    }
+                }
+                let actual = match &backfill {
+                    Some(backfill) => store.stats(&backfill.match_id)?,
+                    None => None,
+                };
+                Ok((recorded || changed, actual))
             });
             let mut guard = shared.lock().unwrap();
-            if matches!(result, Ok(true)) {
+            if matches!(result, Ok((true, _))) {
                 guard.status.ranked_revision += 1;
             }
-            if guard.session_account_pid != pid
-                || guard.lobby_rp.pending_match.as_ref() != Some(&backfill.match_id)
+            if guard.session_account_pid != pid {
+                continue;
+            }
+            if let Some(backfill) = &backfill
+                && guard.lobby_rp.pending_match.as_ref() != Some(&backfill.match_id)
             {
                 continue;
             }
@@ -1173,19 +1212,25 @@ fn lobby_worker(
                 guard.lobby_rp = next;
             }
             let status = &mut guard.status;
-            match result {
-                Ok(true) => {}
-                Ok(false) => continue,
+            match &result {
+                Ok((true, _)) => {}
+                Ok((false, _)) => continue,
                 Err(error) => {
                     status.last_live_error = Some(format!("大厅排位分校对失败: {error}"));
                     continue;
                 }
             }
-            if status.last_saved_match_id.as_ref() == Some(&backfill.match_id) {
+            if let Some(backfill) = backfill
+                && status.last_saved_match_id.as_deref() == Some(backfill.match_id.as_str())
+            {
+                let actual_delta = match &result {
+                    Ok((_, Some(stats))) => stats.rp_delta,
+                    _ => Some(backfill.diff),
+                };
                 status.live_rank_tier = Some(backfill.rank.rank_tier.clone());
                 status.rank_tier = Some(backfill.rank.rank_tier);
                 status.rank_points = Some(backfill.rank.rank_points);
-                status.live_rp_delta = Some(backfill.diff);
+                status.live_rp_delta = actual_delta;
                 status.live_ranked_captured = true;
                 status.refresh_overlay_prompts();
             }
@@ -1204,6 +1249,10 @@ fn bind_session_pid(s: &Shared, pid: u32) {
         guard.lobby_rp = LobbyRpTracker::default();
         guard.lobby_save_in_progress = false;
         guard.status.live_player_name = None;
+        guard.status.live_lobby_rank_tier = None;
+        guard.status.live_lobby_rank_points = None;
+        guard.status.live_lobby_observed_at = None;
+        guard.status.live_lobby_account_name = None;
     }
     guard.session_account_pid = Some(pid);
 }
@@ -2089,7 +2138,7 @@ fn recorder_status_tracks_live_identity_prompts_and_resets_per_match_cleanly() -
     struct RankedPage;
     impl apex_vision::summary_ocr::OcrBackend for RankedPage {
         fn read(&self, _: &image::GrayImage) -> std::io::Result<String> {
-            Ok("钻石 III +207 RP 总RP 11420".into())
+            Ok("钻石 III +207 RP 总RP 13120".into())
         }
     }
     let tx = ranked_worker(
@@ -2281,7 +2330,7 @@ fn lobby_worker_retries_database_failure_then_attaches_candidate() -> Result<()>
     struct Panel;
     impl apex_vision::summary_ocr::OcrBackend for Panel {
         fn read(&self, _: &image::GrayImage) -> std::io::Result<String> {
-            Ok("Platinum I Total RP 10,450".into())
+            Ok("Platinum I Total RP 11,450".into())
         }
     }
     let temp = tempfile::tempdir()?;
@@ -2291,7 +2340,7 @@ fn lobby_worker_retries_database_failure_then_attaches_candidate() -> Result<()>
     {
         let mut guard = shared.lock().unwrap();
         guard.status.match_state = "idle".into();
-        guard.lobby_rp.observe(lobby_rank(10400));
+        guard.lobby_rp.observe(lobby_rank(11400));
         guard.lobby_rp.saved(
             "a".into(),
             "One".into(),
@@ -2335,6 +2384,15 @@ fn lobby_worker_retries_database_failure_then_attaches_candidate() -> Result<()>
     assert_eq!(row.stats.unwrap().rp_delta, Some(50));
     assert!(row.game.needs_review);
     assert!(PathBuf::from(row.game.review_snapshot_path.unwrap()).is_file());
+    let status = shared.lock().unwrap().status.clone();
+    assert_eq!(status.live_lobby_rank_tier.as_deref(), Some("Platinum I"));
+    assert_eq!(status.live_lobby_rank_points, Some(11450));
+    assert_eq!(status.live_lobby_observed_at, Some(1500));
+    assert_eq!(status.live_lobby_account_name.as_deref(), Some("One"));
+    assert_eq!(
+        store.latest_lobby_rank("One")?,
+        Some(("Platinum I".into(), 11450, 1500))
+    );
     Ok(())
 }
 

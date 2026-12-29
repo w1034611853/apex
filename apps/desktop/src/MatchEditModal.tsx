@@ -56,7 +56,7 @@ export default function MatchEditModal({
       if (!(await updateMatchDetails(match.game.id, values)))
         throw new Error("未找到对局");
       await onSaved(values.account_name);
-      message.success("对局数据已更新并标记为已核对");
+      message.success("对局数据已更新，编辑字段已人工锁定");
       onClose();
     } catch (error) {
       const reason = String(error);
@@ -93,6 +93,13 @@ export default function MatchEditModal({
           style={{ marginBottom: 16 }}
         />
       )}
+      <Alert
+        type="info"
+        showIcon
+        message={`RP 来源：${match.game.rp_source || "unknown"}`}
+        description="保存后，本次编辑字段会由人工锁定，晚到识别与大厅回填不会覆盖。"
+        style={{ marginBottom: 16 }}
+      />
       {snapshot && (
         <div style={{ marginBottom: 20, textAlign: "center" }}>
           <Typography.Text type="secondary">结算快照</Typography.Text>

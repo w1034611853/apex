@@ -115,6 +115,30 @@ test("overview renders an absolute RP route when a total RP anchor exists", () =
   expect(markup).not.toContain("设初始分");
 });
 
+test("overview exposes the live lobby rank as an account RP anchor", () => {
+  const rows = structuredClone(sample.slice(0, 1)) as Row[];
+  rows[0].game.account_name = "account-a";
+  rows[0].game.ended_at = rows[0].game.started_at;
+  const markup = renderToStaticMarkup(
+    <Overview
+      rows={rows}
+      accountKey="account-a"
+      open={() => {}}
+      edit={() => {}}
+      lobbyAnchor={{
+        accountName: "account-a",
+        rankTier: "白金 II",
+        rankPoints: 10000,
+        observedAt: rows[0].game.started_at + 1000,
+      }}
+    />,
+  );
+  expect(markup).toContain("大厅实时段位");
+  expect(markup).toContain("白金 II");
+  expect(markup).toContain("10000 RP");
+  expect(markup).toContain("大厅实时总 RP 锚点");
+});
+
 test("replay renders detected R1-R6 controls and timeline analysis", () => {
   const review = structuredClone(sample[0]) as Review;
   review.ring_zones = Array.from({ length: 6 }, (_, index) => ({

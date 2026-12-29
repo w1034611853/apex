@@ -14,7 +14,7 @@ fn sample(id: &str, map: &str) -> Review {
             kills: Some(3),
             rp_delta: Some(-5),
             rank_tier: Some("钻石 III".into()),
-            rank_points: Some(12450),
+            rank_points: Some(13110),
             ..Default::default()
         }),
         combat_events: ["combat", "death", "drop"]
@@ -87,7 +87,7 @@ fn ranked_stats_arrive_after_summary_save() -> rusqlite::Result<()> {
     assert!(db.update_match_ranked_stats(
         "summary-first",
         Some("钻石 III"),
-        Some(12450),
+        Some(13110),
         Some(128),
     )?);
     assert_eq!(
@@ -97,13 +97,13 @@ fn ranked_stats_arrive_after_summary_save() -> rusqlite::Result<()> {
             assists: Some(1),
             damage: Some(664),
             rank_tier: Some("钻石 III".into()),
-            rank_points: Some(12450),
+            rank_points: Some(13110),
             rp_delta: Some(128),
             ..Default::default()
         })
     );
     assert!(db.update_match_ranked_stats("summary-first", None, None, Some(-16))?);
-    assert_eq!(db.stats("summary-first")?.unwrap().rank_points, Some(12450));
+    assert_eq!(db.stats("summary-first")?.unwrap().rank_points, Some(13110));
     assert!(!db.update_match_ranked_stats("summary-first", None, None, Some(-16))?);
     assert_eq!(db.review("summary-first")?.unwrap().game.mode, "Ranked");
     assert!(!db.update_match_ranked_stats("missing", Some("黄金"), Some(654), Some(-33))?);
@@ -242,7 +242,7 @@ fn account_migration_is_safe_for_fresh_and_v3_databases() -> rusqlite::Result<()
     let raw = rusqlite::Connection::open(&fresh)?;
     assert_eq!(
         raw.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-        9
+        10
     );
     assert_eq!(
         raw.query_row(
@@ -674,7 +674,7 @@ fn review_migration_and_manual_match_details_round_trip() -> rusqlite::Result<()
         knocks: Some(7),
         damage: Some(1800),
         rank_tier: Some("Platinum I".into()),
-        rank_points: Some(10450),
+        rank_points: Some(11450),
         rp_delta: Some(128),
         account_name: " MisakaMikoto008 ".into(),
     };
@@ -710,7 +710,7 @@ fn review_migration_and_manual_match_details_round_trip() -> rusqlite::Result<()
             stats.rank_points,
             stats.rp_delta
         ),
-        (Some("Platinum I"), Some(10450), Some(128))
+        (Some("Platinum I"), Some(11450), Some(128))
     );
     Ok(())
 }
@@ -756,7 +756,7 @@ fn hwapex_outbox_is_idempotent_and_survives_match_replacement() -> rusqlite::Res
     assert_eq!(unchanged.revision, 1);
     assert_eq!(unchanged.payload_digest, first.payload_digest);
 
-    review.stats.as_mut().unwrap().rank_points = Some(12518);
+    review.stats.as_mut().unwrap().rank_points = Some(13218);
     review.stats.as_mut().unwrap().rp_delta = Some(68);
     db.save(&review)?;
     let changed = db
@@ -829,7 +829,7 @@ fn outbox_rechecks_provenance_binding_and_revision() -> rusqlite::Result<()> {
     db.save(&review)?;
     assert!(!db.mark_hwapex_synced(&old, 1)?);
     assert_eq!(next(&db)?.unwrap().remote_account_id, "another");
-    db.apply_lobby_differential("m", "Platinum I", 10450, 128)?;
+    db.apply_lobby_differential("m", "Platinum I", 11450, 128)?;
     assert!(next(&db)?.is_none());
     db.save(&review)?;
     db.delete_account("Local")?;
@@ -849,12 +849,12 @@ fn manual_review_is_authoritative_and_preserves_other_notes() -> rusqlite::Resul
     r.game.needs_review = true;
     r.game.review_note = Some("缺少伤害".into());
     db.save(&r)?;
-    db.apply_lobby_differential("manual", "白金 I", 10450, 128)?;
+    db.apply_lobby_differential("manual", "白金 I", 11450, 128)?;
     assert_eq!(
         db.review("manual")?.unwrap().game.review_note.as_deref(),
         Some("缺少伤害；排位分待核对")
     );
-    db.apply_lobby_differential("manual", "白金 I", 10450, 128)?;
+    db.apply_lobby_differential("manual", "白金 I", 11450, 128)?;
     assert_eq!(
         db.review("manual")?.unwrap().game.review_note.as_deref(),
         Some("缺少伤害")
@@ -876,13 +876,13 @@ fn manual_review_is_authoritative_and_preserves_other_notes() -> rusqlite::Resul
         account_name: "B".into(),
     };
     assert!(db.update_match_details("manual", &details).is_err());
-    details.rank_points = Some(10450);
+    details.rank_points = Some(11450);
     db.update_match_details("manual", &details)?;
     assert!(
         db.next_hwapex_outbox_job("http://localhost:18080", "7", 0)?
             .is_none()
     );
-    assert!(!db.apply_lobby_differential("manual", "白金 I", 10480, 30)?);
+    assert!(!db.apply_lobby_differential("manual", "白金 I", 11480, 30)?);
     assert!(!db.update_match_ranked_stats("manual", None, None, Some(32))?);
     db.backfill_session_account(&["manual".into()], "C")?;
     let saved = db.review("manual")?.unwrap();
@@ -899,7 +899,7 @@ fn unchanged_lobby_total_is_not_ranked_evidence() -> rusqlite::Result<()> {
     r.game.mode = "unknown".into();
     r.stats = Some(Stats::default());
     db.save(&r)?;
-    assert!(!db.apply_lobby_differential("casual", "Platinum I", 10450, 0)?);
+    assert!(!db.apply_lobby_differential("casual", "Platinum I", 11450, 0)?);
     let saved = db.review("casual")?.unwrap();
     assert_eq!(saved.game.mode, "unknown");
     assert!(saved.stats.unwrap().rp_delta.is_none());
@@ -952,9 +952,9 @@ fn new_principal_is_the_only_destination_for_local_account() -> rusqlite::Result
 #[test]
 fn lobby_replaces_pre_match_badge_and_balance_together() -> rusqlite::Result<()> {
     for (before, start, after, end, division) in [
-        ("白金 I", 10990, "Diamond IV", 11020, 4),
-        ("钻石 IV", 11010, "Platinum I", 10980, 1),
-        ("钻石 IV", 11990, "Diamond III", 12020, 3),
+        ("白金 I", 11740, "Diamond IV", 11760, 4),
+        ("钻石 IV", 11740, "Platinum I", 11720, 1),
+        ("钻石 IV", 12740, "Diamond III", 12760, 3),
     ] {
         let mut db = Store::open(":memory:")?;
         let binding = hwapex_binding("A");
@@ -1016,5 +1016,122 @@ fn trusted_total_rp_replaces_a_contradictory_stored_division() -> rusqlite::Resu
     let stats = db.stats("rank-consistency")?.unwrap();
     assert_eq!(stats.rank_tier.as_deref(), Some("钻石 IV"));
     assert_eq!(stats.rank_points, Some(11792));
+    Ok(())
+}
+
+#[test]
+fn verified_ranked_page_never_lets_lobby_diff_replace_its_delta() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let mut review = sample("verified", "map");
+    review.game.account_name = "A".into();
+    review.stats = Some(Stats::default());
+    db.save(&review)?;
+    assert!(db.update_match_ranked_stats("verified", Some("白金 I"), Some(11740), Some(128),)?);
+    assert!(db.apply_lobby_differential("verified", "钻石 IV", 11760, 20)?);
+    let saved = db.review("verified")?.unwrap();
+    assert_eq!(saved.game.rp_source, "verified_ranked_page");
+    assert_eq!(saved.stats.as_ref().unwrap().rp_delta, Some(128));
+    assert_eq!(saved.stats.as_ref().unwrap().rank_points, Some(11760));
+    assert_eq!(saved.stats.unwrap().rank_tier.as_deref(), Some("钻石 IV"));
+    assert!(!saved.game.needs_review);
+    Ok(())
+}
+
+fn gap_match(id: &str, account: &str, started_at: i64, delta: Option<i64>) -> Review {
+    let mut review = sample(id, "map");
+    review.game.account_name = account.into();
+    review.game.started_at = started_at;
+    review.game.ended_at = Some(started_at + 40);
+    review.stats = Some(Stats {
+        rp_delta: delta,
+        ..Default::default()
+    });
+    review
+}
+
+#[test]
+fn lobby_history_backfills_only_one_unprotected_same_major_gap() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let mut missing = gap_match("missing", "A", 200, None);
+    missing.game.needs_review = true;
+    missing.game.review_note = Some("缺少伤害；排位分待核对".into());
+    for review in [
+        gap_match("known-before", "A", 100, Some(20)),
+        missing,
+        gap_match("known-after", "A", 300, Some(-10)),
+        gap_match("other-account", "B", 200, None),
+        gap_match("multi-a", "C", 100, None),
+        gap_match("multi-b", "C", 200, None),
+        gap_match("cross-major", "D", 200, None),
+        gap_match("out-of-range", "E", 200, None),
+    ] {
+        db.save(&review)?;
+    }
+    db.record_lobby_rank("A", "Platinum II", 10000, 50)?;
+    db.record_lobby_rank("A", "Platinum II", 10100, 400)?;
+    let saved = db.review("missing")?.unwrap();
+    assert_eq!(saved.stats.unwrap().rp_delta, Some(90));
+    assert_eq!(saved.game.rp_source, "lobby_diff");
+    assert_eq!(saved.game.review_note.as_deref(), Some("缺少伤害"));
+    assert!(saved.game.needs_review);
+    assert_eq!(db.stats("other-account")?.unwrap().rp_delta, None);
+
+    db.record_lobby_rank("C", "Platinum II", 10000, 50)?;
+    db.record_lobby_rank("C", "Platinum II", 10050, 400)?;
+    assert_eq!(db.stats("multi-a")?.unwrap().rp_delta, None);
+    assert_eq!(db.stats("multi-b")?.unwrap().rp_delta, None);
+
+    db.record_lobby_rank("D", "Platinum I", 11000, 50)?;
+    db.record_lobby_rank("D", "Diamond IV", 11800, 400)?;
+    assert_eq!(db.stats("cross-major")?.unwrap().rp_delta, None);
+
+    db.record_lobby_rank("E", "Platinum II", 10000, 50)?;
+    db.record_lobby_rank("E", "Platinum I", 10800, 400)?;
+    assert_eq!(db.stats("out-of-range")?.unwrap().rp_delta, None);
+    assert_eq!(
+        db.latest_lobby_rank("A")?,
+        Some(("Platinum II".into(), 10100, 400))
+    );
+    Ok(())
+}
+
+#[test]
+fn late_ranked_read_and_manual_edit_recompute_review_and_lock_fields() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let mut review = gap_match("late", "A", 100, None);
+    review.game.needs_review = true;
+    review.game.review_note = Some("缺少伤害；排位分待核对".into());
+    db.save(&review)?;
+    assert!(db.update_match_ranked_stats("late", None, None, Some(55))?);
+    let saved = db.review("late")?.unwrap();
+    assert!(saved.game.needs_review);
+    assert_eq!(saved.game.review_note.as_deref(), Some("缺少伤害"));
+
+    let details = MatchDetails {
+        map_name: "map".into(),
+        legend: "Ash".into(),
+        placement: None,
+        kills: None,
+        assists: None,
+        knocks: None,
+        damage: None,
+        rank_tier: Some("Platinum II".into()),
+        rank_points: Some(10000),
+        rp_delta: Some(55),
+        account_name: "A".into(),
+    };
+    db.update_match_details("late", &details)?;
+    let saved = db.review("late")?.unwrap();
+    assert_eq!(saved.game.rp_source, "manual");
+    assert!(
+        saved
+            .game
+            .manual_locks
+            .split(',')
+            .any(|field| field == "rp_delta")
+    );
+    assert!(!saved.game.needs_review);
+    assert!(!db.apply_lobby_differential("late", "Platinum II", 10050, -5)?);
+    assert_eq!(saved.stats.unwrap().rp_delta, Some(55));
     Ok(())
 }

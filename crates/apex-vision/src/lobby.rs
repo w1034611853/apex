@@ -9,6 +9,7 @@ use image::RgbImage;
 const RANK_PANEL: Roi = [0.015, 0.52, 0.36, 0.20];
 const RANK_TIER: Roi = [0.29166666, 0.525, 0.2777778, 0.15];
 const RANK_BADGE: Roi = [0.03611111, 0.595, 0.125, 0.3];
+const RANK_BADGE_DIVISION: Roi = [0.045, 0.75, 0.11, 0.13];
 const RANK_PROGRESS: Roi = [0.16666667, 0.67, 0.41666666, 0.2];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,7 +35,24 @@ fn panel_bounds(img: &RgbImage, [x, y, width, height]: Roi) -> Option<(u32, u32,
     ))
 }
 
-fn badge_tier(img: &RgbImage, geometry: FrameGeometry, text: &str) -> Option<String> {
+fn roman_division(text: &str) -> Option<String> {
+    static ROMAN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:^|[^A-Z])(IV|III|IIT|II|I)(?:[^A-Z]|$)").unwrap()
+    });
+    let division = ROMAN.captures(text)?.get(1)?.as_str().to_ascii_uppercase();
+    Some(if division == "IIT" {
+        "III".into()
+    } else {
+        division
+    })
+}
+
+fn badge_tier(
+    img: &RgbImage,
+    geometry: FrameGeometry,
+    text: &str,
+    ocr: &dyn OcrBackend,
+) -> Option<String> {
     let rect = panel_bounds(img, RANK_BADGE)?;
     let (pixels, width, height) = unstretch_roi_rgb(
         img.as_raw(),
@@ -50,37 +68,77 @@ fn badge_tier(img: &RgbImage, geometry: FrameGeometry, text: &str) -> Option<Str
         gold +=
             i32::from(r > 110 && g > 80 && r > b.saturating_add(50) && g > b.saturating_add(30));
     }
-    let major = if gold > 100 && gold * 4 >= cyan * 3 {
-        "黄金"
-    } else if cyan > 100 && blue * 2 < cyan {
-        "白金"
-    } else if blue > 100 {
-        "钻石"
-    } else {
+    let panel_major = summary_ocr::semantic(text)
+        .rank_tier
+        .as_deref()
+        .and_then(apex_rank::major)
+        .or_else(|| apex_rank::major(text))
+        .map(|major| major.base);
+    let mut scores = [("黄金", gold), ("白金", cyan), ("钻石", blue)];
+    for (name, score) in &mut scores {
+        if apex_rank::major(name).map(|major| major.base) == panel_major {
+            *score += 1000;
+        }
+    }
+    let (major, score) = scores.into_iter().max_by_key(|(_, score)| *score)?;
+    if score <= 100 {
         return None;
-    };
-    static ROMAN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)(?:^|\s)(IV|III|IIT|II|I)(?:\s|$)").unwrap()
-    });
-    let division = ROMAN.captures(text)?.get(1)?.as_str().to_ascii_uppercase();
-    let division = if division == "IIT" { "III" } else { &division };
+    }
+
+    let mut division_text = String::new();
+    if let Some(rect) = panel_bounds(img, RANK_BADGE_DIVISION) {
+        let (pixels, width, height) = unstretch_roi_rgb(
+            img.as_raw(),
+            img.width(),
+            rect,
+            geometry.horizontal_stretch_factor,
+        );
+        if let Some(division) = RgbImage::from_raw(width, height, pixels) {
+            let enlarged = image::imageops::resize(
+                &division,
+                width * 3,
+                height * 3,
+                image::imageops::FilterType::CatmullRom,
+            );
+            if let Ok(raw) = ocr.recognize_text(&enlarged) {
+                division_text.push_str(&raw);
+            }
+            let gray = image::imageops::grayscale(&enlarged);
+            let mask = image::GrayImage::from_fn(gray.width(), gray.height(), |x, y| {
+                image::Luma([if gray.get_pixel(x, y)[0] > 105 {
+                    0
+                } else {
+                    255
+                }])
+            });
+            if let Ok(raw) = ocr.recognize_text(&image::DynamicImage::ImageLuma8(mask).into_rgb8())
+            {
+                division_text.push('\n');
+                division_text.push_str(&raw);
+            }
+        }
+    }
+    let division = roman_division(&division_text).or_else(|| roman_division(text))?;
     Some(format!("{major} {division}"))
 }
 
 pub fn parse_lobby_rank_text(text: &str) -> Option<LobbyRank> {
     let parsed = summary_ocr::semantic(text);
     let rank_tier = parsed.rank_tier?;
-    if let Some(rank_points) = parsed.rank_points
-        && division_bounds(&rank_tier)
+    let normalized = text.replace(' ', "").to_ascii_uppercase();
+    let has_total = ["TOTALRP", "总RP", "總RP", "总积分", "總積分"]
+        .iter()
+        .any(|label| normalized.contains(label));
+    if let Some(rank_points) = parsed.rank_points.filter(|_| has_total) {
+        return division_bounds(&rank_tier)
             .is_some_and(|(minimum, maximum)| (minimum..=maximum).contains(&rank_points))
-    {
-        return Some(LobbyRank {
-            rank_tier,
-            rank_points,
-        });
+            .then_some(LobbyRank {
+                rank_tier,
+                rank_points,
+            });
     }
     static PROGRESS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)([\dG]{2,4}?)\s*(?:/|7)?\s*(500|750|1000)\s*(?:RP)?").unwrap()
+        regex::Regex::new(r"(?i)([\dG]{1,4}?)\s*(?:/|7)?\s*(500|750|1000)\s*(?:RP)?").unwrap()
     });
     let progress = PROGRESS.captures(text)?;
     let local = progress
@@ -90,9 +148,17 @@ pub fn parse_lobby_rank_text(text: &str) -> Option<LobbyRank> {
         .parse::<i64>()
         .ok()?;
     let span = progress.get(2)?.as_str().parse::<i64>().ok()?;
-    let major = apex_rank::major(&rank_tier)?;
     let floor = apex_rank::division_floor(&rank_tier)?;
-    if span != major.division_span || local >= span {
+    if apex_rank::division_span(&rank_tier) != Some(span) || local >= span {
+        return None;
+    }
+    let whole = progress.get(0)?;
+    static REMAINING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^\s*(?:RP)?\s*(?:A|▶|>|→)?\s*(\d{1,4})\s*RP").unwrap()
+    });
+    if let Some(remaining) = REMAINING.captures(&text[whole.end()..])
+        && local + remaining.get(1)?.as_str().parse::<i64>().ok()? != span
+    {
         return None;
     }
     let rank_points = floor + local;
@@ -159,7 +225,7 @@ pub fn read_lobby_rank_panel(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<Lob
         }
     }
     if summary_ocr::semantic(&text).rank_tier.is_none()
-        && let Some(tier) = badge_tier(img, geometry, &text)
+        && let Some(tier) = badge_tier(img, geometry, &text, ocr)
     {
         text = format!("{tier}\n{text}");
     }
@@ -257,27 +323,27 @@ mod tests {
     #[test]
     fn lobby_rank_requires_a_tier_and_division_consistent_total() {
         assert_eq!(
-            parse_lobby_rank_text("Platinum I Total RP 10,450"),
+            parse_lobby_rank_text("Platinum I Total RP 11,450"),
             Some(LobbyRank {
                 rank_tier: "Platinum I".into(),
-                rank_points: 10450,
+                rank_points: 11450,
             })
         );
         assert_eq!(
-            parse_lobby_rank_text("铂金 I 总积分 10450")
+            parse_lobby_rank_text("铂金 I 总积分 11450")
                 .unwrap()
                 .rank_points,
-            10450
+            11450
         );
         assert_eq!(parse_lobby_rank_text("Total RP 10,450"), None);
         assert_eq!(parse_lobby_rank_text("Platinum II Total RP 450"), None);
         assert_eq!(parse_lobby_rank_text("Platinum II Total RP 12,450"), None);
         assert_eq!(parse_lobby_rank_text("Platinum Total RP 10,450"), None);
         assert_eq!(
-            parse_lobby_rank_text("钻石 III 总积分 12310"),
+            parse_lobby_rank_text("钻石 III 总积分 13110"),
             Some(LobbyRank {
                 rank_tier: "钻石 III".into(),
-                rank_points: 12310,
+                rank_points: 13110,
             })
         );
         assert_eq!(
@@ -286,7 +352,7 @@ mod tests {
                 .rank_points,
             6179
         );
-        assert_eq!(parse_lobby_rank_text("黄金 III 总积分 6679"), None);
+        assert_eq!(parse_lobby_rank_text("黄金 III 总积分 6750"), None);
         assert_eq!(parse_lobby_rank_text("钻石 III 总积分 11792"), None);
         assert_eq!(
             parse_lobby_rank_text("钻石 IV 总积分 11792")
@@ -303,7 +369,7 @@ mod tests {
         }
         fn full_frame(&self, img: &GrayImage) -> io::Result<String> {
             assert!(img.width() >= 450 && img.height() >= 90);
-            Ok("Platinum I Total RP 10,450".into())
+            Ok("Platinum I Total RP 11,450".into())
         }
     }
 
@@ -321,7 +387,7 @@ mod tests {
                 reading
                     .unwrap_or_else(|| panic!("no lobby rank for {mode:?}"))
                     .rank_points,
-                10450
+                11450
             );
         }
     }
@@ -332,28 +398,72 @@ mod tests {
             parse_lobby_rank_text("黄金 III 467 / 750 RP 283 RP"),
             Some(LobbyRank {
                 rank_tier: "黄金 III".into(),
-                rank_points: 6217,
+                rank_points: 6467,
             })
         );
         assert_eq!(
             parse_lobby_rank_text("钻石 IV 792 / 1000 RP 208 RP")
                 .unwrap()
                 .rank_points,
-            11792
+            12542
         );
         assert_eq!(parse_lobby_rank_text("黄金 III 467 / 1000 RP"), None);
         assert_eq!(
             parse_lobby_rank_text("黄金 III 4677750 283")
                 .unwrap()
                 .rank_points,
-            6217
+            6467
         );
-        assert_eq!(parse_lobby_rank_text("黄金 III 7750 283"), None);
+        assert_eq!(parse_lobby_rank_text("黄金 III 1000/750 RP"), None);
         assert_eq!(
             parse_lobby_rank_text("黄金 III 4G7/750 A283RP")
                 .unwrap()
                 .rank_points,
-            6217
+            6467
+        );
+        for (text, expected) in [
+            ("钻石 IV 0/1000 1000 RP", 11750),
+            ("钻石 IV 5 / 1000 RP 995 RP", 11755),
+            ("黄金 I 9/750 741 RP", 7509),
+            ("Platinum II 0/1000", 9750),
+        ] {
+            assert_eq!(parse_lobby_rank_text(text).unwrap().rank_points, expected);
+        }
+        assert_eq!(parse_lobby_rank_text("钻石 IV 5/1000 990 RP"), None);
+        assert_eq!(parse_lobby_rank_text("Platinum II 5/750"), None);
+    }
+
+    #[test]
+    fn badge_division_uses_a_separate_three_times_ocr_crop() {
+        struct Badge {
+            sizes: std::sync::Mutex<Vec<(u32, u32)>>,
+        }
+        impl OcrBackend for Badge {
+            fn read(&self, _: &GrayImage) -> io::Result<String> {
+                Ok(String::new())
+            }
+            fn full_frame(&self, img: &GrayImage) -> io::Result<String> {
+                self.sizes.lock().unwrap().push(img.dimensions());
+                Ok((img.dimensions() == (210, 141))
+                    .then_some("IV")
+                    .unwrap_or("")
+                    .into())
+            }
+        }
+        let ocr = Badge {
+            sizes: Default::default(),
+        };
+        let img = RgbImage::from_pixel(640, 360, image::Rgb([0, 0, 255]));
+        let tier = badge_tier(
+            &img,
+            FrameGeometry::new(640, 360, AspectMode::Native),
+            "Total RP",
+            &ocr,
+        );
+        assert_eq!(tier.as_deref(), Some("钻石 IV"));
+        assert_eq!(
+            ocr.sizes.lock().unwrap().as_slice(),
+            &[(210, 141), (210, 141)]
         );
     }
 
@@ -370,14 +480,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rank.rank_tier, "黄金 III");
-        assert_eq!(rank.rank_points, 6217);
+        assert_eq!(rank.rank_points, 6467);
     }
 
     #[test]
     fn two_consistent_readings_are_required() {
         let rank = LobbyRank {
             rank_tier: "Platinum I".into(),
-            rank_points: 10450,
+            rank_points: 11450,
         };
         let mut stabilizer = LobbyRankStabilizer::default();
         assert_eq!(stabilizer.observe(0, Some(rank.clone())), None);

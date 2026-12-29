@@ -36,7 +36,7 @@ test("match edits and snapshots use the Tauri IPC contract", async () => {
     knocks: 7,
     damage: 1800,
     rank_tier: "Platinum I",
-    rank_points: 10450,
+    rank_points: 11450,
     rp_delta: 128,
     account_name: "MisakaMikoto008",
   };

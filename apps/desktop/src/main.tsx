@@ -87,6 +87,7 @@ import {
   timelineRings,
 } from "./ringAnalysis";
 import { RpTrendCard } from "./RpTrendCard";
+import type { LobbyRpAnchor } from "./rpTrend";
 import {
   PlayableMask,
   isPlayableHeatPoint,
@@ -149,12 +150,14 @@ export function Overview({
   edit,
   totals,
   accountKey = ALL_ACCOUNTS,
+  lobbyAnchor,
 }: {
   rows: Row[];
   open: (id: string) => void;
   edit: (row: Row) => void;
   totals?: Totals;
   accountKey?: string;
+  lobbyAnchor?: LobbyRpAnchor | null;
 }) {
   const a = totals ?? aggregate(rows);
   const multiple = new Set(rows.map((r) => r.game.account_name)).size > 1;
@@ -164,6 +167,15 @@ export function Overview({
   const [group, set] = useState("传奇");
   return (
     <>
+      {lobbyAnchor && (
+        <Alert
+          type="success"
+          showIcon
+          message={`大厅实时段位 · ${lobbyAnchor.rankTier} · ${lobbyAnchor.rankPoints} RP`}
+          description="该读数已按当前账号作为 RP 趋势的最新真实锚点。"
+          style={{ marginBottom: 16 }}
+        />
+      )}
       <div className="metrics">
         {Object.entries({
           总场次: a.total,
@@ -186,7 +198,12 @@ export function Overview({
         {multiple ? (
           <Card title="RP 趋势">请选择单个账号查看 RP 趋势</Card>
         ) : (
-          <RpTrendCard key={trendKey} rows={rows} accountKey={trendKey} />
+          <RpTrendCard
+            key={trendKey}
+            rows={rows}
+            accountKey={trendKey}
+            lobbyAnchor={lobbyAnchor}
+          />
         )}
         <Card
           className="match-distribution-card"
@@ -919,6 +936,10 @@ type LiveStatus = {
   live_player_name?: string | null;
   live_legend?: string | null;
   live_rank_tier?: string | null;
+  live_lobby_rank_tier?: string | null;
+  live_lobby_rank_points?: number | null;
+  live_lobby_observed_at?: number | null;
+  live_lobby_account_name?: string | null;
   live_map_name?: string | null;
   live_rings_count?: number;
   live_match_elapsed_secs?: number;
@@ -978,11 +999,13 @@ function RecorderPanel({
   loaded,
   save,
   configure,
+  onLobbyRank,
 }: {
   visible: boolean;
   refresh: (id?: string, savedAccount?: string) => void;
   onRecordingChange: (recording: boolean) => void;
   onActiveChange: (active: boolean) => void;
+  onLobbyRank: (anchor: LobbyRpAnchor | null) => void;
   settings: Preferences;
   loaded: boolean;
   save: (next: Preferences) => void;
@@ -1024,6 +1047,29 @@ function RecorderPanel({
     onRecordingChange(recording);
     onActiveChange(active);
   }, [recording, active, onActiveChange, onRecordingChange]);
+  useEffect(() => {
+    if (
+      s.live_lobby_rank_tier &&
+      s.live_lobby_rank_points != null &&
+      s.live_lobby_observed_at != null &&
+      s.live_lobby_account_name != null
+    ) {
+      onLobbyRank({
+        accountName: s.live_lobby_account_name,
+        rankTier: s.live_lobby_rank_tier,
+        rankPoints: s.live_lobby_rank_points,
+        observedAt: s.live_lobby_observed_at,
+      });
+    } else {
+      onLobbyRank(null);
+    }
+  }, [
+    s.live_lobby_rank_tier,
+    s.live_lobby_rank_points,
+    s.live_lobby_observed_at,
+    s.live_lobby_account_name,
+    onLobbyRank,
+  ]);
   useEffect(() => {
     if (visible) void probeHardware();
   }, [visible]);
@@ -1194,6 +1240,12 @@ function RecorderPanel({
           <Tag>
             场景 · {s.scene_kind || "等待"} / 对局 · {s.match_state || "空闲"}
           </Tag>
+          {s.live_lobby_rank_tier && s.live_lobby_rank_points != null && (
+            <Tag color="green">
+              大厅已读 · {s.live_lobby_rank_tier} · {s.live_lobby_rank_points}{" "}
+              RP
+            </Tag>
+          )}
           <Tag color={s.saved_matches_count ? "green" : "default"}>
             已保存 {s.saved_matches_count ?? 0} 局
           </Tag>
@@ -1638,6 +1690,7 @@ export function App() {
     [activationOpen, setActivationOpen] = useState(false),
     [recording, setRecording] = useState(false),
     [recorderActive, setRecorderActive] = useState(false),
+    [lobbyAnchor, setLobbyAnchor] = useState<LobbyRpAnchor | null>(null),
     [savingPreferences, setSavingPreferences] = useState(false),
     [revision, setRevision] = useState(0),
     [id, choose] = useState(""),
@@ -2025,6 +2078,7 @@ export function App() {
           }
           onRecordingChange={setRecording}
           onActiveChange={setRecorderActive}
+          onLobbyRank={setLobbyAnchor}
           settings={settings}
           loaded={preferencesLoaded && !savingPreferences}
           save={savePreferences}
@@ -2099,6 +2153,11 @@ export function App() {
               edit={setEditing}
               totals={totals}
               accountKey={account}
+              lobbyAnchor={
+                account !== ALL_ACCOUNTS && lobbyAnchor?.accountName === account
+                  ? lobbyAnchor
+                  : null
+              }
             />
           </>
         ) : (

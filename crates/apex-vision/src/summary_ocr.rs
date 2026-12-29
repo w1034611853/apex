@@ -414,18 +414,18 @@ fn previous_major_name(next: &str) -> Option<&'static str> {
         (3000, true, _) => "Bronze",
         (3000, false, true) => "青銅",
         (3000, false, false) => "青铜",
-        (5000, true, _) => "Silver",
-        (5000, false, true) => "白銀",
-        (5000, false, false) => "白银",
-        (8000, true, _) => "Gold",
-        (8000, false, true) => "黃金",
-        (8000, false, false) => "黄金",
-        (11000, true, _) => "Platinum",
-        (11000, false, true) => "鉑金",
-        (11000, false, false) => "白金",
-        (15000, true, _) => "Diamond",
-        (15000, false, true) => "鑽石",
-        (15000, false, false) => "钻石",
+        (5250, true, _) => "Silver",
+        (5250, false, true) => "白銀",
+        (5250, false, false) => "白银",
+        (8250, true, _) => "Gold",
+        (8250, false, true) => "黃金",
+        (8250, false, false) => "黄金",
+        (11750, true, _) => "Platinum",
+        (11750, false, true) => "鉑金",
+        (11750, false, false) => "白金",
+        (15750, true, _) => "Diamond",
+        (15750, false, true) => "鑽石",
+        (15750, false, false) => "钻石",
         _ => return None,
     })
 }
@@ -443,12 +443,12 @@ pub(crate) fn previous_rank_tier(next: &str) -> Option<String> {
             _ => return None,
         });
     }
-    (base == 15000).then(|| format!("{} I", previous_major_name(next).unwrap()))
+    (base == 15750).then(|| format!("{} I", previous_major_name(next).unwrap()))
 }
 
 pub(crate) fn next_tier_threshold(next: &str) -> Option<i64> {
     let base = rank_base(next)?;
-    apex_rank::division_floor(next).or_else(|| (base == 15000).then_some(base))
+    apex_rank::division_floor(next).or_else(|| (base == 15750).then_some(base))
 }
 
 pub fn absolute_rank_points(tier: Option<&str>, points: Option<i64>) -> Option<i64> {
@@ -852,17 +852,17 @@ fn localized_screens() {
     for (summary, rank, tier) in [
         (
             "第3名 传奇：恶灵 击杀4 助攻2 参与1 伤害1620 存活时间12:34",
-            "钻石 III 排位分 +128 总积分12450",
+            "钻石 III 排位分 +128 总积分13110",
             "钻石 III",
         ),
         (
             "3/20 傳奇：惡靈 擊殺4 助攻2 參與1 傷害1620 生存時間12:34",
-            "鑽石 IV +128 積分 總積分 12450",
-            "鑽石 IV",
+            "鑽石 III +128 積分 總積分 13110",
+            "鑽石 III",
         ),
         (
             "#3 Legend: Wraith KILLS 4 ASSISTS 2 PARTICIPATIONS 1 DAMAGE 1620 SURVIVED 12:34",
-            "Diamond III +128 RP Total RP 12,450",
+            "Diamond III +128 RP Total RP 13,110",
             "Diamond III",
         ),
     ] {
@@ -879,7 +879,7 @@ fn localized_screens() {
                 s.rp_delta,
                 s.rank_points
             ],
-            [3, 4, 2, 1, 1620, 754, 128, 12450].map(Some)
+            [3, 4, 2, 1, 1620, 754, 128, 13110].map(Some)
         );
         assert_eq!(s.rank_tier.as_deref(), Some(tier));
         assert!(s.legend.is_some());
@@ -938,7 +938,7 @@ fn squad_ocr_isolates_player_and_merges_rank() {
                     "小队排名 第 1 击杀/助攻/击倒 5/5/5 造成伤害 1,800 生存时间 13:08"
                 }
                 (2000, 1125) if img.get_pixel(0, 0)[0] == 1 => {
-                    "Diamond III +128 RP Total RP 12,450"
+                    "Diamond III +128 RP Total RP 13,110"
                 }
                 _ => panic!("unexpected OCR region"),
             }
@@ -961,7 +961,7 @@ fn squad_ocr_isolates_player_and_merges_rank() {
     );
     assert_eq!(
         (stats.rp_delta, stats.rank_points),
-        (Some(128), Some(12450))
+        (Some(128), Some(13110))
     );
 }
 
@@ -1000,11 +1000,12 @@ fn division_local_and_implausible_total_rp_are_rejected() {
         ("Platinum I", 951, None),
         ("白金 I", 203, None),
         ("白金", 203, None),
-        ("钻石 IV", 11203, Some(11203)),
+        ("钻石 IV", 11203, None),
+        ("钻石 IV", 11803, Some(11803)),
         ("钻石 IV", 999, None),
         ("钻石 IV", 11999, Some(11999)),
         ("大师", 14999, None),
-        ("大师", 15000, Some(15000)),
+        ("大师", 15750, Some(15750)),
     ] {
         assert_eq!(
             absolute_rank_points(Some(tier), Some(points)),
