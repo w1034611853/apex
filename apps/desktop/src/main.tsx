@@ -901,6 +901,7 @@ export function Replay({ r }: { r: Review }) {
         open={reelOpen}
         videoPath={path}
         durationMs={duration}
+        offsetMs={r.game.video_start_ms}
         events={r.combat_events}
         onClose={() => setReelOpen(false)}
       />

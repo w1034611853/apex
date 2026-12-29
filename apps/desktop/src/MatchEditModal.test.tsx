@@ -113,3 +113,36 @@ test("delete confirmation defaults to removing video and refreshes after deletio
   await act(async () => root.unmount());
   container.remove();
 });
+
+test.each([true, false])(
+  "import defaults to keeping the original (shared %s)",
+  async (shared) => {
+    const match = structuredClone(sample[0]) as Row;
+    Object.assign(match.game, {
+      capture: "import",
+      shared_video: shared,
+      video_path: "D:/original.mp4",
+    });
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    await act(async () =>
+      root.render(
+        <MatchEditModal
+          match={match}
+          open
+          onClose={() => {}}
+          onSaved={() => {}}
+        />,
+      ),
+    );
+    const checkbox = container.querySelector<HTMLInputElement>(
+      'input[type="checkbox"]',
+    )!;
+    expect(checkbox.checked).toBe(false);
+    expect(checkbox.disabled).toBe(shared);
+    expect(container.textContent).toContain("D:/original.mp4");
+    if (shared) expect(container.textContent).toContain("多局共用");
+    await act(async () => root.unmount());
+    container.remove();
+  },
+);

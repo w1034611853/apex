@@ -231,3 +231,30 @@ test("a custom timestamp can be selected without automatic events", async () => 
   ).toContain("已选 1 个高光");
   expect(document.body.textContent).toContain("00:34 – 00:46");
 });
+
+test("second imported match uses original timestamps for automatic and manual clips", async () => {
+  await render(
+    <HighlightReelModal
+      open
+      videoPath="original.mp4"
+      durationMs={600000}
+      offsetMs={1200000}
+      events={[{ ...hits[0], timestamp_ms: 1250000 }]}
+      onClose={() => {}}
+    />,
+  );
+  expect(document.body.textContent).toContain("20:42 – 20:54");
+  await changeInput("自定义高光秒数", 50);
+  await click(button("添加"));
+  await click(button("导出高光 MP4"));
+  expect(invoke).toHaveBeenCalledWith(
+    "export_highlight_reel",
+    expect.objectContaining({
+      durationSec: 1800,
+      events: [
+        expect.objectContaining({ ts_s: 1250 }),
+        expect.objectContaining({ ts_s: 1250 }),
+      ],
+    }),
+  );
+});

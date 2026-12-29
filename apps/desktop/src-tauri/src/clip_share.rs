@@ -64,12 +64,13 @@ pub async fn export_highlight_reel(
     app: AppHandle,
     source_video: PathBuf,
     duration_sec: f64,
+    start_sec: Option<f64>,
     events: Vec<HighlightEvent>,
     pre_padding_s: Option<f64>,
     post_padding_s: Option<f64>,
     merge_gap_s: Option<f64>,
 ) -> Result<ReelResult> {
-    let request = highlight_request(
+    let mut request = highlight_request(
         &source_video,
         &output_dir(&app),
         duration_sec,
@@ -78,6 +79,16 @@ pub async fn export_highlight_reel(
         post_padding_s,
         merge_gap_s,
     )?;
+    if let Some(start) = start_sec {
+        if !start.is_finite() || start < 0. || start >= duration_sec {
+            return Err("导入对局时间范围无效".into());
+        }
+        request.clips.retain_mut(|clip| {
+            clip.start_s = clip.start_s.max(start);
+            clip.duration_s = clip.end_s - clip.start_s;
+            clip.duration_s > 0.
+        });
+    }
     tauri::async_runtime::spawn_blocking(move || {
         export_reel(request).map_err(|error| format!("{error:#}"))
     })

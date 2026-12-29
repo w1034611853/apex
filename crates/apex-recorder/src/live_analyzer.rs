@@ -138,11 +138,10 @@ impl Snapshot {
         }
         macro_rules! vote {
             ($field:ident,$live:expr,$damage:expr) => {
-                self.summary.$field = self.votes.$field.choose(
-                    [full.$field.take(), local.$field, shape.$field],
-                    $live,
-                    $damage,
-                )
+                let values = [full.$field.take(), local.$field, shape.$field];
+                if values.iter().any(Option::is_some) {
+                    self.summary.$field = self.votes.$field.choose(values, $live, $damage);
+                }
             };
         }
         vote!(kills, self.elims, false);
@@ -223,6 +222,11 @@ pub(crate) fn select_account_name(
 
 impl Snapshot {
     fn merge_squad(&mut self, members: Vec<summary_ocr::SummarySquadMember>) {
+        if members.iter().any(|m| m.is_local) {
+            for old in &mut self.squad_members {
+                old.is_local = false;
+            }
+        }
         for member in members {
             let key = spectator::normalized_name(&member.player_name);
             if let Some(old) = self
@@ -234,7 +238,9 @@ impl Snapshot {
                     old.player_name = member.player_name;
                 }
                 old.legend = member.legend.or_else(|| old.legend.clone());
-                old.is_local |= member.is_local;
+                if member.is_local {
+                    old.is_local = true;
+                }
                 old.kills = member.kills.or(old.kills);
                 old.assists = member.assists.or(old.assists);
                 old.knocks = member.knocks.or(old.knocks);
@@ -438,9 +444,7 @@ impl PlayerIdentity {
                 if let Some(map) = header.map {
                     snap.declare_map(map);
                 }
-                if header.mode != GameMode::Unknown
-                    && (snap.mode == GameMode::Unknown || header.mode == GameMode::Ranked)
-                {
+                if header.mode != GameMode::Unknown && snap.mode == GameMode::Unknown {
                     snap.mode = header.mode;
                 }
             }
@@ -457,7 +461,8 @@ impl PlayerIdentity {
                 self.last_name = Some(name);
             }
         }
-        if let Some(tier) = row.rank(img) {
+        let allow_badge = !data.lock().unwrap().mode.is_explicitly_non_ranked();
+        if allow_badge && let Some(tier) = row.rank(img) {
             data.lock().unwrap().pre_rank = Some(tier);
         }
         // A large name can be the teammate's pick. Only corroborate a
@@ -613,10 +618,33 @@ fn reference_pixel(
         .copied()
 }
 
+pub(crate) fn settlement_row(g: FrameGeometry) -> u32 {
+    g.black_bars.top + (g.content_size().1 as f32 * 45. / 1080.).round() as u32
+}
+pub(crate) fn settlement_strip(row: &[u8], g: FrameGeometry) -> bool {
+    let (w, h) = g.content_size();
+    let scale = h as f32 / 1080. * g.horizontal_stretch_factor;
+    [
+        30. * scale,
+        w as f32 / 2. + 110. * scale,
+        w as f32 / 2. + 240. * scale,
+    ]
+    .into_iter()
+    .filter(|x| {
+        let i = (g.black_bars.left as usize + x.round() as usize) * 4;
+        row.get(i..i + 3)
+            .is_some_and(|p| tab_color(p[2], p[1], p[0]))
+    })
+    .count()
+        >= 2
+}
+fn tab_color(r: u8, g: u8, b: u8) -> bool {
+    g > r.saturating_add(25) && g > b && b > r && (65..130).contains(&g)
+}
 fn summary_tab(img: &RgbImage, geometry: FrameGeometry, x: u32, anchor: layout::Anchor) -> bool {
     reference_pixel(img, geometry, x, 45, anchor).is_some_and(|pixel| {
         let [r, g, b] = pixel.0;
-        g > r.saturating_add(25) && g > b && b > r && (65..130).contains(&g)
+        tab_color(r, g, b)
     })
 }
 
@@ -1295,6 +1323,9 @@ impl Snapshot {
             .collect();
         let mut review = Review {
             game: Match {
+                session_start_ms: None,
+                shared_video: false,
+                video_start_ms: 0,
                 id: format!("apex-{start}"),
                 started_at: start,
                 ended_at: Some(end),
@@ -1933,6 +1964,14 @@ pub(crate) type ReadFrame = Box<dyn FnOnce() -> Result<RgbImage> + Send>;
 type ReadTail = Box<dyn FnOnce() -> Result<GrayImage> + Send>;
 
 pub(crate) const SETTLEMENT_SAMPLE_INTERVAL_MS: i64 = 50;
+pub(crate) fn settlement_probe_due(ms: i64, next: &mut i64, post: bool, normal_due: bool) -> bool {
+    if post || ms < *next {
+        return false;
+    }
+    *next = (ms / SETTLEMENT_SAMPLE_INTERVAL_MS + 1) * SETTLEMENT_SAMPLE_INTERVAL_MS;
+    // The ordinary full-frame worker already tests the same tabs.
+    !normal_due
+}
 const FLASH_OCR_INTERVAL_MS: i64 = 100;
 const FLASH_FRAME_CAPACITY: usize = 4;
 
@@ -1984,26 +2023,34 @@ pub(crate) fn spawn_flash_capture(
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         low_priority();
-        let mut recent = VecDeque::new();
+        let mut recent = VecDeque::<FlashFrame>::new();
+        let mut scheduled = None;
         let mut pending = VecDeque::new();
         let mut previous: Option<GrayImage> = None;
         let mut next_ocr = 0;
         for (t, read) in rx {
+            if recent.back().is_some_and(|last| last.reading.t >= t) {
+                continue;
+            }
             drain_flash(&mut pending, &tx);
             let Ok(img) = read() else { continue };
+            if img.width() == 0 {
+                continue;
+            }
             let img = Arc::new(img);
             let geometry = session.get(img.width(), img.height(), aspect_mode);
-            let small = imageops::resize(
-                img.as_ref(),
-                (img.width() / 4).max(1),
-                (img.height() / 4).max(1),
-                Triangle,
-            );
-            let thumb = imageops::grayscale(&small);
+            // A sparse luminance grid is sufficient for transition detection.
+            let thumb = GrayImage::from_fn(96, 54, |x, y| {
+                let [r, g, b] = img.get_pixel(x * img.width() / 96, y * img.height() / 54).0;
+                image::Luma([((r as u16 + 2 * g as u16 + b as u16) / 4) as u8])
+            });
             let mean = thumb.as_raw().iter().map(|&v| v as u64).sum::<u64>() as f32
                 / thumb.len().max(1) as f32;
             if mean < 3.0 {
-                if let Some(frame) = recent.back().cloned() {
+                if let Some(frame) = recent.back().cloned()
+                    && scheduled != Some(frame.reading.t)
+                {
+                    scheduled = Some(frame.reading.t);
                     queue_flash(&mut pending, &frame, true);
                 }
                 previous = None;
@@ -2023,7 +2070,11 @@ pub(crate) fn spawn_flash_capture(
                     force: false,
                 },
             };
-            if changed && let Some(old) = recent.back() {
+            if changed
+                && let Some(old) = recent.back()
+                && scheduled != Some(old.reading.t)
+            {
+                scheduled = Some(old.reading.t);
                 queue_flash(&mut pending, old, true);
             }
             if recent.len() == FLASH_FRAME_CAPACITY {
@@ -2031,20 +2082,19 @@ pub(crate) fn spawn_flash_capture(
             }
             recent.push_back(frame.clone());
             if t >= next_ocr {
+                scheduled = Some(t);
                 queue_flash(&mut pending, &frame, false);
                 next_ocr = t + FLASH_OCR_INTERVAL_MS;
             }
             previous = Some(thumb);
             drain_flash(&mut pending, &tx);
         }
-        let mut final_frames = recent
-            .iter()
-            .chain(pending.iter())
-            .cloned()
-            .collect::<Vec<_>>();
-        final_frames.sort_by_key(|frame| std::cmp::Reverse(frame.reading.t));
-        final_frames.dedup_by_key(|frame| frame.reading.t);
-        for mut frame in final_frames.into_iter().take(FLASH_FRAME_CAPACITY) {
+        if let Some(last) = recent.back()
+            && scheduled != Some(last.reading.t)
+        {
+            queue_flash(&mut pending, last, true);
+        }
+        for mut frame in pending {
             frame.reading.force = true;
             if tx.send(frame.reading).is_err() {
                 break;
@@ -2243,6 +2293,15 @@ impl LiveMatchAnalyzer {
             .summary_player_name
             .clone()
             .or_else(|| s.player_name.clone());
+        if s.mode.is_explicitly_non_ranked() && !s.summary.rp_verified {
+            s.pre_rank = None;
+            s.summary.rank_tier = None;
+            s.summary.rank_points = None;
+            s.summary.rp_delta = None;
+        }
+        if s.summary.rp_verified {
+            s.mode = GameMode::Ranked;
+        }
         s.rank_from_badge = s.summary.rank_tier.is_none() && s.pre_rank.is_some();
         s.summary.legend = s.legend.map(str::to_owned);
         s.summary.rank_tier = s.summary.rank_tier.or(s.pre_rank.take());
@@ -2284,7 +2343,7 @@ impl LiveMatchAnalyzer {
             snap.player_name = Some(name.clone());
         }
         let (tx, rx) = sync_channel::<(i64, ReadFrame, bool)>(1);
-        let (flash_tx, flash_rx) = sync_channel::<(i64, ReadFrame)>(2);
+        let (flash_tx, flash_rx) = sync_channel::<(i64, ReadFrame)>(FLASH_FRAME_CAPACITY);
         let (map_tx, map_rx) = sync_channel::<(i64, Arc<RgbImage>, bool, FrameGeometry)>(1);
         let (ocr_tx, ocr_rx) = sync_channel::<OcrFrame>(2);
         let flash_ocr_tx = ocr_tx.clone();
@@ -2556,7 +2615,7 @@ impl LiveMatchAnalyzer {
                         if let Some(mode) = boxes.iter().filter(|b| b.y < 0.22).find_map(|b| {
                             let mode = apex_vision::game_mode::parse_game_mode(&b.text);
                             (mode != GameMode::Unknown).then_some(mode)
-                        }) && (snap.mode == GameMode::Unknown || mode == GameMode::Ranked)
+                        }) && snap.mode == GameMode::Unknown
                         {
                             snap.mode = mode;
                         }
@@ -2756,6 +2815,26 @@ impl LiveMatchAnalyzer {
     }
     pub fn submit_tail(&self, t: i64, read: ReadTail) -> bool {
         self.tail_tx.try_send((t, read)).is_ok()
+    }
+    pub(crate) fn probe(
+        &self,
+        t: i64,
+        g: FrameGeometry,
+        strip: impl FnOnce() -> Result<Vec<u8>> + Send + 'static,
+        read: ReadFrame,
+    ) -> bool {
+        self.flash_tx
+            .try_send((
+                t,
+                Box::new(move || {
+                    if settlement_strip(&strip()?, g) {
+                        read()
+                    } else {
+                        Ok(RgbImage::new(0, 0))
+                    }
+                }),
+            ))
+            .is_ok()
     }
     pub fn submit(&self, t: i64, read: ReadFrame, post: bool) -> bool {
         if post {
@@ -3230,38 +3309,54 @@ fn summary_flash_150ms_drains_into_original_match() -> Result<()> {
             Ok(boxes)
         }
     }
-    let engine = LiveMatchAnalyzer::spawn(10000, SummaryPage, Vec::new);
-    for (t, pixel) in [(0, 0), (50, 100), (100, 100), (150, 0)] {
-        let img = RgbImage::from_pixel(1920, 1080, image::Rgb([pixel; 3]));
-        loop {
-            let frame = img.clone();
-            if engine.submit(t, Box::new(move || Ok(frame)), true) {
-                break;
+    for phase in [0, 17, 42] {
+        let engine = LiveMatchAnalyzer::spawn(10000, SummaryPage, Vec::new);
+        let g = FrameGeometry::new(1920, 1080, AspectMode::Auto);
+        assert_eq!(settlement_row(g), 45);
+        let mut next = 0;
+        for tick in 0..=4 {
+            let t = 1000 + phase + tick * 50;
+            if !settlement_probe_due(t, &mut next, false, tick == 0) {
+                continue;
             }
-            thread::yield_now();
+            let flash = (1050..1200).contains(&t);
+            let strip = if flash { [70, 100, 20, 255] } else { [0; 4] };
+            assert!(engine.probe(
+                t,
+                g,
+                move || Ok(strip.repeat(1920)),
+                Box::new(move || {
+                    assert!(flash);
+                    Ok(RgbImage::from_pixel(1920, 1080, image::Rgb([100; 3])))
+                })
+            ));
+            thread::sleep(std::time::Duration::from_millis(50));
         }
-        thread::sleep(std::time::Duration::from_millis(10));
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("review.sqlite");
+        let review = engine.finish(Path::new("flash.mp4"), &db, 11300)?;
+        assert_eq!(review.game.id, "apex-10000");
+        assert!(review.game.needs_review);
+        let stats = review.stats.unwrap();
+        assert_eq!(
+            (stats.placement, stats.kills, stats.assists, stats.damage),
+            (Some(3), Some(4), Some(2), Some(1620))
+        );
+        assert_eq!(review.game.mode, "pubs");
+        assert_eq!(review.squad_members.len(), 3);
+        assert_eq!(Store::open(&db)?.stats("apex-10000")?, Some(stats));
+        assert_eq!(
+            Store::open(&db)?
+                .review("apex-10000")?
+                .unwrap()
+                .squad_members,
+            review.squad_members
+        );
+        assert_eq!(
+            Store::open(&db)?.review("apex-10000")?.unwrap().game.mode,
+            "pubs"
+        );
     }
-    let dir = tempfile::tempdir()?;
-    let db = dir.path().join("review.sqlite");
-    let review = engine.finish(Path::new("flash.mp4"), &db, 10150)?;
-    assert_eq!(review.game.id, "apex-10000");
-    assert!(review.game.needs_review);
-    let stats = review.stats.unwrap();
-    assert_eq!(
-        (stats.placement, stats.kills, stats.assists, stats.damage),
-        (Some(3), Some(4), Some(2), Some(1620))
-    );
-    assert_eq!(review.game.mode, "pubs");
-    assert_eq!(review.squad_members.len(), 3);
-    assert_eq!(Store::open(&db)?.stats("apex-10000")?, Some(stats));
-    assert_eq!(
-        Store::open(&db)?
-            .review("apex-10000")?
-            .unwrap()
-            .squad_members,
-        review.squad_members
-    );
     Ok(())
 }
 
@@ -3808,6 +3903,86 @@ fn ranked_observer_waits_for_pixel_stability_then_verifies_one_frame() {
     assert_eq!(stats.rank_tier.as_deref(), Some("钻石 IV"));
     assert_eq!(stats.placement_score_rp, Some(10));
     assert_eq!(stats.entry_cost_rp, Some(-65));
+    for phase in [0, 27] {
+        let engine = LiveMatchAnalyzer::spawn(
+            10000,
+            Page {
+                reads: reads.clone(),
+            },
+            Vec::new,
+        );
+        let g = FrameGeometry::new(1920, 1080, AspectMode::Auto);
+        let mut next = 0;
+        for tick in 0..=4 {
+            let t = 1000 + phase + tick * 50;
+            if !settlement_probe_due(t, &mut next, false, tick == 0) {
+                continue;
+            }
+            let flash = (1050..1200).contains(&t);
+            let strip = if flash { [70, 100, 20, 255] } else { [0; 4] };
+            let frame = settled.clone();
+            assert!(engine.probe(
+                t,
+                g,
+                move || Ok(strip.repeat(1920)),
+                Box::new(move || {
+                    assert!(flash);
+                    Ok(frame)
+                })
+            ));
+            thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("review.sqlite");
+        engine.finish(Path::new("flash.mp4"), &db, 11300).unwrap();
+        let saved = Store::open(&db)
+            .unwrap()
+            .review("apex-10000")
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.game.mode, "ranked");
+        let stats = saved.stats.unwrap();
+        assert_eq!(
+            (stats.rp_delta, stats.rank_points),
+            (Some(-55), Some(12060))
+        );
+    }
+    let engine = LiveMatchAnalyzer::spawn(10000, ocr, Vec::new);
+    {
+        let mut snap = engine.state.lock().unwrap();
+        snap.declared_map = map_name::parse_map_name("奥林匹斯");
+        snap.summary.placement = Some(15);
+        snap.summary.damage = Some(300);
+        snap.player_name = Some("Bravo".into());
+    }
+    for t in (0..=500).step_by(50) {
+        let img = settled.clone();
+        engine
+            .flash_tx
+            .send((t, Box::new(move || Ok(img))))
+            .unwrap();
+    }
+    let saved = engine
+        .drain(10000, 70000, Path::new("verified.mp4"))
+        .unwrap();
+    assert!(saved.summary.rp_verified);
+    assert_eq!(
+        (saved.summary.rp_delta, saved.summary.rank_points),
+        (Some(-55), Some(12060))
+    );
+    assert!(
+        saved
+            .summary
+            .field_conflicts
+            .iter()
+            .all(|c| c.code != "early_exit_fallback")
+    );
+    assert_eq!(saved.review.game.rp_source, "verified_ranked_page");
+    assert!(
+        !saved.review.game.needs_review,
+        "{:?}",
+        saved.review.game.review_note
+    );
 }
 
 #[test]
@@ -4567,4 +4742,24 @@ fn embedded_declared_map_invalidates_an_earlier_wrong_template_lock() {
         Some("s2026-ranked/worlds_edge")
     );
     assert!(review.track_points.is_empty());
+}
+
+#[test]
+fn corrected_local_card_revokes_previous_identity() {
+    let mut snap = Snapshot::default();
+    let member = |name: &str, is_local| summary_ocr::SummarySquadMember {
+        player_name: name.into(),
+        is_local,
+        ..Default::default()
+    };
+    snap.merge_squad(vec![member("Alpha", true)]);
+    snap.merge_squad(vec![member("Bravo", true), member("Alpha", false)]);
+    assert_eq!(
+        snap.squad_members
+            .iter()
+            .filter(|m| m.is_local)
+            .map(|m| m.player_name.as_str())
+            .collect::<Vec<_>>(),
+        ["Bravo"]
+    );
 }

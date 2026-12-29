@@ -169,9 +169,9 @@ fn update_match_details(app: AppHandle, match_id: String, details: MatchDetails)
 }
 
 #[tauri::command]
-fn delete_match(app: AppHandle, match_id: String, delete_video_file: bool) -> Result<bool> {
+fn delete_match(app: AppHandle, match_id: String, delete_video_file: bool) -> Result<&'static str> {
     run(&app, |db, _| {
-        Ok(db.delete_match(&match_id, delete_video_file)?)
+        Ok(db.delete_match_status(&match_id, delete_video_file)?)
     })
 }
 

@@ -149,6 +149,7 @@ pub(super) fn forget_account(tx: &Connection, name: &str) -> Result<()> {
 
 fn eligible(game: &Match, stats: Option<&Stats>) -> bool {
     game.capture == "live"
+        && game.rp_source != "estimated_from_anchor"
         && !game.edited
         && !game.id.starts_with("demo-")
         && game.status == "complete"
@@ -377,7 +378,7 @@ impl Store {
                  AND EXISTS (SELECT 1 FROM matches m JOIN match_stats s ON s.match_id=m.id
                     JOIN hwapex_bindings b ON b.local_account_name=TRIM(m.account_name)
                     WHERE m.id=q.local_match_id AND m.capture='live' AND NOT m.edited AND NOT m.needs_review
-                    AND m.status='complete' AND LOWER(m.mode)='ranked'
+                    AND m.status='complete' AND LOWER(m.mode)='ranked' AND m.rp_source!='estimated_from_anchor'
                     AND (s.rank_points IS NOT NULL OR LENGTH(TRIM(s.rank_tier))>0)
                     AND b.origin=q.origin AND b.user_id=q.user_id AND b.remote_account_id=q.remote_account_id AND b.sync_rank=1)
                  ORDER BY next_retry_at,rowid LIMIT 1",

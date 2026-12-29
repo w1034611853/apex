@@ -1,6 +1,6 @@
-use anyhow::{Context, Result, ensure};
 #[cfg(not(target_os = "windows"))]
 use anyhow::bail;
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -220,33 +220,29 @@ pub fn export_highlight_reel(request: ReelRequest) -> Result<ReelResult> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OutputSample {
     pts: i64,
-    dts: i64,
-    next_dts: i64,
     duration: i64,
 }
 
+// Decoded samples are in presentation order. The encoder owns DTS generation.
 #[cfg(any(windows, test))]
 fn retime_sample(
-    output_offset: i64,
-    source_origin: i64,
+    offset: i64,
+    start: i64,
     source_pts: i64,
-    source_dts: i64,
-    source_duration: i64,
-    requested_end: i64,
-    next_dts: Option<i64>,
+    duration: i64,
+    end: i64,
+    previous: Option<i64>,
 ) -> Option<OutputSample> {
-    if source_pts < source_origin || source_pts >= requested_end {
+    if !(start..end).contains(&source_pts) {
         return None;
     }
-    let duration = source_duration.max(1).min(requested_end - source_pts);
-    let pts = output_offset + source_pts - source_origin;
-    let rebased_dts = output_offset + source_dts - source_origin;
-    let dts = next_dts.map_or(rebased_dts, |next| next.max(rebased_dts));
+    let pts = offset.checked_add(source_pts - start)?;
+    if previous.is_some_and(|last| pts <= last) {
+        return None;
+    }
     Some(OutputSample {
         pts,
-        dts,
-        next_dts: dts.saturating_add(duration),
-        duration,
+        duration: duration.max(1).min(end - source_pts),
     })
 }
 
@@ -304,6 +300,7 @@ mod platform {
 
             let mut streams = BTreeMap::new();
             let mut video_source = None;
+            let mut pcm = None;
             let mut audio_added = false;
             for source_index in 0..16u32 {
                 let Ok(media_type) = reader.GetNativeMediaType(source_index, 0) else {
@@ -316,8 +313,55 @@ mod platform {
                     continue;
                 }
                 reader.SetStreamSelection(source_index, true)?;
-                let sink_index = writer.AddStream(&media_type)?;
-                writer.SetInputMediaType(sink_index, &media_type, None)?;
+                // Request decoded samples so the reader resolves references during seek preroll.
+                let video = major == MFMediaType_Video;
+                let decoded = MFCreateMediaType()?;
+                decoded.SetGUID(&MF_MT_MAJOR_TYPE, &major)?;
+                decoded.SetGUID(
+                    &MF_MT_SUBTYPE,
+                    if video {
+                        &MFVideoFormat_NV12
+                    } else {
+                        &MFAudioFormat_PCM
+                    },
+                )?;
+                reader.SetCurrentMediaType(source_index, None, &decoded)?;
+                let input = reader.GetCurrentMediaType(source_index)?;
+                let output = MFCreateMediaType()?;
+                output.SetGUID(&MF_MT_MAJOR_TYPE, &major)?;
+                if video {
+                    output.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+                    for key in [MF_MT_FRAME_SIZE, MF_MT_FRAME_RATE] {
+                        output.SetUINT64(
+                            &key,
+                            input
+                                .GetUINT64(&key)
+                                .or_else(|_| media_type.GetUINT64(&key))?,
+                        )?;
+                    }
+                    output.SetUINT64(
+                        &MF_MT_PIXEL_ASPECT_RATIO,
+                        input
+                            .GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO)
+                            .unwrap_or((1 << 32) | 1),
+                    )?;
+                    output
+                        .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                    output.SetUINT32(&MF_MT_AVG_BITRATE, 16_000_000)?;
+                } else {
+                    pcm = Some((
+                        input.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?,
+                        input.GetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT)?,
+                    ));
+                    output.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+                    for key in [MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND] {
+                        output.SetUINT32(&key, input.GetUINT32(&key)?)?;
+                    }
+                    output.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+                    output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?;
+                }
+                let sink_index = writer.AddStream(&output)?;
+                writer.SetInputMediaType(sink_index, &input, None)?;
                 streams.insert(source_index, sink_index);
                 if major == MFMediaType_Video {
                     video_source = Some(source_index);
@@ -328,14 +372,17 @@ mod platform {
             writer.BeginWriting()?;
 
             let mut output_offset = 0i64;
-            let mut decode_timestamps = BTreeMap::<u32, i64>::new();
+            let mut last_pts = BTreeMap::<u32, i64>::new();
             let mut video_samples = 0u64;
             for clip in &request.clips {
                 let start = ticks(clip.start_s)?;
                 let requested_end = ticks(clip.end_s)?;
+                for &index in streams.keys() {
+                    reader.SetStreamSelection(index, true)?;
+                }
                 let position = PROPVARIANT::from(start);
                 reader.SetCurrentPosition(&GUID::default(), &position)?;
-                let mut source_origin = None;
+
                 let mut finished = BTreeSet::new();
                 let mut segment_video_end = output_offset;
 
@@ -350,51 +397,49 @@ mod platform {
                         Some(&mut sample),
                     )?;
                     ensure!(flags & ERROR == 0, "读取源录像失败（flags {flags:#x}）");
-                    if flags & END_OF_STREAM != 0 {
-                        break;
-                    }
+
                     let Some(sink_index) = streams.get(&source_index).copied() else {
                         continue;
                     };
-                    let Some(sample) = sample else { continue };
-                    if timestamp < start {
-                        continue;
-                    }
-                    if timestamp >= requested_end {
+                    if flags & END_OF_STREAM != 0 || timestamp >= requested_end {
                         finished.insert(source_index);
                         if finished.len() == streams.len() {
                             break;
                         }
+                        reader.SetStreamSelection(source_index, false)?;
                         continue;
                     }
-                    if source_index == video_source && source_origin.is_none() {
-                        source_origin = Some(timestamp);
-                    }
-                    let Some(origin) = source_origin else {
-                        continue;
-                    };
-                    let source_dts = sample
-                        .GetUINT64(&MFSampleExtension_DecodeTimestamp)
-                        .map(|value| value as i64)
-                        .unwrap_or(timestamp);
-                    let source_duration = sample.GetSampleDuration().unwrap_or(0);
-                    let next_dts = decode_timestamps.get(&source_index).copied();
+                    let Some(sample) = sample else { continue };
+                    let duration = sample.GetSampleDuration()?;
                     let Some(output) = retime_sample(
                         output_offset,
-                        origin,
+                        start,
                         timestamp,
-                        source_dts,
-                        source_duration,
+                        duration,
                         requested_end,
-                        next_dts,
+                        last_pts.get(&source_index).copied(),
                     ) else {
                         continue;
                     };
+                    if source_index != video_source
+                        && output.duration < duration
+                        && let Some((rate, align)) = pcm
+                    {
+                        // The AAC encoder consumes bytes, so trim the PCM buffer as well as its duration.
+                        let frames = output.duration * rate as i64 / 10_000_000;
+                        if frames == 0 {
+                            continue;
+                        }
+                        let buffer = sample.ConvertToContiguousBuffer()?;
+                        buffer.SetCurrentLength(
+                            buffer.GetCurrentLength()?.min(frames as u32 * align),
+                        )?;
+                    }
                     sample.SetSampleTime(output.pts)?;
                     sample.SetSampleDuration(output.duration)?;
-                    sample.SetUINT64(&MFSampleExtension_DecodeTimestamp, output.dts as u64)?;
+                    sample.DeleteItem(&MFSampleExtension_DecodeTimestamp)?;
                     writer.WriteSample(sink_index, &sample)?;
-                    decode_timestamps.insert(source_index, output.next_dts);
+                    last_pts.insert(source_index, output.pts);
                     if source_index == video_source {
                         video_samples += 1;
                         segment_video_end = segment_video_end.max(output.pts + output.duration);
@@ -406,7 +451,7 @@ mod platform {
                     clip.start_s,
                     clip.end_s
                 );
-                output_offset = segment_video_end;
+                output_offset += requested_end - start;
             }
             ensure!(video_samples > 0, "所选时间范围内没有视频样本");
             writer.Finalize()?;
@@ -514,25 +559,20 @@ mod tests {
 
     #[test]
     fn timestamp_rebasing_is_continuous_across_segments() {
-        let first = retime_sample(0, 100, 100, 34, 66, 200, None).unwrap();
-        let second = retime_sample(0, 100, 166, 100, 67, 200, Some(first.next_dts)).unwrap();
-        let offset = second.pts + second.duration;
-        let third = retime_sample(offset, 500, 500, 434, 66, 600, Some(second.next_dts)).unwrap();
-        let fourth = retime_sample(offset, 500, 566, 500, 67, 600, Some(third.next_dts)).unwrap();
-        assert_eq!((first.pts, second.pts), (0, 66));
-        assert_eq!(third.pts, offset);
-        assert_eq!(fourth.pts, offset + 66);
-        assert!(first.dts < second.dts);
-        assert!(second.dts < third.dts);
-        assert!(third.dts < fourth.dts);
-        assert!(third.dts >= second.next_dts);
+        let video = retime_sample(0, 100, 115, 66, 200, None).unwrap();
+        let audio = retime_sample(0, 100, 104, 20, 200, None).unwrap();
+        assert_eq!((video.pts, audio.pts), (15, 4));
+        let tail = retime_sample(0, 100, 181, 66, 200, Some(video.pts)).unwrap();
+        assert_eq!(tail.pts + tail.duration, 100);
+        let next = retime_sample(100, 500, 500, 33, 600, Some(tail.pts)).unwrap();
+        assert_eq!(next.pts, 100);
+        assert!(retime_sample(100, 500, 500, 33, 600, Some(next.pts)).is_none());
     }
-
     #[test]
     fn retiming_drops_pre_keyframe_and_tail_samples() {
-        assert!(retime_sample(0, 100, 99, 99, 33, 200, None).is_none());
-        assert!(retime_sample(0, 100, 200, 200, 33, 200, None).is_none());
-        let tail = retime_sample(0, 100, 190, 190, 33, 200, None).unwrap();
+        assert!(retime_sample(0, 100, 99, 33, 200, None).is_none());
+        assert!(retime_sample(0, 100, 200, 33, 200, None).is_none());
+        let tail = retime_sample(0, 100, 190, 33, 200, None).unwrap();
         assert_eq!(tail.duration, 10);
     }
 

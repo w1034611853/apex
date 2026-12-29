@@ -101,10 +101,10 @@ pub struct Session<S> {
     summary: Option<PathBuf>,
     alive_hud_since: Option<u64>,
     pending_select: Option<(u64, SceneFrame)>,
-    pending_hud: Option<(u64, SceneFrame)>,
+    confirmed_hud: bool,
     queue: Option<Queue>,
     pub(crate) auto_analyze: bool,
-    pub(crate) before_enqueue: Option<Box<dyn Fn(&CompletedRecording) -> Result<()> + Send>>,
+    pub(crate) before_enqueue: Option<Box<dyn Fn(&mut CompletedRecording) -> Result<()> + Send>>,
 }
 impl<S: RecordingSink> Session<S> {
     pub fn new(sink: S, epoch_ms: i64, queue: Queue) -> Result<Self> {
@@ -118,7 +118,7 @@ impl<S: RecordingSink> Session<S> {
         Ok(Self {
             sink,
             tracker: if queue.is_none() {
-                MatchTracker::new(1.)?.confirm_next_opening()
+                MatchTracker::new(1.)?.live()
             } else {
                 MatchTracker::new(1.)?
             },
@@ -131,7 +131,7 @@ impl<S: RecordingSink> Session<S> {
             summary: None,
             alive_hud_since: None,
             pending_select: None,
-            pending_hud: None,
+            confirmed_hud: false,
             queue,
             auto_analyze: true,
             before_enqueue: None,
@@ -188,25 +188,6 @@ impl<S: RecordingSink> Session<S> {
         scene: &SceneFrame,
         summary: Option<PathBuf>,
     ) -> Result<Option<CompletedRecording>> {
-        if scene.kind == "in_match_hud" && matches!(self.state, State::Idle | State::Countdown) {
-            self.pending_select = None;
-            if let Some((first, scene)) = self
-                .pending_hud
-                .take()
-                .filter(|(first, _)| t > *first && t - *first <= 5000)
-            {
-                if t - first >= 3000 {
-                    let done = self.feed(first, &scene, summary.clone())?;
-                    let next = self.feed(t, &scene, summary)?;
-                    return Ok(done.or(next));
-                }
-                self.pending_hud = Some((first, scene));
-            } else {
-                self.pending_hud = Some((t, scene.clone()));
-            }
-            return Ok(None);
-        }
-        self.pending_hud = None;
         let select = scene.kind == "pre_match" && scene.scores.get("legend_select") == Some(&1.);
         if !select {
             self.pending_select = None;
@@ -276,7 +257,7 @@ impl<S: RecordingSink> Session<S> {
     }
     pub fn finish(&mut self, t: u64) -> Result<Option<CompletedRecording>> {
         self.pending_select = None;
-        self.pending_hud = None;
+
         let events = self.tracker.finish(t as f64 / 1000.)?;
         self.apply(events)
     }
@@ -302,12 +283,15 @@ impl<S: RecordingSink> Session<S> {
                     }
                     self.sink.start(t)?;
                     self.start = t;
+                    self.confirmed_hud =
+                        matches!(e.reason.as_str(), "hud_resume" | "opening_confirmed");
                     self.state = State::InMatch
                 }
                 "match_end" => {
                     let path = self.sink.finish(t)?;
                     self.markers.retain(|m| *m < t - self.start);
                     done = Some(CompletedRecording {
+                        confirmed_hud: self.confirmed_hud,
                         path,
                         summary: self.summary.take(),
                         started_at: self.epoch + self.start as i64,
@@ -319,7 +303,7 @@ impl<S: RecordingSink> Session<S> {
                 _ => (),
             }
         }
-        if let Some(job) = &done {
+        if let Some(job) = &mut done {
             if let Some(f) = &self.before_enqueue {
                 f(job)?;
             }
@@ -618,5 +602,27 @@ fn real_spectator_hud_is_a_spectating_scene() -> Result<()> {
         apex_vision::geometry::AspectMode::Auto,
     )?;
     assert_eq!(scene.kind, "spectating", "{scene:?}");
+    Ok(())
+}
+
+#[test]
+fn live_hud_after_idle_and_between_games() -> Result<()> {
+    for kind in ["lobby", "other", "summary"] {
+        let mut session = Session::live(FileSink(["one".into(), "two".into()].into()), 0)?;
+        let mut scene = SceneFrame::new(kind);
+        scene.match_context = kind == "summary";
+        session.feed_live(0, &scene, None)?;
+        assert_eq!(session.state(), State::Idle);
+        for base in [15000, 35000] {
+            for t in 0..4 {
+                session.feed_live(base + t * 1000, &SceneFrame::new("in_match_hud"), None)?;
+            }
+            assert_eq!(session.state(), State::InMatch);
+            for t in 10..13 {
+                session.feed_live(base + t * 1000, &SceneFrame::new("lobby"), None)?;
+            }
+            assert_eq!(session.state(), State::Idle);
+        }
+    }
     Ok(())
 }

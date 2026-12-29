@@ -94,12 +94,13 @@ export function planHighlightReel(
   events: HighlightReelEvent[],
   durationS: number,
   options = DEFAULT_REEL_OPTIONS,
+  startSec = 0,
 ): HighlightReelClip[] {
   if (!Number.isFinite(durationS) || durationS <= 0) return [];
   const clips = events
     .filter((event) => Number.isFinite(event.tsS))
     .map((event) => {
-      const startS = Math.max(0, event.tsS - options.prePaddingS);
+      const startS = Math.max(startSec, event.tsS - options.prePaddingS);
       const endS = Math.min(durationS, event.tsS + options.postPaddingS);
       return {
         startS,
@@ -133,9 +134,11 @@ export async function exportHighlightReel(
   durationSec: number,
   events: HighlightReelEvent[],
   options = DEFAULT_REEL_OPTIONS,
+  startSec = 0,
 ) {
   return invoke<HighlightReelResult>("export_highlight_reel", {
     sourceVideo,
+    ...(startSec ? { startSec } : {}),
     durationSec,
     events: events.map((event) => ({
       ts_s: event.tsS,
@@ -151,17 +154,19 @@ export async function exportHighlightReel(
 export default function HighlightReelModal({
   open,
   videoPath,
+  offsetMs = 0,
   durationMs,
   events,
   onClose,
 }: {
   open: boolean;
   videoPath?: string | null;
+  offsetMs?: number;
   durationMs: number;
   events: Hit[];
   onClose: () => void;
 }) {
-  const durationS = Math.max(0, durationMs / 1000);
+  const durationS = Math.max(0, (durationMs + offsetMs) / 1000);
   const automaticEvents = useMemo<HighlightReelEvent[]>(
     () =>
       events.map((event) => ({
@@ -197,12 +202,17 @@ export default function HighlightReelModal({
   );
   const clips = useMemo(
     () =>
-      planHighlightReel(selectedEvents, durationS, {
-        prePaddingS,
-        postPaddingS,
-        mergeGapS,
-      }),
-    [selectedEvents, durationS, prePaddingS, postPaddingS, mergeGapS],
+      planHighlightReel(
+        selectedEvents,
+        durationS,
+        {
+          prePaddingS,
+          postPaddingS,
+          mergeGapS,
+        },
+        offsetMs / 1000,
+      ),
+    [selectedEvents, durationS, offsetMs, prePaddingS, postPaddingS, mergeGapS],
   );
   const totalDuration = clips.reduce((sum, clip) => sum + clip.durationS, 0);
 
@@ -222,6 +232,10 @@ export default function HighlightReelModal({
     setError("");
   }, [selectedIds, prePaddingS, postPaddingS, mergeGapS]);
 
+  useEffect(() => {
+    setCustomEvents([]);
+    setCustomSeconds(0);
+  }, [videoPath, offsetMs]);
   function selectKinds(kinds?: string[]) {
     setSelectedIds(
       allEvents
@@ -242,7 +256,7 @@ export default function HighlightReelModal({
     const id = `custom-${++customId.current}`;
     const event: HighlightReelEvent = {
       id,
-      tsS: customSeconds,
+      tsS: customSeconds + offsetMs / 1000,
       kind: "custom",
       label: customLabel.trim() || "自定义高光",
       custom: true,
@@ -259,11 +273,17 @@ export default function HighlightReelModal({
     setResult(undefined);
     try {
       setResult(
-        await exportHighlightReel(videoPath, durationS, selectedEvents, {
-          prePaddingS,
-          postPaddingS,
-          mergeGapS,
-        }),
+        await exportHighlightReel(
+          videoPath,
+          durationS,
+          selectedEvents,
+          {
+            prePaddingS,
+            postPaddingS,
+            mergeGapS,
+          },
+          offsetMs / 1000,
+        ),
       );
     } catch (cause) {
       setError(String(cause));
@@ -373,7 +393,7 @@ export default function HighlightReelModal({
               <InputNumber
                 aria-label="自定义高光秒数"
                 min={0}
-                max={durationS}
+                max={durationMs / 1000}
                 precision={1}
                 value={customSeconds}
                 onChange={(value) => setCustomSeconds(value ?? 0)}

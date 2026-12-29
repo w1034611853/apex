@@ -601,7 +601,7 @@ impl SummaryStats {
     pub fn merge_from(&mut self, other: &Self) {
         macro_rules! update {($($field:ident),*)=>{$(if other.$field.is_some(){self.$field=other.$field.clone();})*}}
         if !self.rp_verified || other.rp_verified {
-            update!(rp_delta);
+            update!(rp_delta, rank_tier, next_tier, rank_points);
             self.rp_verified = other.rp_verified && other.rp_delta.is_some();
         }
         update!(
@@ -612,9 +612,6 @@ impl SummaryStats {
             participations,
             damage,
             survival_secs,
-            rank_tier,
-            next_tier,
-            rank_points,
             breakdown_total_rp,
             top_rp_delta,
             combat_rp,
@@ -626,6 +623,12 @@ impl SummaryStats {
             legend
         );
         for conflict in &other.field_conflicts {
+            if self.rp_verified
+                && !other.rp_verified
+                && matches!(conflict.code, "early_exit_fallback" | "incomplete_rp_proof")
+            {
+                continue;
+            }
             if !self.field_conflicts.contains(conflict) {
                 self.field_conflicts.push(conflict.clone());
             }

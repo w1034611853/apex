@@ -26,6 +26,9 @@ export type Row = {
     review_note: string | null;
     review_snapshot_path: string | null;
     rp_source: string;
+    capture?: string;
+    shared_video?: boolean;
+    video_start_ms?: number;
     manual_locks: string;
     rank_table_version?: "legacy_v1" | "current_v2" | string;
   };
@@ -154,12 +157,7 @@ export function gameMode(row: Row): GameMode {
   const mode = row.game.mode.replace(/\s/g, "").toLowerCase();
   if (["ranked", "排位赛", "排位賽"].some((label) => mode.includes(label)))
     return "ranked";
-  if (
-    row.stats?.rank_points != null ||
-    row.stats?.rank_tier ||
-    (row.stats?.rp_delta != null && row.stats.rp_delta !== 0)
-  )
-    return "ranked";
+  if (row.game.rp_source === "verified_ranked_page") return "ranked";
   if (
     ["pubs", "trios", "duos", "battleroyale", "三人组", "三人組", "双人组", "雙人組"].some(
       (label) => mode.includes(label),
@@ -174,6 +172,12 @@ export function gameMode(row: Row): GameMode {
     return "mixtape";
   if (["ltm", "wildcard", "外卡", "限时", "限時"].some((label) => mode.includes(label)))
     return "ltm";
+  if (
+    row.stats?.rank_points != null ||
+    row.stats?.rank_tier ||
+    (row.stats?.rp_delta != null && row.stats.rp_delta !== 0)
+  )
+    return "ranked";
   return row.stats?.rp_delta != null ? "ranked" : "unknown";
 }
 
@@ -341,7 +345,7 @@ export type MatchDetails = {
 
 export async function deleteMatch(matchId: string, deleteVideoFile: boolean) {
   if (desktop)
-    return invoke<boolean>("delete_match", { matchId, deleteVideoFile });
+    return invoke<string>("delete_match", { matchId, deleteVideoFile });
   const exists = available().some((row) => row.game.id === matchId);
   if (exists) deletedMatches.add(matchId);
   return exists;

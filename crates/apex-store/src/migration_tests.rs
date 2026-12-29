@@ -55,7 +55,7 @@ fn upgrades_preserve_committed_wal_rows_and_old_schema_backup() -> Result<()> {
                 > 0
         );
         let mut upgraded = Store::open(&path)?;
-        assert_eq!(schema_version(&old)?, 11);
+        assert_eq!(schema_version(&old)?, 12);
         let review = upgraded.review("old")?.unwrap();
         assert_eq!(review.game.account_name, "");
         assert_eq!(review.stats.unwrap().kills, Some(4));
@@ -91,7 +91,7 @@ fn v9_upgrade_adds_provenance_locks_and_lobby_history_without_data_loss() -> Res
     let path = dir.path().join("review.sqlite");
     let old = legacy_db(&path, 9)?;
     let upgraded = Store::open(&path)?;
-    assert_eq!(schema_version(&old)?, 11);
+    assert_eq!(schema_version(&old)?, 12);
     let game = upgraded.list(Filter::default())?.remove(0);
     assert_eq!(game.rp_source, "unknown");
     assert_eq!(game.manual_locks, "");
@@ -132,7 +132,7 @@ fn v9_upgrade_preserves_legacy_rank_values_and_manual_protection() -> Result<()>
              VALUES('manual','Diamond III',13120,80);",
     )?;
     let mut upgraded = Store::open(&path)?;
-    assert_eq!(schema_version(&old)?, 11);
+    assert_eq!(schema_version(&old)?, 12);
     for (id, tier, points) in [
         ("old", "Diamond IV", 11310),
         ("platinum", "Platinum I", 10450),
@@ -204,7 +204,7 @@ fn failed_migration_rolls_back_and_retry_keeps_first_backup() -> Result<()> {
     assert!(db.prepare("SELECT capture FROM matches").is_err());
     db.execute_batch("ALTER TABLE ring_zones DROP COLUMN source;")?;
     Store::open(&path)?;
-    assert_eq!(schema_version(&db)?, 11);
+    assert_eq!(schema_version(&db)?, 12);
     assert_eq!(std::fs::read(backup).unwrap(), original);
     Ok(())
 }
@@ -256,11 +256,12 @@ fn v11_upgrade_normalizes_modes_and_preserves_rank_evidence() -> Result<()> {
          INSERT INTO match_stats(match_id,kills,rp_delta) VALUES('control',2,0);",
     )?;
     let mut upgraded = Store::open(&path)?;
-    assert_eq!(schema_version(&old)?, 11);
+    assert_eq!(schema_version(&old)?, 12);
     let games = upgraded.list(Filter::default())?;
     assert_eq!(games.iter().find(|g| g.id == "old").unwrap().mode, "pubs");
     let ranked = games.iter().find(|g| g.id == "ranked-evidence").unwrap();
-    assert_eq!(ranked.mode, "ranked");
+    assert_eq!(ranked.mode, "pubs");
+    assert!(ranked.needs_review);
     assert_eq!(
         upgraded.stats("ranked-evidence")?.unwrap().rp_delta,
         Some(50)

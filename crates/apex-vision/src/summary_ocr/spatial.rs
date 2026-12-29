@@ -757,12 +757,27 @@ fn nearest_summary_column(columns: &[f32], x: f32) -> usize {
         .0
 }
 
+fn local_summary_column(boxes: &[OcrBox], columns: &[f32], hint: Option<&str>) -> Option<usize> {
+    if let Some(hint) = hint {
+        let x = player_column(boxes, hint)?;
+        let index = nearest_summary_column(columns, x);
+        return ((columns[index] - x).abs() < 0.15).then_some(index);
+    }
+    Some(if columns.len() == 3 {
+        1
+    } else {
+        nearest_summary_column(columns, 0.5)
+    })
+}
+
 fn parse_summary_column(boxes: &[OcrBox], columns: &[f32], chosen: usize) -> SummaryStats {
     let mut stats = SummaryStats::default();
     let card = || {
-        boxes
-            .iter()
-            .filter(|b| b.y >= 0.22 && nearest_summary_column(columns, b.center()) == chosen)
+        boxes.iter().filter(|b| {
+            b.y >= 0.22
+                && (b.center() - columns[chosen]).abs() < 0.15
+                && nearest_summary_column(columns, b.center()) == chosen
+        })
     };
     for b in card() {
         let key = b.key();
@@ -832,16 +847,7 @@ pub fn parse_spatial_squad(
     if columns.is_empty() {
         return Vec::new();
     }
-    let local = local_player_hint
-        .and_then(|hint| player_column(boxes, hint))
-        .map(|x| nearest_summary_column(&columns, x))
-        .unwrap_or_else(|| {
-            if columns.len() == 3 {
-                1
-            } else {
-                nearest_summary_column(&columns, 0.5)
-            }
-        });
+    let local = local_summary_column(boxes, &columns, local_player_hint);
     columns
         .iter()
         .enumerate()
@@ -850,6 +856,7 @@ pub fn parse_spatial_squad(
                 .iter()
                 .filter(|b| {
                     (0.22..0.36).contains(&b.y)
+                        && (b.center() - x).abs() < 0.15
                         && nearest_summary_column(&columns, b.center()) == index
                         && !has(&b.key(), K)
                         && !has(&b.key(), D)
@@ -884,7 +891,7 @@ pub fn parse_spatial_squad(
             Some(SummarySquadMember {
                 player_name,
                 legend: stats.legend,
-                is_local: index == local,
+                is_local: Some(index) == local,
                 kills: stats.kills,
                 assists: stats.assists,
                 knocks: stats.knocks.or(stats.participations),
@@ -1059,11 +1066,9 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
     if columns.is_empty() {
         return stats;
     }
-    let nearest = |x: f32| nearest_summary_column(&columns, x);
-    let chosen = local_player_hint
-        .and_then(|hint| player_column(boxes, hint))
-        .map(nearest)
-        .unwrap_or_else(|| if columns.len() == 3 { 1 } else { nearest(0.5) });
+    let Some(chosen) = local_summary_column(boxes, &columns, local_player_hint) else {
+        return stats;
+    };
     stats.merge_from(&parse_summary_column(boxes, &columns, chosen));
     stats
 }
@@ -1797,6 +1802,20 @@ fn summary_squad_reads_all_visible_cards_without_changing_local_stats() {
             bx(x, 0.70, "生存时间"),
             bx(x, 0.75, time),
         ]);
+    }
+    for limit in [0.6, 1.0] {
+        let partial: Vec<_> = boxes
+            .iter()
+            .filter(|b| b.x < limit && !(b.x == 0.37 && (b.y == 0.40 || b.y == 0.55)))
+            .cloned()
+            .collect();
+        let missing = parse_spatial_summary(&partial, Some("Bravo"));
+        assert_eq!((missing.kills, missing.damage), (None, None));
+        assert!(
+            parse_spatial_squad(&partial, Some("Bravo"))
+                .iter()
+                .all(|m| !m.is_local)
+        );
     }
     let local = parse_spatial_summary(&boxes, Some("Bravo"));
     assert_eq!(

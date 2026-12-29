@@ -36,12 +36,14 @@ export default function MatchEditModal({
   const [snapshot, setSnapshot] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const [deleteVideo, setDeleteVideo] = useState(true);
+  const [deleteVideo, setDeleteVideo] = useState(false);
 
   useEffect(() => {
     let live = true;
     setSnapshot(null);
-    setDeleteVideo(true);
+    setDeleteVideo(
+      match?.game.capture !== "import" && !match?.game.shared_video,
+    );
     if (open && match?.game.review_snapshot_path)
       getMatchSnapshot(match.game.id)
         .then((data) => {
@@ -51,7 +53,13 @@ export default function MatchEditModal({
     return () => {
       live = false;
     };
-  }, [open, match?.game.id, match?.game.review_snapshot_path]);
+  }, [
+    open,
+    match?.game.capture,
+    match?.game.shared_video,
+    match?.game.id,
+    match?.game.review_snapshot_path,
+  ]);
 
   if (!match) return null;
   const stats = match.stats;
@@ -90,10 +98,18 @@ export default function MatchEditModal({
     if (!match) return;
     setDeleting(true);
     try {
-      if (!(await deleteMatch(match.game.id, deleteVideo)))
-        throw new Error("未找到对局");
+      const result = await deleteMatch(
+        match.game.id,
+        deleteVideo && !match.game.shared_video,
+      );
+      if (!result || result === "missing") throw new Error("未找到对局");
       await onSaved(match.game.account_name);
-      message.success("对局已删除");
+      if (result === "cleanup_failed" || result === "protected")
+        message.warning(
+          "记录已删、文件未删：" +
+            (result === "protected" ? "共享录像或归属不明" : "文件清理失败"),
+        );
+      else message.success("对局已删除");
       onClose();
     } catch (error) {
       message.error(`删除对局失败：${String(error)}`);
@@ -122,9 +138,13 @@ export default function MatchEditModal({
             description={
               <div>
                 <div style={{ marginBottom: 8 }}>对局数据删除后无法恢复。</div>
+                {match.game.shared_video && <div>多局共用原片，仅删除记录</div>}
+                {match.game.capture === "import" && (
+                  <div>{match.game.video_path}</div>
+                )}
                 <Checkbox
                   checked={deleteVideo}
-                  disabled={deleting}
+                  disabled={deleting || match.game.shared_video}
                   onChange={(event) => setDeleteVideo(event.target.checked)}
                 >
                   同时删除本地录像文件

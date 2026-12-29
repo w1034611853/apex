@@ -16,5 +16,6 @@ pub struct CompletedRecording {
     pub started_at: i64,
     pub ended_at: i64,
     /// Milliseconds relative to the logical match start.
+    pub confirmed_hud: bool,
     pub bookmarks: Vec<u64>,
 }

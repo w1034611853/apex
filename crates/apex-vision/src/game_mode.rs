@@ -29,7 +29,11 @@ impl GameMode {
     }
 
     pub fn with_ranked_evidence(self, ranked: bool) -> Self {
-        if ranked { Self::Ranked } else { self }
+        if ranked && !self.is_explicitly_non_ranked() {
+            Self::Ranked
+        } else {
+            self
+        }
     }
 }
 
@@ -94,7 +98,7 @@ mod tests {
 
     #[test]
     fn ranked_evidence_always_wins_over_a_non_ranked_label() {
-        assert_eq!(GameMode::Pubs.with_ranked_evidence(true), GameMode::Ranked);
+        assert_eq!(GameMode::Pubs.with_ranked_evidence(true), GameMode::Pubs);
         assert_eq!(
             GameMode::Ranked.with_ranked_evidence(false),
             GameMode::Ranked

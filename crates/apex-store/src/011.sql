@@ -29,7 +29,7 @@ END
 WHERE mode NOT IN ('ranked','pubs','mixtape','ltm','unknown');
 
 UPDATE matches SET mode='ranked'
-WHERE EXISTS (
+WHERE (mode NOT IN ('pubs','mixtape','ltm') OR rp_source='verified_ranked_page') AND EXISTS (
     SELECT 1 FROM match_stats s WHERE s.match_id=matches.id
     AND (s.rank_points IS NOT NULL OR LENGTH(TRIM(COALESCE(s.rank_tier,'')))>0
         OR s.rp_delta!=0 OR (s.rp_delta IS NOT NULL AND mode NOT IN ('pubs','mixtape','ltm')))
@@ -38,8 +38,9 @@ WHERE EXISTS (
 UPDATE matches SET needs_review=0,review_note=NULL
 WHERE mode IN ('pubs','mixtape','ltm') AND review_note='排位分待核对';
 
-UPDATE match_stats SET rp_delta=NULL,rank_tier=NULL,rank_points=NULL
-WHERE match_id IN (SELECT id FROM matches WHERE mode IN ('pubs','mixtape','ltm'));
+UPDATE matches SET needs_review=1,review_note=COALESCE(review_note,'模式与排位证据冲突')
+WHERE mode IN ('pubs','mixtape','ltm') AND EXISTS (SELECT 1 FROM match_stats WHERE match_id=matches.id AND (rank_points IS NOT NULL OR rank_tier IS NOT NULL OR rp_delta!=0));
+UPDATE match_stats SET rp_delta=NULL WHERE rp_delta=0 AND match_id IN (SELECT id FROM matches WHERE mode IN ('pubs','mixtape','ltm') AND needs_review=0);
 
 DELETE FROM hwapex_rank_outbox
 WHERE status!='synced' AND local_match_id IN

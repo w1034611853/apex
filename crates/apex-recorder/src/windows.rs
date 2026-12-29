@@ -35,6 +35,7 @@ struct AnalysisSlot {
     origin: Option<Duration>,
     next: i64,
     next_tail: i64,
+    next_probe: i64,
     post: bool,
 }
 #[derive(Clone, Default)]
@@ -312,6 +313,34 @@ impl LiveCapture {
                                 let rgb =
                                     crate::live_analyzer::from_bgra(region.2, region.3, &bgra)?;
                                 Ok(hud_counter::tail_plate_from_roi(&rgb))
+                            }),
+                        );
+                    }
+                    // Copy a single tab scanline off the capture thread. Only hits need a full frame.
+                    let post = a.post;
+                    let normal_due = ms >= a.next;
+                    if crate::live_analyzer::settlement_probe_due(
+                        ms,
+                        &mut a.next_probe,
+                        post,
+                        normal_due,
+                    ) && let Some(engine) = &a.active
+                        && let Some(gpu) = frame.texture.clone()
+                    {
+                        let geometry = self.sink.geometry.get(w, h, self.sink.aspect_mode);
+                        let strip = gpu.clone();
+                        engine.probe(
+                            ms,
+                            geometry,
+                            move || {
+                                crate::mf_writer::readback_region(
+                                    &strip,
+                                    (0, crate::live_analyzer::settlement_row(geometry), w, 1),
+                                )
+                            },
+                            Box::new(move || {
+                                let bgra = crate::mf_writer::readback(&gpu, (w, h))?;
+                                crate::live_analyzer::from_bgra(w, h, &bgra)
                             }),
                         );
                     }

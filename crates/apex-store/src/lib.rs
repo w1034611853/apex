@@ -29,6 +29,12 @@ pub struct Match {
     #[serde(default)]
     pub capture: String,
     #[serde(default)]
+    pub shared_video: bool,
+    #[serde(default)]
+    pub video_start_ms: i64,
+    #[serde(skip)]
+    pub session_start_ms: Option<i64>,
+    #[serde(default)]
     pub edited: bool,
     #[serde(default = "default_rp_source")]
     pub rp_source: String,
@@ -119,6 +125,9 @@ impl Default for Match {
             review_note: None,
             review_snapshot_path: None,
             capture: String::new(),
+            shared_video: false,
+            video_start_ms: 0,
+            session_start_ms: None,
             edited: false,
             rp_source: default_rp_source(),
             manual_locks: String::new(),
@@ -146,7 +155,7 @@ where
 {
     Ok(String::deserialize(deserializer)?.trim().to_owned())
 }
-const MATCH_SELECT: &str = "SELECT id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, TRIM(COALESCE(account_name, '')), teammate_1_name, teammate_2_name, needs_review, review_note, review_snapshot_path, capture, edited, rp_source, manual_locks, rank_table_version FROM matches";
+const MATCH_SELECT: &str = "SELECT id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, TRIM(COALESCE(account_name, '')), teammate_1_name, teammate_2_name, needs_review, review_note, review_snapshot_path, capture, edited, rp_source, manual_locks, rank_table_version,video_start_ms, EXISTS(SELECT 1 FROM matches x WHERE x.id<>matches.id AND x.video_path=matches.video_path COLLATE NOCASE) FROM matches";
 fn decode_match(row: &rusqlite::Row) -> Result<Match> {
     Ok(Match {
         id: row.get(0)?,
@@ -169,6 +178,9 @@ fn decode_match(row: &rusqlite::Row) -> Result<Match> {
         rp_source: row.get(17)?,
         manual_locks: row.get(18)?,
         rank_table_version: row.get(19)?,
+        video_start_ms: row.get(20)?,
+        shared_video: row.get(21)?,
+        session_start_ms: None,
     })
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -233,8 +245,18 @@ fn valid_lobby_rank(tier: &str, points: i64) -> bool {
     apex_rank::bounds(tier).is_some_and(|(low, high)| (low..=high).contains(&points))
 }
 
-fn recent_rank_anchor(db: &Connection, account_name: &str, started_at: i64) -> Result<Option<i64>> {
-    let earliest = started_at - 2 * 60 * 60 * 1000;
+fn recent_rank_anchor(
+    db: &Connection,
+    account_name: &str,
+    started_at: i64,
+    session_start: Option<i64>,
+) -> Result<Option<i64>> {
+    let Some(session_start) = session_start else {
+        return Ok(None);
+    };
+    let earliest = started_at
+        .saturating_sub(2 * 60 * 60 * 1000)
+        .max(session_start);
     let lobby = db
         .query_row(
             "SELECT observed_at,rank_points FROM lobby_rp_history
@@ -246,22 +268,21 @@ fn recent_rank_anchor(db: &Connection, account_name: &str, started_at: i64) -> R
         .optional()?;
     let matched = db
         .query_row(
-            "SELECT m.ended_at,s.rank_points FROM matches m JOIN match_stats s ON s.match_id=m.id
+            "SELECT m.ended_at,CASE WHEN m.rp_source IN ('verified_ranked_page','lobby_diff') AND m.needs_review=0 AND m.edited=0 THEN s.rank_points END FROM matches m LEFT JOIN match_stats s ON s.match_id=m.id
              WHERE TRIM(COALESCE(m.account_name,''))=?1
              AND m.ended_at IS NOT NULL AND m.ended_at<=?2 AND m.ended_at>=?3
-             AND m.rp_source IN ('verified_ranked_page','lobby_diff','manual')
-             AND s.rank_points IS NOT NULL
+             AND LOWER(m.mode)='ranked' AND m.capture='live'
              ORDER BY m.ended_at DESC,m.id DESC LIMIT 1",
             params![account_name, started_at, earliest],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
         )
-        .optional()?
-        .and_then(|(at, points)| points.map(|points| (at, points)));
-    Ok(lobby
-        .into_iter()
-        .chain(matched)
-        .max_by_key(|(at, _)| *at)
-        .map(|(_, points)| points))
+        .optional()?;
+    if let Some((at, points)) = matched
+        && lobby.is_none_or(|(t, _)| at > t)
+    {
+        return Ok(points);
+    }
+    Ok(lobby.map(|(_, points)| points))
 }
 
 fn inferred_lobby_points(anchor: i64, delta: Option<i64>) -> Option<i64> {
@@ -422,6 +443,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("009.sql"),
     include_str!("010.sql"),
     include_str!("011.sql"),
+    include_str!("012.sql"),
 ];
 const CURRENT_SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -571,7 +593,11 @@ impl Store {
                     .rp_delta
                     .is_some_and(|delta| delta != 0 || !non_ranked_mode(detected_mode))
         });
-        let mode = canonical_mode(&m.mode, ranked_evidence);
+        let mode = canonical_mode(
+            &m.mode,
+            ranked_evidence
+                && (!non_ranked_mode(detected_mode) || m.rp_source == "verified_ranked_page"),
+        );
         let review_note = if non_ranked_mode(mode) {
             m.review_note.as_deref().map(|note| {
                 note.split('；')
@@ -610,14 +636,15 @@ impl Store {
         };
         if m.capture == "live"
             && !m.edited
-            && !non_ranked_mode(mode)
+            && mode == "ranked"
             && matches!(
                 rp_source.as_str(),
                 "legend_select_badge" | "ranked_breakdown"
             )
             && !account_name.is_empty()
             && let Some(stats) = ranked_stats.as_mut()
-            && let Some(anchor) = recent_rank_anchor(&tx, &account_name, m.started_at)?
+            && let Some(anchor) =
+                recent_rank_anchor(&tx, &account_name, m.started_at, m.session_start_ms)?
         {
             if rp_source == "legend_select_badge"
                 && stats.rank_points.is_none()
@@ -632,7 +659,7 @@ impl Store {
                     stats.rank_tier = Some(tier);
                     if let Some(points) = points {
                         stats.rank_points = Some(points);
-                        rp_source = "lobby_diff".into();
+                        rp_source = "estimated_from_anchor".into();
                     }
                 }
             } else if rp_source == "ranked_breakdown"
@@ -644,14 +671,14 @@ impl Store {
                     .is_none_or(|tier| apex_rank::contains(tier, points))
             {
                 stats.rank_points = Some(points);
-                rp_source = "lobby_diff".into();
+                rp_source = "estimated_from_anchor".into();
             }
         }
         tx.execute("DELETE FROM matches WHERE id=?", [&m.id])?;
         tx.execute(
             "INSERT INTO matches
-                (id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, account_name, teammate_1_name, teammate_2_name, needs_review, review_note, review_snapshot_path,capture,edited,rp_source,manual_locks,rank_table_version)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, account_name, teammate_1_name, teammate_2_name, needs_review, review_note, review_snapshot_path,capture,edited,rp_source,manual_locks,rank_table_version,video_start_ms)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 m.id,
                 m.started_at,
@@ -672,7 +699,8 @@ impl Store {
                 m.edited,
                 if non_ranked_mode(mode) { "unknown".into() } else { rp_source },
                 m.manual_locks,
-                m.rank_table_version
+                m.rank_table_version,
+                m.video_start_ms
             ],
         )?;
         {
@@ -779,7 +807,7 @@ impl Store {
                     slot as i64,
                     member.player_name,
                     member.legend,
-                    member.is_local,
+                    member.is_local && !bundle.squad_members[..slot].iter().any(|m| m.is_local),
                     member.kills,
                     member.assists,
                     member.knocks,
@@ -815,7 +843,17 @@ impl Store {
         rp_delta: Option<i64>,
         account_name: Option<&str>,
     ) -> Result<bool> {
-        let source = if rank_tier.is_some() && rank_points.is_some() && rp_delta.is_some() {
+        let source = if rank_tier.is_some()
+            && rank_points.is_some()
+            && rp_delta.is_some()
+            && !self
+                .0
+                .query_row("SELECT mode FROM matches WHERE id=?", [id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+                .is_some_and(|mode| non_ranked_mode(&mode))
+        {
             "verified_ranked_page"
         } else {
             "ranked_breakdown"
@@ -848,7 +886,9 @@ impl Store {
             })
             .optional()?
             .unwrap_or_default();
-        if non_ranked_mode(&mode) {
+        if non_ranked_mode(&mode)
+            && (source != "verified_ranked_page" || rp_delta.is_none() || review_required)
+        {
             return Ok(false);
         }
         if is_edited(&tx, id)? {
@@ -864,15 +904,27 @@ impl Store {
         let protect_verified = current_source == "verified_ranked_page"
             && source != "verified_ranked_page"
             && current.rp_delta.is_some();
-        let clear_rank_points = matches!(
-            current_source.as_str(),
-            "legend_select_badge" | "ranked_breakdown"
-        ) && matches!(source, "verified_ranked_page" | "ranked_breakdown")
-            && rank_tier.is_some()
+        let corroborated_conflict = rank_points.is_some()
+            && rank_points == current.rank_points
+            && rank_tier == current.rank_tier.as_deref()
+            && rp_delta.is_some()
+            && rp_delta != current.rp_delta;
+        // A delta-only follow-up cannot authenticate a previously estimated balance.
+        let estimated = current_source == "estimated_from_anchor";
+        let clear_estimate = estimated
             && rank_points.is_none()
-            && current.rank_points.is_some_and(|points| {
-                rank_tier.is_some_and(|tier| !apex_rank::contains(tier, points))
-            });
+            && (source == "verified_ranked_page"
+                || rp_delta.is_some_and(|v| Some(v) != current.rp_delta));
+        let clear_rank_points = clear_estimate
+            || matches!(
+                current_source.as_str(),
+                "legend_select_badge" | "ranked_breakdown"
+            ) && matches!(source, "verified_ranked_page" | "ranked_breakdown")
+                && rank_tier.is_some()
+                && rank_points.is_none()
+                && current.rank_points.is_some_and(|points| {
+                    rank_tier.is_some_and(|tier| !apex_rank::contains(tier, points))
+                });
         let rank = Stats {
             rank_tier: rank_tier
                 .map(str::to_owned)
@@ -885,15 +937,23 @@ impl Store {
             ..Default::default()
         }
         .sanitized();
-        let rank_tier = rank.rank_tier;
-        let rank_points = rank.rank_points;
+        let rank_tier = if protect_verified {
+            current.rank_tier.clone()
+        } else {
+            rank.rank_tier
+        };
+        let rank_points = if protect_verified {
+            current.rank_points
+        } else {
+            rank.rank_points
+        };
         let rp_delta = if protect_verified {
             current.rp_delta
         } else {
             plausible_rp_delta(&current, rp_delta)
         };
         let source = rp_delta.map(|_| {
-            if protect_verified {
+            if protect_verified || (estimated && source != "verified_ranked_page") {
                 current_source.as_str()
             } else {
                 match source {
@@ -928,7 +988,7 @@ impl Store {
             })
             .transpose()?
             .unwrap_or_default() > 0;
-        let review_changed = if review_required {
+        let review_changed = if review_required && (!protect_verified || corroborated_conflict) {
             update_rp_review_note(&tx, id, false, true)?
         } else if !protect_verified && source == Some("verified_ranked_page") {
             update_rp_review_note(&tx, id, true, false)?
@@ -1103,7 +1163,11 @@ impl Store {
         } else {
             Some(current.rp_delta.unwrap_or(diff))
         };
-        let next_source = if !protected && (current.rp_delta.is_none() || mismatch) {
+        let next_source = if !protected
+            && (current.rp_delta.is_none()
+                || mismatch
+                || (trusted && source == "estimated_from_anchor"))
+        {
             "lobby_diff"
         } else {
             source.as_str()
@@ -1253,22 +1317,30 @@ impl Store {
     }
 
     pub fn delete_match(&self, id: &str, delete_video_file: bool) -> Result<bool> {
-        let paths = self
-            .0
-            .query_row(
-                "SELECT video_path,review_snapshot_path FROM matches WHERE id=?",
-                [id],
-                |row| {
-                    Ok((
-                        row.get::<_, Option<String>>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((video, snapshot)) = paths else {
-            return Ok(false);
-        };
+        Ok(self.delete_match_status(id, delete_video_file)? != "missing")
+    }
+    pub fn delete_match_status(&self, id: &str, delete_video_file: bool) -> Result<&'static str> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.0,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let Some((video, snapshot, capture, refs, snapshot_refs)) = tx.query_row(
+            "SELECT video_path,review_snapshot_path,capture,
+            (SELECT COUNT(*) FROM matches x WHERE x.id<>m.id AND x.video_path=m.video_path COLLATE NOCASE),
+            (SELECT COUNT(*) FROM matches x WHERE x.id<>m.id AND x.review_snapshot_path=m.review_snapshot_path COLLATE NOCASE)
+            FROM matches m WHERE id=?", [id],
+            |r| Ok((
+                r.get::<_,Option<String>>(0)?,
+                r.get::<_,Option<String>>(1)?,
+                r.get::<_,String>(2)?,
+                r.get::<_,i64>(3)?,
+                r.get::<_,i64>(4)?,
+            )),
+        ).optional()? else {return Ok("missing")};
+        let protected =
+            delete_video_file && (refs > 0 || !matches!(capture.as_str(), "live" | "import"));
+        let delete_video_file = delete_video_file && !protected;
+        let snapshot = snapshot.filter(|_| snapshot_refs == 0);
         if delete_video_file {
             if let Some(path) = &video {
                 let path = Path::new(path);
@@ -1279,21 +1351,33 @@ impl Store {
                 validate_media_path(Path::new(path), &["jpg", "jpeg", "png"])?;
             }
         }
-        let tx = self.0.unchecked_transaction()?;
         hwapex::cancel_pending(&tx, id)?;
         let deleted = tx.execute("DELETE FROM matches WHERE id=?", [id])? > 0;
         tx.commit()?;
-        if delete_video_file {
-            if let Some(path) = video {
-                let path = PathBuf::from(path);
-                remove_media_file(&path, &["mp4"])?;
-                remove_media_file(&path.with_extension("bookmarks.json"), &["json"])?;
-            }
-            if let Some(path) = snapshot {
-                remove_media_file(Path::new(&path), &["jpg", "jpeg", "png"])?;
-            }
+        if !deleted {
+            return Ok("missing");
         }
-        Ok(deleted)
+        if protected {
+            return Ok("protected");
+        }
+        let cleanup = || -> Result<()> {
+            if delete_video_file {
+                if let Some(path) = video {
+                    let path = PathBuf::from(path);
+                    remove_media_file(&path, &["mp4"])?;
+                    remove_media_file(&path.with_extension("bookmarks.json"), &["json"])?;
+                }
+                if let Some(path) = snapshot {
+                    remove_media_file(Path::new(&path), &["jpg", "jpeg", "png"])?;
+                }
+            }
+            Ok(())
+        };
+        Ok(if cleanup().is_err() {
+            "cleanup_failed"
+        } else {
+            "deleted"
+        })
     }
 
     pub fn delete(&self, id: &str) -> Result<bool> {

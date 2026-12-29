@@ -1,5 +1,5 @@
 use crate::scene::SceneFrame;
-use anyhow::{Result, bail};
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Match {
@@ -27,7 +27,7 @@ pub struct MatchTracker {
     blank_first: Option<f64>,
     end_pending: Option<f64>,
     recover_initial: bool,
-    hud_resume_allowed: bool,
+    live: bool,
     post_match: bool,
     backdate_openings: bool,
     opening_hint: Option<f64>,
@@ -57,7 +57,7 @@ impl MatchTracker {
             blank_first: None,
             end_pending: None,
             recover_initial: true,
-            hud_resume_allowed: true,
+            live: false,
             post_match: false,
             backdate_openings: false,
             opening_hint: None,
@@ -73,6 +73,11 @@ impl MatchTracker {
     pub fn backdate_openings(mut self) -> Self {
         self.backdate_openings = true;
         self
+    }
+    pub fn live(mut self) -> Self {
+        self.live = true;
+        self.recover_initial = false;
+        self.confirm_next_opening()
     }
     pub fn confirm_next_opening(mut self) -> Self {
         self.confirm_next_opening = true;
@@ -98,9 +103,6 @@ impl MatchTracker {
     fn end(&mut self, t: f64, reason: &str) {
         self.selecting = false;
         if let Some(start) = self.active.take() {
-            if self.confirm_next_opening {
-                self.hud_resume_allowed = false;
-            }
             if t > start {
                 self.matches.push(Match { start, end: t });
                 self.event("match_end", t, reason);
@@ -179,7 +181,7 @@ impl MatchTracker {
                     if t > first && t - first <= self.max_gap {
                         self.end(t, "next_match");
                         let start = self.pending.take().unwrap_or(first);
-                        self.hud_resume_allowed = true;
+
                         self.start(start, "legend_select");
                         self.selecting = true;
                     }
@@ -200,7 +202,7 @@ impl MatchTracker {
                     } else {
                         pending.unwrap_or(t)
                     };
-                    self.hud_resume_allowed = true;
+
                     self.start(start, "legend_select");
                     self.selecting = true;
                 } else if self.selecting && self.end_pending.is_none() {
@@ -253,9 +255,9 @@ impl MatchTracker {
                         },
                         "opening_confirmed",
                     );
-                } else if self.active.is_none() && self.recover_initial {
+                } else if self.active.is_none() && self.recover_initial && !self.live {
                     self.start(first, "initial_match");
-                } else if self.active.is_none() && self.hud_resume_allowed {
+                } else if self.active.is_none() {
                     let start = *self.hud_first.get_or_insert(t);
                     if t - start >= 3. {
                         match self.opening_hint {
@@ -265,7 +267,11 @@ impl MatchTracker {
                     }
                 }
             }
-            _ if scene.match_context && self.active.is_none() && self.recover_initial => {
+            _ if scene.match_context
+                && self.active.is_none()
+                && self.recover_initial
+                && !self.live =>
+            {
                 self.start(first, "initial_summary")
             }
             _ => (),
@@ -472,12 +478,10 @@ fn long_spectating_never_splits_and_respawn_stays_in_the_same_match() {
     let mut summary = SceneFrame::new("summary");
     summary.match_context = true;
     tracker.feed(83., &summary).unwrap();
-    assert!(
-        tracker
-            .feed(84., &SceneFrame::legend_select())
-            .unwrap()
-            .is_empty()
-    );
+    assert!(tracker
+        .feed(84., &SceneFrame::legend_select())
+        .unwrap()
+        .is_empty());
     let events = tracker.feed(85., &SceneFrame::legend_select()).unwrap();
     assert_eq!(
         events
@@ -510,12 +514,10 @@ fn only_sustained_lobby_can_end_spectating_without_a_new_select() {
     tracker.feed(1., &SceneFrame::new("in_match_hud")).unwrap();
     tracker.feed(2., &SceneFrame::new("spectating")).unwrap();
     for t in 3..=6 {
-        assert!(
-            tracker
-                .feed(t as f64, &SceneFrame::new("lobby"))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(tracker
+            .feed(t as f64, &SceneFrame::new("lobby"))
+            .unwrap()
+            .is_empty());
     }
     tracker.feed(7., &SceneFrame::new("spectating")).unwrap();
     for t in 8..=12 {

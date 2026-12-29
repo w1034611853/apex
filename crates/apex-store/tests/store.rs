@@ -334,7 +334,7 @@ fn account_migration_is_safe_for_fresh_and_v3_databases() -> rusqlite::Result<()
     let raw = rusqlite::Connection::open(&fresh)?;
     assert_eq!(
         raw.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-        11
+        12
     );
     assert_eq!(
         raw.query_row(
@@ -1319,6 +1319,7 @@ fn seven_match_badge_sequence_is_continuous_and_backfills_total_rp() -> rusqlite
         at += 1000;
         let id = format!("match-{index}");
         let mut review = gap_match(&id, account, at, delta);
+        review.game.session_start_ms = Some(0);
         review.game.rp_source = "legend_select_badge".into();
         review.stats.as_mut().unwrap().rank_tier = Some(badge.into());
         review.game.ended_at = Some(at + 400);
@@ -1350,6 +1351,7 @@ fn seven_match_badge_sequence_is_continuous_and_backfills_total_rp() -> rusqlite
     }
 
     let mut demotion = gap_match("demotion", "demotion-account", 2000, Some(-48));
+    demotion.game.session_start_ms = Some(0);
     demotion.game.rp_source = "legend_select_badge".into();
     demotion.stats.as_mut().unwrap().rank_tier = Some("白金 II".into());
     db.record_lobby_rank("demotion-account", "白金 IV", 8260, 1000)?;
@@ -1537,11 +1539,13 @@ fn explicit_non_ranked_matches_never_write_or_sync_rp() -> rusqlite::Result<()> 
     for mode in ["pubs", "mixtape", "ltm"] {
         let mut review = gap_match(mode, "A", 200, None);
         review.game.mode = mode.into();
+        review.game.rp_source = "legend_select_badge".into();
         review.game.needs_review = true;
         review.game.review_note = Some("排位分待核对".into());
         review.stats = Some(Stats {
             kills: Some(2),
             damage: Some(500),
+            rank_tier: Some("白金 IV".into()),
             rp_delta: Some(0),
             ..Default::default()
         });
@@ -1551,6 +1555,7 @@ fn explicit_non_ranked_matches_never_write_or_sync_rp() -> rusqlite::Result<()> 
             !db.update_match_ranked_stats(mode, Some("Platinum II"), Some(10000), Some(100))?,
             "{mode}"
         );
+        assert!(!db.apply_lobby_differential(mode, "白金 IV", 8470, 0)?);
         assert!(!db.apply_lobby_differential(mode, "Platinum II", 10000, 100)?);
         let saved = db.review(mode)?.unwrap();
         assert_eq!(saved.stats.unwrap().rp_delta, None);
@@ -1583,5 +1588,96 @@ fn explicit_non_ranked_matches_never_write_or_sync_rp() -> rusqlite::Result<()> 
     for mode in ["pubs", "mixtape", "ltm"] {
         assert_eq!(db.stats(mode)?.unwrap().rp_delta, None);
     }
+    Ok(())
+}
+
+#[test]
+fn shared_import_preserves_original() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Store::open(dir.path().join("db"))?;
+    let path = dir.path().join("a.mp4");
+    std::fs::write(&path, b"original")?;
+    for (id, start) in [("one", 0), ("two", 1200000)] {
+        let mut r = sample(id, "map");
+        r.game.capture = "import".into();
+        r.game.video_start_ms = start;
+        r.game.video_path = Some(path.display().to_string());
+        db.save(&r)?;
+    }
+    assert!(db.review("one")?.unwrap().game.shared_video);
+    assert_eq!(db.delete_match_status("one", true)?, "protected");
+    assert!(path.exists());
+    assert_eq!(db.review("two")?.unwrap().game.video_start_ms, 1200000);
+    Ok(())
+}
+
+#[test]
+fn missing_match_stops_anchor_and_estimates_cannot_sync() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    db.upsert_hwapex_binding(&hwapex_binding("A"))?;
+    db.record_lobby_rank("A", "白金 IV", 8500, 100)?;
+    let mut r = gap_match("first", "A", 200, Some(-30));
+    r.game.rp_source = "ranked_breakdown".into();
+    r.game.session_start_ms = Some(101);
+    db.save(&r)?;
+    assert_eq!(db.stats("first")?.unwrap().rank_points, None);
+    db.save(&gap_match("gap", "A", 300, None))?;
+    r.game.id = "next".into();
+    r.game.session_start_ms = Some(1);
+    r.game.started_at = 400;
+    r.game.ended_at = Some(440);
+    db.save(&r)?;
+    assert_eq!(db.stats("next")?.unwrap().rank_points, None);
+    assert_eq!(
+        db.review("next")?.unwrap().game.rp_source,
+        "ranked_breakdown"
+    );
+    db.record_lobby_rank("A", "白金 IV", 8500, 500)?;
+    for (id, t, expected) in [("estimated", 600, Some(8470)), ("following", 700, None)] {
+        r.game.id = id.into();
+        r.game.started_at = t;
+        r.game.ended_at = Some(t + 40);
+        db.save(&r)?;
+        assert_eq!(db.stats(id)?.unwrap().rank_points, expected);
+    }
+    db.update_match_ranked_stats_with_source_for_account(
+        "estimated",
+        Some("白金 IV"),
+        None,
+        Some(-30),
+        None,
+        "ranked_breakdown",
+        false,
+    )?;
+    assert_eq!(
+        db.review("estimated")?.unwrap().game.rp_source,
+        "estimated_from_anchor"
+    );
+    assert!(
+        db.next_hwapex_outbox_job("http://localhost:18080", "7", 0)?
+            .is_none()
+    );
+    Ok(())
+}
+#[test]
+fn weak_page_cannot_replace_verified_tuple() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let mut r = gap_match("verified", "A", 200, Some(80));
+    let stats = r.stats.as_mut().unwrap();
+    stats.rank_tier = Some("白金 IV".into());
+    stats.rank_points = Some(8600);
+    db.save(&r)?;
+    assert!(!db.update_match_ranked_stats_with_source_for_account(
+        "verified",
+        Some("白金 II"),
+        Some(9900),
+        Some(-30),
+        None,
+        "ranked_breakdown",
+        true
+    )?);
+    let saved = db.review("verified")?.unwrap();
+    assert!(!saved.game.needs_review);
+    assert_eq!(saved.stats, r.stats);
     Ok(())
 }
