@@ -24,7 +24,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        mpsc::{SyncSender, sync_channel},
+        mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread,
 };
@@ -920,6 +920,8 @@ impl RankedObserver {
         summary_ocr::reconcile_ranked_page(&mut stats, stable);
         if stats.rp_verified {
             stats.rp_delta = stats.top_rp_delta;
+        } else if fallback && stats.breakdown_total_rp.is_some() {
+            stats.rp_delta = stats.breakdown_total_rp;
         } else if !fallback
             && !stats
                 .field_conflicts
@@ -1926,6 +1928,128 @@ fn track(
 }
 pub(crate) type ReadFrame = Box<dyn FnOnce() -> Result<RgbImage> + Send>;
 type ReadTail = Box<dyn FnOnce() -> Result<GrayImage> + Send>;
+
+pub(crate) const SETTLEMENT_SAMPLE_INTERVAL_MS: i64 = 50;
+const FLASH_OCR_INTERVAL_MS: i64 = 100;
+const FLASH_FRAME_CAPACITY: usize = 4;
+
+#[derive(Clone)]
+pub(crate) struct OcrFrame {
+    pub t: i64,
+    pub image: Arc<RgbImage>,
+    pub post: bool,
+    pub spec: bool,
+    pub geometry: FrameGeometry,
+    pub force: bool,
+}
+
+#[derive(Clone)]
+struct FlashFrame {
+    reading: OcrFrame,
+}
+
+fn queue_flash(pending: &mut VecDeque<FlashFrame>, frame: &FlashFrame, force: bool) {
+    if let Some(old) = pending
+        .iter_mut()
+        .find(|old| old.reading.t == frame.reading.t)
+    {
+        old.reading.force |= force;
+        return;
+    }
+    if pending.len() == FLASH_FRAME_CAPACITY {
+        pending.pop_front();
+    }
+    let mut frame = frame.clone();
+    frame.reading.force |= force;
+    pending.push_back(frame);
+}
+
+fn drain_flash(pending: &mut VecDeque<FlashFrame>, tx: &SyncSender<OcrFrame>) {
+    while let Some(frame) = pending.front() {
+        if tx.try_send(frame.reading.clone()).is_err() {
+            break;
+        }
+        pending.pop_front();
+    }
+}
+
+pub(crate) fn spawn_flash_capture(
+    rx: Receiver<(i64, ReadFrame)>,
+    tx: SyncSender<OcrFrame>,
+    session: SessionGeometry,
+    aspect_mode: AspectMode,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        low_priority();
+        let mut recent = VecDeque::new();
+        let mut pending = VecDeque::new();
+        let mut previous: Option<GrayImage> = None;
+        let mut next_ocr = 0;
+        for (t, read) in rx {
+            drain_flash(&mut pending, &tx);
+            let Ok(img) = read() else { continue };
+            let img = Arc::new(img);
+            let geometry = session.get(img.width(), img.height(), aspect_mode);
+            let small = imageops::resize(
+                img.as_ref(),
+                (img.width() / 4).max(1),
+                (img.height() / 4).max(1),
+                Triangle,
+            );
+            let thumb = imageops::grayscale(&small);
+            let mean = thumb.as_raw().iter().map(|&v| v as u64).sum::<u64>() as f32
+                / thumb.len().max(1) as f32;
+            if mean < 3.0 {
+                if let Some(frame) = recent.back().cloned() {
+                    queue_flash(&mut pending, &frame, true);
+                }
+                previous = None;
+                drain_flash(&mut pending, &tx);
+                continue;
+            }
+            let changed = previous
+                .as_ref()
+                .is_none_or(|old| mean_absolute_difference(old.as_raw(), thumb.as_raw()) > 6.0);
+            let frame = FlashFrame {
+                reading: OcrFrame {
+                    t,
+                    image: img,
+                    post: true,
+                    spec: false,
+                    geometry,
+                    force: false,
+                },
+            };
+            if changed && let Some(old) = recent.back() {
+                queue_flash(&mut pending, old, true);
+            }
+            if recent.len() == FLASH_FRAME_CAPACITY {
+                recent.pop_front();
+            }
+            recent.push_back(frame.clone());
+            if t >= next_ocr {
+                queue_flash(&mut pending, &frame, false);
+                next_ocr = t + FLASH_OCR_INTERVAL_MS;
+            }
+            previous = Some(thumb);
+            drain_flash(&mut pending, &tx);
+        }
+        let mut final_frames = recent
+            .iter()
+            .chain(pending.iter())
+            .cloned()
+            .collect::<Vec<_>>();
+        final_frames.sort_by_key(|frame| std::cmp::Reverse(frame.reading.t));
+        final_frames.dedup_by_key(|frame| frame.reading.t);
+        for mut frame in final_frames.into_iter().take(FLASH_FRAME_CAPACITY) {
+            frame.reading.force = true;
+            if tx.send(frame.reading).is_err() {
+                break;
+            }
+        }
+    })
+}
+
 pub(crate) struct ReplaySnapshot {
     pub review: Review,
     pub player_name: Option<String>,
@@ -1941,6 +2065,7 @@ pub(crate) struct ReplaySnapshot {
 pub(crate) struct LiveMatchAnalyzer {
     workers: Vec<thread::JoinHandle<()>>,
     tx: SyncSender<(i64, ReadFrame, bool)>,
+    flash_tx: SyncSender<(i64, ReadFrame)>,
     tail_tx: SyncSender<(i64, ReadTail)>,
     state: Shared,
     start: i64,
@@ -2095,6 +2220,7 @@ impl LiveMatchAnalyzer {
     }
     pub(crate) fn drain(self, start: i64, end: i64, path: &Path) -> Result<ReplaySnapshot> {
         drop(self.tx);
+        drop(self.flash_tx);
         drop(self.tail_tx);
         for worker in self.workers {
             worker
@@ -2154,8 +2280,12 @@ impl LiveMatchAnalyzer {
             snap.player_name = Some(name.clone());
         }
         let (tx, rx) = sync_channel::<(i64, ReadFrame, bool)>(1);
+        let (flash_tx, flash_rx) = sync_channel::<(i64, ReadFrame)>(2);
         let (map_tx, map_rx) = sync_channel::<(i64, Arc<RgbImage>, bool, FrameGeometry)>(1);
-        let (ocr_tx, ocr_rx) = sync_channel::<(i64, Arc<RgbImage>, bool, bool, FrameGeometry)>(1);
+        let (ocr_tx, ocr_rx) = sync_channel::<OcrFrame>(2);
+        let flash_ocr_tx = ocr_tx.clone();
+        let flash_session = session.clone();
+        let flash_worker = spawn_flash_capture(flash_rx, flash_ocr_tx, flash_session, aspect_mode);
         let (tail_tx, tail_rx) = sync_channel::<(i64, ReadTail)>(1);
         let tail = Arc::new(Mutex::new(HudTail::default()));
         let tail_data = tail.clone();
@@ -2201,7 +2331,15 @@ impl LiveMatchAnalyzer {
             let mut was_post = false;
             let mut hint = hint.filter(|s| !s.is_empty());
             let mut identity = PlayerIdentity::default();
-            for (t, source, post, spec, geometry) in ocr_rx {
+            for OcrFrame {
+                t,
+                image: source,
+                post,
+                spec,
+                geometry,
+                force,
+            } in ocr_rx
+            {
                 let normalized;
                 let img = if geometry.horizontal_stretch_factor == 1.0 {
                     source.as_ref()
@@ -2277,7 +2415,7 @@ impl LiveMatchAnalyzer {
                 }
                 let force_full = post && !was_post || recap;
                 was_post = post;
-                if !force_full && t < next_full {
+                if !force_full && !force && t < next_full {
                     if hint.is_none()
                         && let Some(shape) = shape.clone()
                     {
@@ -2431,6 +2569,30 @@ impl LiveMatchAnalyzer {
                     }
                 }
             }
+            let (placement, kills, assists) = {
+                let snap = data.lock().unwrap();
+                (
+                    snap.summary.placement,
+                    snap.summary.kills,
+                    snap.summary.assists,
+                )
+            };
+            if let Some(stats) = ranked.observe_for_match(
+                i64::MAX,
+                &image::RgbImage::new(1, 1),
+                FrameGeometry::new(1, 1, aspect_mode),
+                &ocr,
+                false,
+                placement,
+                kills,
+                assists,
+            ) {
+                data.lock().unwrap().merge_card(
+                    stats,
+                    SummaryStats::default(),
+                    SummaryStats::default(),
+                );
+            }
             tail_worker.join().expect("HUD tail worker panicked");
             recover_tail(&mut counters, &ocr_tail, &data, i64::MAX);
         });
@@ -2540,7 +2702,18 @@ impl LiveMatchAnalyzer {
                     {
                         next_map = (t / 2000 + 1) * 2000;
                     }
-                    let _ = enqueue(&ocr_tx, (t, img, post, frozen, geometry), replay);
+                    let _ = enqueue(
+                        &ocr_tx,
+                        OcrFrame {
+                            t,
+                            image: img,
+                            post,
+                            spec: frozen,
+                            geometry,
+                            force: false,
+                        },
+                        replay,
+                    );
                 } else if center_player
                     && matches!(
                         aspect_mode,
@@ -2563,17 +2736,22 @@ impl LiveMatchAnalyzer {
         });
         Self {
             tx,
+            flash_tx,
             tail_tx,
             state,
             start,
-            workers: vec![event_worker, maps_worker, ocr_worker],
+            workers: vec![event_worker, maps_worker, flash_worker, ocr_worker],
         }
     }
     pub fn submit_tail(&self, t: i64, read: ReadTail) -> bool {
         self.tail_tx.try_send((t, read)).is_ok()
     }
     pub fn submit(&self, t: i64, read: ReadFrame, post: bool) -> bool {
-        self.tx.try_send((t, read, post)).is_ok()
+        if post {
+            self.flash_tx.try_send((t, read)).is_ok()
+        } else {
+            self.tx.try_send((t, read, false)).is_ok()
+        }
     }
     pub fn counts(&self) -> Option<Counts> {
         self.state.try_lock().ok().map(|s| s.counts())
@@ -2950,7 +3128,7 @@ fn live_without_media() -> Result<()> {
                 }; 3],
             ),
         );
-        assert!(engine.submit(t, Box::new(move || Ok(img)), true));
+        engine.push(t, img, true)?;
         match t {
             0 => wait(&|s| !s.path.is_empty()),
             250 => wait(&|s| s.counts().kills == 1),
@@ -2985,6 +3163,56 @@ fn live_without_media() -> Result<()> {
         (stats.kills, stats.damage, stats.rp_delta, stats.rank_points),
         (Some(1), Some(1620), Some(128), Some(13110))
     );
+    Ok(())
+}
+
+#[test]
+fn summary_flash_150ms_drains_into_original_match() -> Result<()> {
+    struct SummaryPage;
+    impl summary_ocr::OcrBackend for SummaryPage {
+        fn read(&self, _: &GrayImage) -> std::io::Result<String> {
+            Ok(String::new())
+        }
+        fn recognize_layout(
+            &self,
+            img: &RgbImage,
+            _: apex_vision::ppocr::OcrLayout,
+        ) -> std::io::Result<Vec<summary_ocr::OcrBox>> {
+            let text = (img.get_pixel(0, 0)[0] == 100)
+                .then_some("SQUAD PLACED #3 KILLS 4 ASSISTS 2 DAMAGE 1620")
+                .unwrap_or_default();
+            Ok(vec![summary_ocr::OcrBox {
+                text: text.into(),
+                x: 0.,
+                y: 0.,
+                w: 1.,
+                h: 1.,
+            }])
+        }
+    }
+    let engine = LiveMatchAnalyzer::spawn(10000, SummaryPage, Vec::new);
+    for (t, pixel) in [(0, 0), (50, 100), (100, 100), (150, 0)] {
+        let img = RgbImage::from_pixel(1920, 1080, image::Rgb([pixel; 3]));
+        loop {
+            let frame = img.clone();
+            if engine.submit(t, Box::new(move || Ok(frame)), true) {
+                break;
+            }
+            thread::yield_now();
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("review.sqlite");
+    let review = engine.finish(Path::new("flash.mp4"), &db, 10150)?;
+    assert_eq!(review.game.id, "apex-10000");
+    assert!(review.game.needs_review);
+    let stats = review.stats.unwrap();
+    assert_eq!(
+        (stats.placement, stats.kills, stats.assists, stats.damage),
+        (Some(3), Some(4), Some(2), Some(1620))
+    );
+    assert_eq!(Store::open(&db)?.stats("apex-10000")?, Some(stats));
     Ok(())
 }
 
