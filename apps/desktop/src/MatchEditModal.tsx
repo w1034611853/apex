@@ -53,7 +53,13 @@ export default function MatchEditModal({
     if (!match) return;
     setSaving(true);
     try {
-      if (!(await updateMatchDetails(match.game.id, values)))
+      if (
+        !(await updateMatchDetails(match.game.id, {
+          ...values,
+          rank_tier: values.rank_tier ?? "",
+          rank_points: values.rank_points ?? null,
+        }))
+      )
         throw new Error("未找到对局");
       await onSaved(values.account_name);
       message.success("对局数据已更新，编辑字段已人工锁定");

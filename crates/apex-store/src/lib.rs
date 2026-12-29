@@ -372,14 +372,14 @@ fn backup_before_upgrade(
     Ok(())
 }
 
-pub struct Store(Connection);
+pub struct Store(Connection, std::collections::HashMap<String, i64>);
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let mut db = Connection::open(path.as_ref())?;
         db.pragma_update(None, "foreign_keys", true)?;
         let version = schema_version(&db)?;
         if version == CURRENT_SCHEMA_VERSION {
-            return Ok(Self(db));
+            return Ok(Self(db, Default::default()));
         }
         if version > 0 {
             let file = db.path().map(Path::new).unwrap_or(path.as_ref());
@@ -403,7 +403,7 @@ impl Store {
             tx.execute_batch(sql)?;
         }
         tx.commit()?;
-        Ok(Self(db))
+        Ok(Self(db, Default::default()))
     }
     /// Insert or replace a complete snapshot. Omitted telemetry is removed.
     pub fn save(&mut self, bundle: &Review) -> Result<()> {
@@ -655,7 +655,7 @@ impl Store {
             .unwrap_or_default() > 0;
         let review_changed = if review_required {
             update_rp_review_note(&tx, id, false, true)?
-        } else if rp_delta.is_some() {
+        } else if !protect_verified && source == Some("verified_ranked_page") {
             update_rp_review_note(&tx, id, true, false)?
         } else {
             false
@@ -673,6 +673,20 @@ impl Store {
     }
 
     pub fn update_match_details(&mut self, id: &str, details: &MatchDetails) -> Result<bool> {
+        self.write_match_details(id, details, false)
+    }
+
+    /// Full edit form. A null rank field explicitly removes the stored value.
+    pub fn replace_match_details(&mut self, id: &str, details: &MatchDetails) -> Result<bool> {
+        self.write_match_details(id, details, true)
+    }
+
+    fn write_match_details(
+        &mut self,
+        id: &str,
+        details: &MatchDetails,
+        replace: bool,
+    ) -> Result<bool> {
         let tx = self.0.transaction()?;
         let changed = tx.execute(
             "UPDATE matches SET map_name=?2, legend=?3, account_name=?4,
@@ -690,6 +704,11 @@ impl Store {
             return Ok(false);
         }
         let current = read_stats(&tx, id)?.unwrap_or_default();
+        let mut details = details.clone();
+        if !replace && details.rank_tier.as_deref() != Some("") {
+            details.rank_tier = details.rank_tier.or_else(|| current.rank_tier.clone());
+            details.rank_points = details.rank_points.or(current.rank_points);
+        }
         let legacy = tx.query_row(
             "SELECT rank_table_version FROM matches WHERE id=?",
             [id],
@@ -720,9 +739,8 @@ impl Store {
                 .as_deref()
                 .map(str::trim)
                 .filter(|tier| !tier.is_empty())
-                .map(str::to_owned)
-                .or_else(|| current.rank_tier.clone()),
-            rank_points: details.rank_points.or(current.rank_points),
+                .map(str::to_owned),
+            rank_points: details.rank_points,
             rp_delta: details.rp_delta,
             ..current
         };
@@ -839,6 +857,19 @@ impl Store {
         rank_points: i64,
         observed_at: i64,
     ) -> Result<bool> {
+        let previous = self.1.get(account_name.trim()).copied();
+        self.record_session_lobby_rank(account_name, rank_tier, rank_points, observed_at, previous)
+    }
+
+    /// Only a preceding observation from this recording session may anchor a gap.
+    pub fn record_session_lobby_rank(
+        &mut self,
+        account_name: &str,
+        rank_tier: &str,
+        rank_points: i64,
+        observed_at: i64,
+        previous_at: Option<i64>,
+    ) -> Result<bool> {
         let account_name = account_name.trim();
         let rank_tier = rank_tier.trim();
         if !valid_lobby_rank(rank_tier, rank_points) {
@@ -870,6 +901,7 @@ impl Store {
                 params![id, observed_at],
             )?;
             tx.commit()?;
+            self.1.insert(account_name.into(), observed_at);
             return Ok(false);
         }
         tx.execute(
@@ -881,6 +913,7 @@ impl Store {
             .as_ref()
             .is_some_and(|(_, before_at, before_tier, _)| {
                 apex_rank::major_floor(before_tier) == apex_rank::major_floor(rank_tier)
+                    && Some(*before_at) == previous_at
                     && *before_at < observed_at
             }) {
             backfill_unique_lobby_gap(
@@ -900,6 +933,7 @@ impl Store {
             None => false,
         };
         tx.commit()?;
+        self.1.insert(account_name.into(), observed_at);
         if enqueued {
             self.notify_hwapex_outbox();
         }

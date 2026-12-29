@@ -457,11 +457,23 @@ function buildSegmentedRpTrend(
     ),
   );
   const points: RpTrendPoint[] = [];
+  const anchored = trends.some((t) => t.mode !== "relative");
   let matchOffset = 0;
   trends.forEach((trend, index) => {
-    const keep = index === trends.length - 1 || trend.mode !== "relative";
+    const keep = anchored
+      ? trend.mode !== "relative"
+      : index === trends.length - 1;
     if (keep) {
-      const start = index === 0 ? 0 : 1;
+      const first = trend.points[0];
+      const start =
+        points.length &&
+        first &&
+        !first.lobby &&
+        first.row === null &&
+        first.rp === points.at(-1)?.rp &&
+        first.matchNumber + matchOffset === points.at(-1)?.matchNumber
+          ? 1
+          : 0;
       for (const point of trend.points.slice(start)) {
         points.push({
           ...point,

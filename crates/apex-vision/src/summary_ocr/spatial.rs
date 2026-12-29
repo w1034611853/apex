@@ -799,10 +799,8 @@ pub fn parse_spatial_summary(boxes: &[OcrBox], local_player_hint: Option<&str>) 
             if let Some((next, remaining)) = next_tier_progress(boxes) {
                 stats.next_tier = Some(next.clone());
                 stats.remaining_rp = Some(remaining);
-                let span = apex_rank::division_span(&next).or_else(|| {
-                    super::previous_rank_tier(&next)
-                        .and_then(|tier| apex_rank::division_span(&tier))
-                });
+                let span = super::previous_rank_tier(&next)
+                    .and_then(|tier| apex_rank::division_span(&tier));
                 let local_is_progress = boxes
                     .iter()
                     .filter(|b| balance_slot(b))
@@ -1630,6 +1628,45 @@ fn fallback_tsv_keeps_three_distinct_player_columns() {
         assert_eq!(
             parse_spatial_summary(&boxes, Some(hint)).damage,
             Some(damage)
+        );
+    }
+}
+
+#[test]
+fn unequal_progress_boundaries() {
+    let bx = |x, y, text: &str| OcrBox {
+        text: text.into(),
+        x,
+        y,
+        w: 0.08,
+        h: 0.02,
+    };
+    for (next, local, span, left, total) in [
+        ("白金 II", 310, 750, 440, 9310),
+        ("白银 I", 310, 500, 190, 4310),
+        ("青铜 IV", 110, 250, 140, 860),
+    ] {
+        let mut stats = parse_spatial_summary(
+            &[
+                bx(0.44, 0.20, "-55"),
+                bx(0.44, 0.23, "失去的排位点数"),
+                bx(0.44, 0.277, &format!("{local}RP")),
+                bx(0.55, 0.277, &format!("{span}RP")),
+                bx(0.55, 0.37, &format!("{left} RP > {next}")),
+                bx(0.03, 0.59, "战斗 RP 总计"),
+                bx(0.28, 0.59, "0 RP"),
+                bx(0.36, 0.59, "奖励 RP 总计"),
+                bx(0.61, 0.59, "0 RP"),
+                bx(0.70, 0.59, "定级 RP 总计"),
+                bx(0.93, 0.59, "-55 RP"),
+            ],
+            None,
+        );
+        super::reconcile_ranked_page(&mut stats, true);
+        assert_eq!(stats.rank_points, Some(total), "{next}");
+        assert!(
+            stats.field_conflicts.is_empty() && stats.rp_verified,
+            "{stats:?}"
         );
     }
 }

@@ -142,10 +142,10 @@ describe("buildRpTrend", () => {
     const trend = buildRpTrend([current, legacy]);
 
     expect(trend.points.map((point) => point.rp)).toEqual([
-      10450, 10450, 10950,
+      10450, 10450, 10900, 10950,
     ]);
     expect(trend.netChange).toBe(50);
-    expect(trend.points.at(-1)?.versionBreak).toBe(true);
+    expect(trend.points.at(-2)?.versionBreak).toBe(true);
     expect(rankForRp(10450, "Platinum I", "legacy_v1").name).toBe("Platinum I");
     expect(rankForRp(11310, "Diamond IV", "legacy_v1").name).toBe("Diamond IV");
     expect(rankForRp(13120, "Diamond III", "legacy_v1").name).toBe(
@@ -168,4 +168,31 @@ describe("buildRpTrend", () => {
     expect(trend.currentRp).toBe(3100);
     expect(trend.mode).toBe("detected");
   });
+});
+
+test("mixed versions keep only anchored balances and preserve single lobby points", () => {
+  for (const delta of [-20, null])
+    for (const old of [10450, undefined])
+      for (const lobby of [false, true]) {
+        const legacy = match(1, null, old);
+        legacy.game.rank_table_version = "legacy_v1";
+        const current = match(2, delta);
+        current.game.rank_table_version = "current_v2";
+        const trend = buildRpTrend(
+          [legacy, current],
+          null,
+          lobby
+            ? {
+                accountName: "A",
+                rankTier: "白金 I",
+                rankPoints: 10950,
+                observedAt: 3,
+              }
+            : null,
+        );
+        expect(trend.points.length).toBeGreaterThan(0);
+        expect(trend.mode).toBe(lobby || old ? "detected" : "relative");
+        expect(trend.currentRp).toBe(lobby ? 10950 : (old ?? delta ?? 0));
+        if (lobby) expect(trend.points.at(-1)?.lobby).toBe(true);
+      }
 });

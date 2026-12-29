@@ -403,47 +403,11 @@ fn rank_base(tier: &str) -> Option<i64> {
     apex_rank::major_floor(tier)
 }
 
-fn previous_major_name(next: &str) -> Option<&'static str> {
-    let base = rank_base(next)?;
-    let english = next.is_ascii();
-    let traditional = next.chars().any(|c| "鳥銅黃鉑鑽師殺".contains(c));
-    Some(match (base, english, traditional) {
-        (1000, true, _) => "Rookie",
-        (1000, false, true) => "菜鳥",
-        (1000, false, false) => "菜鸟",
-        (3000, true, _) => "Bronze",
-        (3000, false, true) => "青銅",
-        (3000, false, false) => "青铜",
-        (5250, true, _) => "Silver",
-        (5250, false, true) => "白銀",
-        (5250, false, false) => "白银",
-        (8250, true, _) => "Gold",
-        (8250, false, true) => "黃金",
-        (8250, false, false) => "黄金",
-        (11750, true, _) => "Platinum",
-        (11750, false, true) => "鉑金",
-        (11750, false, false) => "白金",
-        (15750, true, _) => "Diamond",
-        (15750, false, true) => "鑽石",
-        (15750, false, false) => "钻石",
-        _ => return None,
-    })
-}
-
 pub(crate) fn previous_rank_tier(next: &str) -> Option<String> {
-    let base = rank_base(next)?;
-    if let Some(division) = apex_rank::division(next) {
-        let (name, _) = next.rsplit_once(' ')?;
-        return Some(match division {
-            4 if base == 1000 => previous_major_name(next)?.into(),
-            4 => format!("{} I", previous_major_name(next)?),
-            3 => format!("{name} IV"),
-            2 => format!("{name} III"),
-            1 => format!("{name} II"),
-            _ => return None,
-        });
-    }
-    (base == 15750).then(|| format!("{} I", previous_major_name(next).unwrap()))
+    apex_rank::tier_for_points(
+        next_tier_threshold(next)?.checked_sub(1)?,
+        apex_rank::language_of(next),
+    )
 }
 
 pub(crate) fn next_tier_threshold(next: &str) -> Option<i64> {

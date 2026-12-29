@@ -84,7 +84,12 @@ export function RpTrendCard({
                 </span>
                 <span className="rp-trend-arrow">→</span>
                 <span>
-                  当前 {number.format(trend.currentRp)} RP
+                  {absolute
+                    ? (trend.points.at(-1)?.matchNumber ?? 0) < rows.length
+                      ? "最近已知"
+                      : "当前"
+                    : "相对变化"}{" "}
+                  {number.format(trend.currentRp)} RP
                   {currentTier && (
                     <em style={{ color: currentTier.color }}>
                       （{currentTier.name}）

@@ -1219,6 +1219,19 @@ fn late_ranked_read_and_manual_edit_recompute_review_and_lock_fields() -> rusqli
     review.game.review_note = Some("缺少伤害；排位分待核对".into());
     db.save(&review)?;
     assert!(db.update_match_ranked_stats("late", None, None, Some(55))?);
+    assert_eq!(
+        db.review("late")?.unwrap().game.review_note.as_deref(),
+        Some("缺少伤害；排位分待核对")
+    );
+    assert!(db.update_match_ranked_stats_with_source_for_account(
+        "late",
+        None,
+        None,
+        Some(55),
+        None,
+        "verified_ranked_page",
+        false
+    )?);
     let saved = db.review("late")?.unwrap();
     assert!(saved.game.needs_review);
     assert_eq!(saved.game.review_note.as_deref(), Some("缺少伤害"));
@@ -1249,5 +1262,57 @@ fn late_ranked_read_and_manual_edit_recompute_review_and_lock_fields() -> rusqli
     assert!(!saved.game.needs_review);
     assert!(!db.apply_lobby_differential("late", "Platinum II", 10050, -5)?);
     assert_eq!(saved.stats.unwrap().rp_delta, Some(55));
+    Ok(())
+}
+
+#[test]
+fn reopened_lobby_does_not_fill_yesterdays_gap() -> rusqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut db = Store::open(&path)?;
+    db.record_lobby_rank("A", "Platinum II", 10000, 50)?;
+    let mut missing = gap_match("old", "A", 200, None);
+    missing.game.needs_review = true;
+    missing.game.review_note = Some("排位分待核对".into());
+    db.save(&missing)?;
+    drop(db);
+    let mut db = Store::open(&path)?;
+    db.save(&gap_match("today", "A", 86400000, Some(30)))?;
+    db.upsert_hwapex_binding(&hwapex_binding("A"))?;
+    db.record_lobby_rank("A", "Platinum II", 10100, 86400100)?;
+    let old = db.review("old")?.unwrap();
+    assert!(old.game.needs_review);
+    assert_eq!(old.stats.unwrap().rp_delta, None);
+    assert!(
+        db.next_hwapex_outbox_job("http://localhost:18080", "7", 0)?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn full_rank_form_round_trip() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    for (version, tier, points) in [
+        ("current_v2", "Platinum II", 10200),
+        ("legacy_v1", "Platinum I", 10450),
+    ] {
+        let mut row = sample(version, "map");
+        row.game.rank_table_version = version.into();
+        row.stats = Some(Stats {
+            rank_tier: Some(tier.into()),
+            rank_points: Some(points),
+            ..Default::default()
+        });
+        db.save(&row)?;
+        let legacy = version == "legacy_v1";
+        let details:MatchDetails=serde_json::from_value(serde_json::json!({"map_name":"map","legend":"Alter","placement":null,"kills":4,"assists":null,"knocks":null,"damage":null,"rank_tier":legacy.then_some(tier),"rank_points":legacy.then_some(points),"rp_delta":null,"account_name":"A"})).unwrap();
+        db.replace_match_details(version, &details)?;
+        let stats = db.stats(version)?.unwrap();
+        assert_eq!(
+            (stats.rank_tier.as_deref(), stats.rank_points),
+            (legacy.then_some(tier), legacy.then_some(points))
+        );
+    }
     Ok(())
 }

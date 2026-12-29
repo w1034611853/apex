@@ -162,7 +162,7 @@ fn map_image_data_url_uses_standard_base64() {
 #[tauri::command]
 fn update_match_details(app: AppHandle, match_id: String, details: MatchDetails) -> Result<bool> {
     run(&app, |db, _| {
-        Ok(db.update_match_details(&match_id, &details)?)
+        Ok(db.replace_match_details(&match_id, &details)?)
     })
 }
 

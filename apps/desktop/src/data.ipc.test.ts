@@ -48,6 +48,21 @@ test("match edits and snapshots use the Tauri IPC contract", async () => {
     details,
   });
 
+  for (const rank of [
+    { rank_tier: "", rank_points: null },
+    { rank_tier: "Platinum I", rank_points: 10450 },
+  ]) {
+    await updateMatchDetails("match", { ...details, ...rank, kills: 4 });
+    expect(invoke).toHaveBeenLastCalledWith("update_match_details", {
+      matchId: "match",
+      details: {
+        ...details,
+        ...rank,
+        kills: 4,
+        rank_tier: rank.rank_tier || null,
+      },
+    });
+  }
   vi.mocked(invoke).mockResolvedValueOnce("data:image/jpeg;base64,/9j/");
   await expect(getMatchSnapshot("match")).resolves.toBe(
     "data:image/jpeg;base64,/9j/",

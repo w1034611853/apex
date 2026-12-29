@@ -262,6 +262,7 @@ export async function updateMatchDetails(
   matchId: string,
   details: MatchDetails,
 ) {
+  details = { ...details, rank_tier: details.rank_tier?.trim() || null };
   if (desktop)
     return invoke<boolean>("update_match_details", { matchId, details });
   const row = sample.find((row) => row.game.id === matchId);

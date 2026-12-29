@@ -703,6 +703,7 @@ pub(crate) struct RankedObserver {
     last_at: Option<i64>,
     reference: Option<[Vec<u8>; 4]>,
     best: Option<RankedFrame>,
+    previous: Option<RankedFrame>,
     calibrator: summary_ocr::PageCalibrator,
 }
 
@@ -761,6 +762,7 @@ impl RankedObserver {
             self.reset_stability();
             let was_active = self.active;
             let cached = self.best.take();
+            let previous = self.previous.take();
             self.active = false;
             if !was_active {
                 self.verified = false;
@@ -770,30 +772,20 @@ impl RankedObserver {
                 self.verified = false;
                 return None;
             }
-            let cached = cached?;
-            return self.read_frame(
-                &cached.image,
-                cached.geometry,
-                ocr,
-                false,
-                true,
-                placement,
-                kills,
-                assists,
-            );
-        }
-        self.active = true;
-        let sharpness = frame_sharpness(img);
-        if self.best.as_ref().is_none_or(|best| {
-            sharpness >= best.sharpness * 0.95 || t.saturating_sub(best.at) > 1500
-        }) {
-            self.best = Some(RankedFrame {
-                at: t,
-                image: img.clone(),
-                geometry,
-                sharpness,
+            return [cached, previous].into_iter().flatten().find_map(|cached| {
+                self.read_frame(
+                    &cached.image,
+                    cached.geometry,
+                    ocr,
+                    false,
+                    true,
+                    placement,
+                    kills,
+                    assists,
+                )
             });
         }
+        self.active = true;
         let regions = ranked_stability_regions(img, geometry)?;
         if self
             .last_at
@@ -809,6 +801,23 @@ impl RankedObserver {
                 .all(|(old, new)| mean_absolute_difference(old, new) <= 3.0)
         });
         if !stable {
+            let old = self.best.take();
+            if !self.verified && old.is_some() && self.previous.is_none() {
+                self.previous = old;
+            }
+        }
+        let sharpness = frame_sharpness(img);
+        if self.best.as_ref().is_none_or(|best| {
+            sharpness >= best.sharpness * 0.95 || t.saturating_sub(best.at) > 1500
+        }) {
+            self.best = Some(RankedFrame {
+                at: t,
+                image: img.clone(),
+                geometry,
+                sharpness,
+            });
+        }
+        if !stable {
             self.reference = Some(regions);
             self.stable_since = Some(t);
             self.verified = false;
@@ -818,9 +827,21 @@ impl RankedObserver {
             return None;
         }
         let stats = self.read_frame(img, geometry, ocr, true, false, placement, kills, assists);
+        let previous = self.previous.take();
         if stats.is_none() {
             self.active = false;
             self.best = None;
+            let old = previous?;
+            return self.read_frame(
+                &old.image,
+                old.geometry,
+                ocr,
+                false,
+                true,
+                placement,
+                kills,
+                assists,
+            );
         }
         self.verified = stats.as_ref().is_some_and(|stats| stats.rp_verified);
         stats
@@ -3309,7 +3330,7 @@ fn ranked_panel_prefers_enlarged_digits_over_repeated_full_frame_errors() {
 }
 
 #[cfg(test)]
-fn ranked_observer_test_boxes() -> Vec<summary_ocr::OcrBox> {
+pub(crate) fn ranked_observer_test_boxes() -> Vec<summary_ocr::OcrBox> {
     let bx = |x, y, text: &str| summary_ocr::OcrBox {
         text: text.into(),
         x,

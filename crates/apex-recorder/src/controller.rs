@@ -251,6 +251,7 @@ fn clear_live_lobby(status: &mut RecorderStatus) {
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 #[derive(Clone, Default)]
 struct LobbyRpTracker {
+    history_at: Option<i64>,
     last: Option<apex_vision::lobby::LobbyRank>,
     pending_match: Option<String>,
     active: Option<String>,
@@ -279,6 +280,7 @@ impl LobbyRpTracker {
     fn saved(&mut self, id: String, account: String, end: i64, image: Option<image::RgbImage>) {
         if self.owner.as_ref().is_some_and(|prev| prev != &account) {
             self.last = None;
+            self.history_at = None;
         }
         self.owner = Some(account);
         self.active = None;
@@ -1005,18 +1007,12 @@ fn persist_ranked_stats(
     } else {
         "ranked_breakdown"
     };
-    let review_required = stats.field_conflicts.iter().any(|conflict| {
-        matches!(
-            conflict.code,
-            "rp_sum_mismatch"
-                | "placement_sum_mismatch"
-                | "placement_detail_incomplete"
-                | "progress_balance_mismatch"
-                | "early_exit_fallback"
-        )
-    });
+    let review_required = stats
+        .field_conflicts
+        .iter()
+        .any(|c| c.field.contains("rp") || matches!(c.field, "rank_points" | "rank_tier"));
     let result = apex_store::Store::open(db).and_then(|mut store| {
-        store.update_match_ranked_stats_with_source_for_account(
+        let changed = store.update_match_ranked_stats_with_source_for_account(
             id,
             stats.rank_tier.as_deref(),
             stats.rank_points,
@@ -1024,22 +1020,29 @@ fn persist_ranked_stats(
             account_name.as_deref(),
             source,
             review_required,
-        )
+        )?;
+        Ok((changed, store.stats(id)?))
     });
     let mut guard = shared.lock().unwrap();
     let status = &mut guard.status;
-    let changed = match result {
-        Ok(changed) => changed,
+    let (changed, actual) = match result {
+        Ok(value) => value,
         Err(e) => {
             status.last_live_error = Some(format!("排位数据保存失败: {e}"));
             return;
         }
     };
-    *saved = next;
-    if !changed {
+    if let Some(actual) = actual {
+        next.rank_tier = actual.rank_tier;
+        next.rank_points = actual.rank_points;
+        next.rp_delta = actual.rp_delta;
+    } else {
         return;
     }
-    status.ranked_revision += 1;
+    *saved = next;
+    if changed {
+        status.ranked_revision += 1;
+    }
     if status.state == "recording" || status.last_saved_match_id.as_deref() != Some(id) {
         return;
     }
@@ -1176,7 +1179,7 @@ fn lobby_worker(
             };
             let Ok(img) = read() else { continue };
             let reading = apex_vision::lobby::read_lobby_rank_panel(&img, &ocr);
-            let (next, backfill, image, rank, account) = {
+            let (mut next, backfill, image, rank, account) = {
                 let mut guard = shared.lock().unwrap();
                 guard.lobby_rp.expire_image();
                 if guard.session_account_pid != pid {
@@ -1215,12 +1218,16 @@ fn lobby_worker(
             };
             let result = apex_store::Store::open(&db).and_then(|mut store| {
                 let recorded = !account.is_empty()
-                    && store.record_lobby_rank(
+                    && store.record_session_lobby_rank(
                         &account,
                         &rank.rank_tier,
                         rank.rank_points,
                         epoch + t,
+                        next.history_at,
                     )?;
+                if !account.is_empty() {
+                    next.history_at = Some(epoch + t);
+                }
                 let changed = if let Some(backfill) = &backfill {
                     store.apply_lobby_differential(
                         &backfill.match_id,
@@ -2539,8 +2546,13 @@ fn new_pid_never_falls_back_to_previous_account_for_lobby_history() -> Result<()
 fn ranked_worker_flushes_cached_frame_on_close_and_tab_switch() -> Result<()> {
     struct Page;
     impl apex_vision::summary_ocr::OcrBackend for Page {
-        fn read(&self, _: &image::GrayImage) -> std::io::Result<String> {
-            Ok("钻石 III +207 RP 总RP 13120".into())
+        fn read(&self, img: &image::GrayImage) -> std::io::Result<String> {
+            Ok(if img.get_pixel(0, 0)[0] > 100 {
+                "普通总结"
+            } else {
+                "钻石 III +207 RP 总RP 13120"
+            }
+            .into())
         }
     }
     for (id, tab_switch) in [("tail-close", false), ("tab-switch", true)] {
@@ -2565,6 +2577,7 @@ fn ranked_worker_flushes_cached_frame_on_close_and_tab_switch() -> Result<()> {
             guard.status.last_saved_match_id = Some(id.into());
             guard.status.last_saved_account_name = Some("A".into());
             guard.status.match_state = "idle".into();
+            guard.status.live_ranked_watching = true;
         }
         let tx = ranked_worker(
             id.into(),
@@ -2578,24 +2591,35 @@ fn ranked_worker_flushes_cached_frame_on_close_and_tab_switch() -> Result<()> {
         tx.send((0, Box::new(|| Ok(image::RgbImage::new(640, 360)))))
             .unwrap();
         if tab_switch {
-            thread::sleep(Duration::from_millis(100));
-            shared.lock().unwrap().status.match_state = "summary".into();
-            tx.send((250, Box::new(|| Ok(image::RgbImage::new(640, 360)))))
+            for t in [250, 500, 750, 1000] {
+                tx.send((
+                    t,
+                    Box::new(move || {
+                        Ok(image::RgbImage::from_pixel(
+                            640,
+                            360,
+                            image::Rgb([if t == 250 { 0 } else { 255 }; 3]),
+                        ))
+                    }),
+                ))
                 .unwrap();
+            }
         }
         drop(tx);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let saved = store.review(id)?.unwrap();
-            if saved
-                .stats
-                .as_ref()
-                .is_some_and(|stats| stats.rp_delta.is_some())
+            if !shared.lock().unwrap().status.live_ranked_watching
+                && saved
+                    .stats
+                    .as_ref()
+                    .is_some_and(|stats| stats.rp_delta.is_some())
             {
                 assert_eq!(saved.stats.unwrap().rp_delta, Some(207));
                 assert!(saved.game.needs_review);
                 assert_eq!(saved.game.review_note.as_deref(), Some("排位分待核对"));
                 assert_eq!(saved.game.rp_source, "ranked_breakdown");
+                assert_eq!(shared.lock().unwrap().status.ranked_revision, 1);
                 break;
             }
             assert!(Instant::now() < deadline, "{id} did not flush");
@@ -2683,4 +2707,104 @@ fn hardware_encoder_probe_runs_only_on_explicit_request() {
     assert!(status.capabilities.hardware_encoders_probed);
     assert_eq!(status.capabilities.detected_encoders, ["nvenc"]);
     assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn ranked_tail_keeps_review_and_displays_committed_delta() -> Result<()> {
+    use apex_vision::summary_ocr::{FieldConflict, OcrBackend, OcrBox, SummaryStats};
+    struct Page(bool);
+    impl OcrBackend for Page {
+        fn read(&self, _: &image::GrayImage) -> std::io::Result<String> {
+            Ok(String::new())
+        }
+        fn recognize_layout(
+            &self,
+            _: &image::RgbImage,
+            _: apex_vision::ppocr::OcrLayout,
+        ) -> std::io::Result<Vec<OcrBox>> {
+            let mut boxes = crate::live_analyzer::ranked_observer_test_boxes();
+            boxes[1].text = if self.0 { "-8" } else { "-5" }.into();
+            if self.0 {
+                boxes.drain(8..10);
+            }
+            Ok(boxes)
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db");
+    let mut store = apex_store::Store::open(&path)?;
+    let shared = Shared::default();
+    shared.lock().unwrap().status.last_saved_match_id = Some("tail".into());
+    store.upsert_hwapex_binding(&apex_store::HwapexBinding {
+        origin: "http://localhost:18080".into(),
+        user_id: "7".into(),
+        local_account_name: "A".into(),
+        remote_account_id: "05c2de62-d548-42f6-9442-48d189a1a2b8".into(),
+        remote_account_name: "A".into(),
+        sync_rank: true,
+        is_primary: false,
+        is_published: false,
+        updated_at: 0,
+    })?;
+    store.save(&apex_store::Review {
+        game: apex_store::Match {
+            id: "tail".into(),
+            account_name: "A".into(),
+            capture: "live".into(),
+            mode: "ranked".into(),
+            status: "complete".into(),
+            ..Default::default()
+        },
+        stats: Some(Default::default()),
+        ..Default::default()
+    })?;
+    let mut observer = crate::live_analyzer::RankedObserver::default();
+    let img = image::RgbImage::new(1920, 1080);
+    let mut saved = SummaryStats::default();
+    observer.observe(0, &img, &Page(false));
+    for (t, code, delta) in [
+        (500, "rp_sum_mismatch", -5),
+        (1000, "incomplete_rp_proof", -8),
+    ] {
+        let stats = observer.observe(t, &img, &Page(t == 1000)).unwrap();
+        assert_eq!(stats.rp_delta, Some(delta));
+        assert!(
+            stats.field_conflicts.iter().any(|c| c.code == code),
+            "{stats:?}"
+        );
+        persist_ranked_stats("tail", &path, &shared, stats, &mut saved);
+        assert!(store.review("tail")?.unwrap().game.needs_review);
+        assert!(
+            store
+                .next_hwapex_outbox_job("http://localhost:18080", "7", 0)?
+                .is_none()
+        );
+    }
+    store.update_match_ranked_stats_with_source_for_account(
+        "tail",
+        None,
+        None,
+        Some(80),
+        None,
+        "verified_ranked_page",
+        false,
+    )?;
+    persist_ranked_stats(
+        "tail",
+        &path,
+        &shared,
+        SummaryStats {
+            rp_delta: Some(8),
+            field_conflicts: vec![FieldConflict {
+                field: "rp_delta",
+                code: "early_exit_fallback",
+                message: String::new(),
+            }],
+            ..Default::default()
+        },
+        &mut SummaryStats::default(),
+    );
+    assert_eq!(store.stats("tail")?.unwrap().rp_delta, Some(80));
+    assert_eq!(shared.lock().unwrap().status.live_rp_delta, Some(80));
+    Ok(())
 }
