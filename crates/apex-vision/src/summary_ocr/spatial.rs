@@ -24,7 +24,10 @@ pub fn reference_boxes_with_geometry(boxes: &mut [OcrBox], geometry: FrameGeomet
     if content_width == 0 || content_height == 0 {
         return;
     }
+    let frame_scale = geometry.frame_width as f32 * 9.0 / (geometry.frame_height as f32 * 16.0);
     for b in &mut *boxes {
+        b.x = 0.5 + (b.x - 0.5) / frame_scale;
+        b.w /= frame_scale;
         b.x = (b.x * geometry.frame_width as f32 - geometry.black_bars.left as f32)
             / content_width as f32;
         b.w *= geometry.frame_width as f32 / content_width as f32;
@@ -199,6 +202,26 @@ fn progress_slots_after_unstretch() {
         assert_eq!(parse_spatial_summary(&boxes, None).rank_points, Some(10128));
     }
 }
+
+#[test]
+fn geometry_mapping_normalizes_once_and_respects_black_bars() {
+    let geometry = FrameGeometry::new(2560, 1080, crate::geometry::AspectMode::Native)
+        .with_black_bars(crate::geometry::BlackBars {
+            left: 320,
+            ..Default::default()
+        });
+    let mut boxes = [OcrBox::normalized(
+        "+28".into(),
+        [1162.0, 210.0, 108.0, 34.0],
+        (2560, 1080),
+    )];
+    reference_boxes(&mut boxes, (2560, 1080));
+    reference_boxes_with_geometry(&mut boxes, geometry);
+    let expected = 0.5 + ((1162.0 - 320.0) / 2240.0 - 0.5) * (2240.0 * 9.0 / (1080.0 * 16.0));
+    assert!((boxes[0].x - expected).abs() < 1e-6, "{}", boxes[0].x);
+    assert!((boxes[0].w - 108.0 / 1920.0).abs() < 1e-6);
+}
+
 impl OcrBox {
     pub(crate) fn normalized(
         text: String,

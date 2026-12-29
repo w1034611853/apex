@@ -1033,7 +1033,8 @@ fn ranked_worker(
                 continue;
             }
             let result = apex_store::Store::open(&db).and_then(|mut store| {
-                let source = if stats.rank_tier.is_some()
+                let source = if stats.rp_verified
+                    && stats.rank_tier.is_some()
                     && stats.rank_points.is_some()
                     && stats.rp_delta.is_some()
                 {

@@ -1101,8 +1101,8 @@ fn division_local_and_implausible_total_rp_are_rejected() {
         ("钻石 IV", 11203, None),
         ("钻石 IV", 11803, Some(11803)),
         ("钻石 IV", 999, None),
-        ("钻石 IV", 11999, Some(11999)),
-        ("大师", 14999, None),
+        ("钻石 IV", 12749, Some(12749)),
+        ("大师", 15749, None),
         ("大师", 15750, Some(15750)),
     ] {
         assert_eq!(

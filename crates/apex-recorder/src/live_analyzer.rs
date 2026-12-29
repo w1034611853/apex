@@ -1229,7 +1229,8 @@ impl Snapshot {
                 review_snapshot_path: None,
                 capture: "live".into(),
                 edited: false,
-                rp_source: if s.rank_tier.is_some()
+                rp_source: if s.rp_verified
+                    && s.rank_tier.is_some()
                     && s.rank_points.is_some()
                     && s.rp_delta.is_some()
                 {
@@ -3316,6 +3317,7 @@ fn ranked_panel_prefers_enlarged_digits_over_repeated_full_frame_errors() {
     );
 }
 
+#[cfg(test)]
 fn ranked_observer_test_boxes() -> Vec<summary_ocr::OcrBox> {
     let bx = |x, y, text: &str| summary_ocr::OcrBox {
         text: text.into(),
@@ -3457,6 +3459,53 @@ fn ranked_observer_early_exit_reads_the_last_cached_frame_without_verifying() {
             .iter()
             .any(|conflict| conflict.code == "early_exit_fallback")
     );
+}
+
+#[test]
+fn four_cell_verified_observation_is_protected_from_lobby_overwrite() -> anyhow::Result<()> {
+    struct Page;
+    impl summary_ocr::OcrBackend for Page {
+        fn read(&self, img: &GrayImage) -> std::io::Result<String> {
+            Ok(if img.height() == 34 { "-55" } else { "310 RP" }.into())
+        }
+
+        fn recognize_layout(
+            &self,
+            _: &RgbImage,
+            _: apex_vision::ppocr::OcrLayout,
+        ) -> std::io::Result<Vec<summary_ocr::OcrBox>> {
+            Ok(ranked_observer_test_boxes())
+        }
+    }
+    let mut observer = RankedObserver::default();
+    let frame = RgbImage::new(1920, 1080);
+    assert!(observer.observe(0, &frame, &Page).is_none());
+    let stats = observer.observe(450, &frame, &Page).unwrap();
+    assert!(stats.rp_verified);
+    assert_eq!(stats.rp_delta, Some(-55));
+    let mut snapshot = Snapshot::default();
+    snapshot.summary = stats;
+    let review = snapshot.review(0, 1000, Path::new("verified.mp4"));
+    assert_eq!(review.game.rp_source, "verified_ranked_page");
+
+    let mut store = Store::open(":memory:")?;
+    store.save(&review)?;
+    assert!(!store.apply_lobby_differential(&review.game.id, "钻石 IV", 12060, 20)?);
+    let saved = store.review(&review.game.id)?.unwrap();
+    assert_eq!(saved.game.rp_source, "verified_ranked_page");
+    assert_eq!(saved.stats.unwrap().rp_delta, Some(-55));
+
+    let mut unverified = Snapshot::default();
+    unverified.summary.rp_delta = Some(-55);
+    unverified.summary.rp_verified = false;
+    assert_eq!(
+        unverified
+            .review(0, 1000, Path::new("unverified.mp4"))
+            .game
+            .rp_source,
+        "ranked_breakdown"
+    );
+    Ok(())
 }
 
 #[test]

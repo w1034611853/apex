@@ -1,7 +1,7 @@
 {
   "productName": "Apex Replay",
   "identifier": "local.apex.replay",
-  "version": "0.5.5",
+  "version": "0.6.0",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:5173",

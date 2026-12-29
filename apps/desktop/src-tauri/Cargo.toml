@@ -1,7 +1,7 @@
 [workspace]
 [package]
 name="apex-desktop"
-version="0.5.5"
+version="0.6.0"
 edition="2024"
 [build-dependencies]
 tauri-build="2"
