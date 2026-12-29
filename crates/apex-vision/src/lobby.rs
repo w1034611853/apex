@@ -6,7 +6,7 @@ use crate::{
 };
 use image::RgbImage;
 
-const RANK_PANEL: Roi = [0.015, 0.52, 0.36, 0.20];
+const RANK_PANEL: Roi = [0.015, 0.52, 0.36, 0.28];
 const RANK_TIER: Roi = [0.29166666, 0.525, 0.2777778, 0.15];
 const RANK_BADGE: Roi = [0.03611111, 0.595, 0.125, 0.3];
 const RANK_BADGE_DIVISION: Roi = [0.045, 0.75, 0.11, 0.13];
@@ -143,34 +143,55 @@ pub fn parse_lobby_rank_text(text: &str) -> Option<LobbyRank> {
     static CONCATENATED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)([\dG]{1,4}?)7(250|500|750|1000)(?:RP)?").unwrap()
     });
-    let (progress, needs_remaining) = match PROGRESS.captures(text) {
-        Some(progress) => (progress, false),
-        None => (CONCATENATED.captures(text)?, true),
-    };
-    let local = progress
-        .get(1)?
-        .as_str()
-        .replace(['G', 'g'], "6")
-        .parse::<i64>()
-        .ok()?;
-    let span = progress.get(2)?.as_str().parse::<i64>().ok()?;
-    let floor = apex_rank::division_floor(&rank_tier)?;
-    if apex_rank::division_span(&rank_tier) != Some(span) || local >= span {
-        return None;
-    }
-    let whole = progress.get(0)?;
-    static REMAINING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)^\s*(?:RP)?\s*(?:A|▶|>|→)?\s*(\d{1,4})\s*(?:RP)?").unwrap()
+    static SPAN_ONLY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)/\s*(250|500|750|1000)\s*(?:RP)?").unwrap()
     });
-    let remaining = REMAINING.captures(&text[whole.end()..]);
-    if needs_remaining && remaining.is_none() {
-        return None;
-    }
-    if let Some(remaining) = remaining
-        && local + remaining.get(1)?.as_str().parse::<i64>().ok()? != span
+    let (whole_end, local, span, needs_remaining) = if let Some(progress) = PROGRESS.captures(text)
+    {
+        (
+            progress.get(0)?.end(),
+            Some(progress.get(1)?.as_str()),
+            progress.get(2)?.as_str(),
+            false,
+        )
+    } else if let Some(progress) = CONCATENATED.captures(text) {
+        (
+            progress.get(0)?.end(),
+            Some(progress.get(1)?.as_str()),
+            progress.get(2)?.as_str(),
+            true,
+        )
+    } else {
+        let progress = SPAN_ONLY.captures(text)?;
+        (
+            progress.get(0)?.end(),
+            None,
+            progress.get(1)?.as_str(),
+            true,
+        )
+    };
+    let local = local.and_then(|local| local.replace(['G', 'g'], "6").parse::<i64>().ok());
+    let span = span.parse::<i64>().ok()?;
+    let floor = apex_rank::division_floor(&rank_tier)?;
+    if apex_rank::division_span(&rank_tier) != Some(span)
+        || local.is_some_and(|local| local >= span)
     {
         return None;
     }
+    static REMAINING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^\s*(?:RP)?\s*(?:A|▶|>|→)?\s*(\d{1,4})\s*(?:RP)?").unwrap()
+    });
+    let remaining = REMAINING.captures(&text[whole_end..]);
+    if needs_remaining && remaining.is_none() {
+        return None;
+    }
+    let remaining = remaining.and_then(|remaining| remaining.get(1)?.as_str().parse::<i64>().ok());
+    let local = match (local, remaining) {
+        (Some(local), Some(remaining)) if local + remaining != span => return None,
+        (Some(local), _) => local,
+        (None, Some(remaining)) if remaining <= span => span - remaining,
+        _ => return None,
+    };
     let rank_points = floor + local;
     division_bounds(&rank_tier)
         .is_some_and(|(minimum, maximum)| (minimum..=maximum).contains(&rank_points))
@@ -184,7 +205,7 @@ pub fn rank_panel_roi(geometry: FrameGeometry) -> Option<(u32, u32, u32, u32)> {
     layout::bounds_with_geometry(geometry, RANK_PANEL)
 }
 
-pub fn read_lobby_rank_panel(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<LobbyRank> {
+fn read_lobby_rank_panel_layout(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<LobbyRank> {
     let geometry = FrameGeometry::new(
         img.width(),
         img.height(),
@@ -275,6 +296,18 @@ pub fn read_lobby_rank_panel(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<Lob
         }
     }
     parse_lobby_rank_text(&text)
+}
+
+pub fn read_lobby_rank_panel(img: &RgbImage, ocr: &dyn OcrBackend) -> Option<LobbyRank> {
+    read_lobby_rank_panel_layout(img, ocr).or_else(|| {
+        let standard_height = img.height() * 5 / 7;
+        if standard_height == 0 || standard_height == img.height() {
+            return None;
+        }
+        let standard =
+            image::imageops::crop_imm(img, 0, 0, img.width(), standard_height).to_image();
+        read_lobby_rank_panel_layout(&standard, ocr)
+    })
 }
 
 pub fn read_lobby_rank(
@@ -454,6 +487,70 @@ mod tests {
             11767
         );
         assert_eq!(parse_lobby_rank_text("Diamond IV 171000 RP"), None);
+        assert_eq!(
+            parse_lobby_rank_text("白金 IV / 750 RP ▶ 500 RP"),
+            Some(LobbyRank {
+                rank_tier: "白金 IV".into(),
+                rank_points: 8500,
+            })
+        );
+        assert_eq!(parse_lobby_rank_text("白金 IV / 750 RP"), None);
+    }
+
+    #[test]
+    fn shifted_squad_lobby_card_reads_tier_span_and_remaining_rp() {
+        struct ShiftedPanel;
+        impl OcrBackend for ShiftedPanel {
+            fn read(&self, img: &GrayImage) -> io::Result<String> {
+                Ok((img.width() == 288 && img.height() >= 60)
+                    .then_some("/ 750 RP ▶ 500 RP")
+                    .unwrap_or("")
+                    .into())
+            }
+            fn full_frame(&self, img: &GrayImage) -> io::Result<String> {
+                Ok((img.dimensions() == (191, 45))
+                    .then_some("白金 IV")
+                    .unwrap_or("")
+                    .into())
+            }
+        }
+        let img = RgbImage::new(1920, 1080);
+        let geometry = FrameGeometry::new(1920, 1080, AspectMode::Native);
+        assert_eq!(
+            read_lobby_rank(&img, geometry, &ShiftedPanel),
+            Some(LobbyRank {
+                rank_tier: "白金 IV".into(),
+                rank_points: 8500,
+            })
+        );
+    }
+
+    #[test]
+    fn original_lobby_card_layout_remains_readable_inside_the_expanded_roi() {
+        struct StandardPanel;
+        impl OcrBackend for StandardPanel {
+            fn read(&self, img: &GrayImage) -> io::Result<String> {
+                Ok((img.width() == 288)
+                    .then_some("250 / 750 RP 500 RP")
+                    .unwrap_or("")
+                    .into())
+            }
+            fn full_frame(&self, img: &GrayImage) -> io::Result<String> {
+                Ok((img.width() == 191 && img.height() < 40)
+                    .then_some("白金 IV")
+                    .unwrap_or("")
+                    .into())
+            }
+        }
+        let img = RgbImage::new(1920, 1080);
+        let geometry = FrameGeometry::new(1920, 1080, AspectMode::Native);
+        assert_eq!(
+            read_lobby_rank(&img, geometry, &StandardPanel),
+            Some(LobbyRank {
+                rank_tier: "白金 IV".into(),
+                rank_points: 8500,
+            })
+        );
     }
 
     #[test]

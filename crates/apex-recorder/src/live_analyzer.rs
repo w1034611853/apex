@@ -101,6 +101,7 @@ struct Snapshot {
     legend: Option<&'static str>,
     pre_rank: Option<String>,
     mode: GameMode,
+    rank_from_badge: bool,
     named_player: bool,
     summary: SummaryStats,
     squad_members: Vec<summary_ocr::SummarySquadMember>,
@@ -1325,7 +1326,9 @@ impl Snapshot {
                 edited: false,
                 rp_source: if s.rp_verified && s.rp_delta.is_some() {
                     "verified_ranked_page"
-                } else if s.rp_delta.is_some() {
+                } else if self.rank_from_badge {
+                    "legend_select_badge"
+                } else if s.rp_delta.is_some() || s.rank_tier.is_some() {
                     "ranked_breakdown"
                 } else {
                     "unknown"
@@ -2240,6 +2243,7 @@ impl LiveMatchAnalyzer {
             .summary_player_name
             .clone()
             .or_else(|| s.player_name.clone());
+        s.rank_from_badge = s.summary.rank_tier.is_none() && s.pre_rank.is_some();
         s.summary.legend = s.legend.map(str::to_owned);
         s.summary.rank_tier = s.summary.rank_tier.or(s.pre_rank.take());
         let review_image = s.review_snapshot.take();
@@ -4117,6 +4121,14 @@ fn confirmed_legend_and_rank_reach_desktop_query() -> Result<()> {
             );
         }
         let result = engine.finish(Path::new("match.mp4"), &db, id + 10000)?;
+        assert_eq!(
+            result.game.rp_source,
+            if post.is_some() {
+                "ranked_breakdown"
+            } else {
+                "legend_select_badge"
+            }
+        );
         assert_eq!(
             result.stats.unwrap().rank_tier.as_deref(),
             post.or(Some("钻石 IV"))

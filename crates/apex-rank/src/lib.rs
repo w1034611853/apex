@@ -314,6 +314,25 @@ pub fn tier_for_points(points: i64, language: Language) -> Option<String> {
     Some(format!("{name} {suffix}"))
 }
 
+pub fn reconcile_badge_with_anchor(
+    anchor_points: i64,
+    rp_delta: Option<i64>,
+    badge_tier: &str,
+    language: Language,
+) -> Option<(String, Option<i64>)> {
+    let (low, high) = bounds(badge_tier)?;
+    if let Some(delta) = rp_delta.filter(|delta| (-200..=600).contains(delta)) {
+        let points = anchor_points.checked_add(delta)?;
+        let tier = tier_for_points(points, language)?;
+        return Some((tier, Some(points)));
+    }
+    let reachable = (anchor_points - 100)..=(anchor_points + 500);
+    if low <= *reachable.end() && high >= *reachable.start() {
+        return Some((badge_tier.into(), None));
+    }
+    Some((tier_for_points(anchor_points, language)?, None))
+}
+
 pub fn language_of(tier: &str) -> Language {
     if tier.is_ascii() {
         Language::English
@@ -401,6 +420,33 @@ mod tests {
             assert!(contains(tier, high));
             assert!(!contains(tier, high + 1));
         }
+    }
+
+    #[test]
+    fn badge_continuity_rejects_jumps_but_allows_a_real_demotion() {
+        for (badge, delta) in [
+            ("白金 II", -48),
+            ("白金 II", -30),
+            ("白金 II", -4),
+            ("黄金 I", -48),
+        ] {
+            assert_eq!(
+                reconcile_badge_with_anchor(8500, Some(delta), badge, Language::Simplified),
+                Some(("白金 IV".into(), Some(8500 + delta)))
+            );
+        }
+        assert_eq!(
+            reconcile_badge_with_anchor(8500, None, "白金 II", Language::Simplified),
+            Some(("白金 IV".into(), None))
+        );
+        assert_eq!(
+            reconcile_badge_with_anchor(8500, None, "黄金 I", Language::Simplified),
+            Some(("白金 IV".into(), None))
+        );
+        assert_eq!(
+            reconcile_badge_with_anchor(8260, Some(-48), "白金 II", Language::Simplified),
+            Some(("黄金 I".into(), Some(8212)))
+        );
     }
 
     #[test]
