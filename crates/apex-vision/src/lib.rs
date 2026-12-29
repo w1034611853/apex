@@ -9,6 +9,7 @@ pub mod lobby;
 pub mod map_name;
 pub mod minimap;
 pub mod ppocr;
+pub mod ppocr_det;
 pub mod ring;
 pub mod spectator;
 pub mod summary_ocr;

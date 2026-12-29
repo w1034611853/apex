@@ -70,7 +70,7 @@ jobs:
           Copy-Item "$env:RELEASE_DIR/apex-desktop.exe" "release/$portable" -Force
           "SETUP_NAME=$assetName" >> $env:GITHUB_ENV
           "PORTABLE_NAME=$portable" >> $env:GITHUB_ENV
-      - name: Check embedded maps and OCR model in the shipped executable
+      - name: Check embedded maps and OCR models in the shipped executable
         run: |
           python scripts/fetch-map-assets.py --check-embedded "$env:RELEASE_DIR/apex-desktop.exe"
           python scripts/fetch-ocr-model.py --check-embedded "$env:RELEASE_DIR/apex-desktop.exe"

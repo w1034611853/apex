@@ -619,3 +619,46 @@ fn packed_ppocr_v5_reads_synthetic_resolution_and_stretch_matrix() {
     assert!((0.0..=1.0).contains(&mean) && (0.0..=1.0).contains(&minimum) && minimum > 0.0);
     assert!(!text.contains("B60B") && !text.contains('口') && !text.contains('刀'));
 }
+
+#[test]
+fn detector_fallback_recovers_negative_and_single_character_from_offset_synthetic() {
+    if !available() || !ppocr_det::available() {
+        eprintln!("model-absent development build");
+        return;
+    }
+    const PLUS207: &str = "iVBORw0KGgoAAAANSUhEUgAAACUAAAATCAIAAACY31PkAAACR0lEQVR42u1VPWsiURQ9rl8oafxkUooi+FUIBoNEBifVVPoXAqawsBD9A7YyklozfmCnTZSBOCCIkFRJI4jaTCBlQEkIEgZHhS0eKwnJ7iZZCCzkVJfzLve8e7j3PZXT6cQX4ge+Ft96BHa7/fT0dDgc9nq9RCJBSIvFUqlUxuOxIAherxfA0dGR9BK1Wu3vepIkFYvF5wzP87FYbGdnx+FwcBwXDAYBcBxH07Rer/d4PDzPGwyG16UeHh4+3J/f7/d6vdfX18Fg8OTkBADLsru7u9Fo9ObmZn9/XxRFu91O03StVnP9wtnZ2WKxKBQKH9YjXrXb7cViMRgMAKjVap/PB6Df78/n8263C4AwBIFAIJFIlMvlu7u73+olk0liOoB4PE5iiqJarZbL5Wo2mwBomgYwHA5tNtvWrvv7ewBWq3VbKpVKybLcaDT+aT739vbS6fTt7e35+blOpwOwWq0ArNdrAHq9nqTZbLbDw0NBEJ6env6kx/M8sR5Ap9Mh8dYQt9tdKpUURUmn05vNRlEUAFqtFoBGowGwXC5JJsuyarVaFMXXN9a8fx+q1arRaEwmk9PpFMBsNgNgMpkAmM1mAPP5nCSHw2FFUa6urj65fyqViuM4iqLy+fzl5SUhJ5MJAIZhLBYLy7IAxuMxOQqFQpIkbdt9Ueo97/XBwUG9Xn/OdDqdbDbbaDQikQhhZrMZwzCyLBsMhtFoJAhCJpP5ZH8Mw7zJ53K5i4sLRVGm0+nx8bEsy2RYADw+Pr5t1fd/9F/r/QTRY/by+ovkhQAAAABJRU5ErkJggg==";
+    const MINUS48: &str = "iVBORw0KGgoAAAANSUhEUgAAABoAAAATCAIAAAABJ4pRAAABl0lEQVR42u2UMYvCQBCFJ4cLEZJGRLEIaIygyIIi1hIQRPQXKIJai52NNhYWgojW/gRtxMJgsLTQ2Jl2K0uRiCgINntFIKS4k3hcc3Cvmpl9fLxd2GHC4TD8nj7gV/XXcTzPa5qmKIrZxuPx2Wym67qqqrlc7m1cs9n0eDxmjRCaTCbJZNLtdouiOB6PBUF4AyeKYqVSsdpgMOj3+9frNcZ4NBohhNLptN3veo3rdDqGYbAsa7bX65VSSillWRYhBADn89lpOlmWM5nMYDB4Pp/m5HQ6DYfDbDa73+8bjcZyudxsNo5wLper3W4fDof5fG6fBwIBhmHMWhAEjuO+xXW7XUIIIUTX9Wq1GgqFer0epdQypFKpcrmsKEoikej3+xjjer3uKJ0sywAwnU4JIV6vNxKJEEJisRgAqKp6v98XiwUARKPRV+kkSZIkCWNs3cgu8+ELhQLHccViEQAMw7AbGCcrYLvdXi6XfD7P8/xqtfL5fNZRqVTSNO2Hn+x2u9Vqtd1u93g8jsdjq9Wys5ym+19QX+oTNj+TUApygscAAAAASUVORK5CYII=";
+    let plus = decode_png(PLUS207);
+    let plus = imageops::crop_imm(&plus, 0, 0, 12, plus.height()).to_image();
+    let minus = decode_png(MINUS48);
+    let plus = imageops::resize(&plus, 24, 38, imageops::Triangle);
+    let mut composite = RgbImage::from_pixel(110, 90, image::Rgb([12, 12, 12]));
+    imageops::overlay(&mut composite, &minus, 8, 8);
+    imageops::overlay(&mut composite, &plus, 78, 12);
+    let readings = PpOcrBackend.read_detected(&composite).unwrap();
+    let texts = readings
+        .iter()
+        .map(|item| item.1.as_str())
+        .collect::<Vec<_>>();
+    assert!(texts.contains(&"-48"), "{texts:?}");
+    let plus_readings = PpOcrBackend.read_detected(&plus).unwrap();
+    assert!(
+        plus_readings.iter().any(|item| item.1 == "+"),
+        "{plus_readings:?}"
+    );
+    for pixel in composite.pixels_mut() {
+        for channel in &mut pixel.0 {
+            *channel = (*channel as f32 * 0.35) as u8;
+        }
+    }
+    assert!(projection_runs(&composite, true).is_empty());
+    let mut boxes = Vec::new();
+    PpOcrBackend
+        .recognize_region(&composite, (0, 0), composite.dimensions(), &mut boxes)
+        .unwrap();
+    let texts = boxes
+        .iter()
+        .map(|item| item.text.as_str())
+        .collect::<Vec<_>>();
+    assert!(texts.contains(&"-48"), "{texts:?}");
+}

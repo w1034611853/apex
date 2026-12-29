@@ -1,4 +1,4 @@
-use crate::summary_ocr::OcrBox;
+use crate::{ppocr_det, summary_ocr::OcrBox};
 use image::{GrayImage, RgbImage, imageops};
 use sha2::{Digest, Sha256};
 use std::{
@@ -43,7 +43,7 @@ impl Engine {
         if Sha256::digest(MODEL_BYTES)[..] != PACKED_SHA256[..] {
             return Err("embedded PP-OCRv5 model failed SHA-256 validation".into());
         }
-        let proto = unpack(MODEL_BYTES)?;
+        let proto = unpack(MODEL_BYTES, PACKED_TENSORS)?;
         let metadata = proto
             .metadata_props
             .iter()
@@ -232,6 +232,31 @@ impl PpOcrBackend {
         engine()?.recognize(img)
     }
 
+    pub fn detect_boxes(&self, img: &RgbImage) -> io::Result<Vec<ppocr_det::TextBox>> {
+        ppocr_det::detect(img, 384)
+    }
+
+    fn read_detected(
+        &self,
+        img: &RgbImage,
+    ) -> io::Result<Vec<(ppocr_det::TextBox, String, f32, f32)>> {
+        let mut readings = Vec::new();
+        for item in ppocr_det::detect(img, 256)? {
+            if item.width == 0 || item.height == 0 {
+                continue;
+            }
+            let crop = imageops::crop_imm(img, item.x, item.y, item.width, item.height).to_image();
+            let Ok((text, mean, minimum)) = self.recognize(&crop) else {
+                continue;
+            };
+            let text = text.trim().to_owned();
+            if !text.is_empty() && mean >= 0.20 {
+                readings.push((item, text, mean, minimum));
+            }
+        }
+        Ok(readings)
+    }
+
     pub fn recognize_layout(&self, img: &RgbImage, layout: OcrLayout) -> io::Result<Vec<OcrBox>> {
         if !available() {
             return Err(io::Error::other("embedded PP-OCRv5 model is absent"));
@@ -298,7 +323,57 @@ impl PpOcrBackend {
                 }
             }
             crate::summary_ocr::reference_boxes(&mut boxes, img.dimensions());
-            if !crate::summary_ocr::ranked_progress(&boxes) {
+            let ranked = crate::summary_ocr::ranked_progress(&boxes);
+            let incomplete_next_tier = ranked
+                && boxes.iter().any(|target| {
+                    target.x > 0.48
+                        && (0.32..0.44).contains(&target.y)
+                        && apex_rank::major(&target.text).is_some()
+                        && !boxes.iter().any(|item| {
+                            (item.y - target.y).abs() < 0.016
+                                && apex_rank::division(&item.text).is_some()
+                        })
+                });
+            if incomplete_next_tier {
+                if let Some((x, y, width, height)) =
+                    reference_rect(img, [1040.0, 380.0, 260.0, 60.0])
+                {
+                    let crop = imageops::crop_imm(img, x, y, width, height).to_image();
+                    boxes.retain(|old| old.x <= 0.48 || !(0.32..0.44).contains(&old.y));
+                    let start = boxes.len();
+                    let detected = self.read_detected(&crop).unwrap_or_default();
+                    for (item, mut text, _, _) in detected {
+                        if apex_rank::major(&text).is_some() && apex_rank::division(&text).is_none()
+                        {
+                            let margin = 8;
+                            let left = item.x.saturating_sub(margin);
+                            let top = item.y.saturating_sub(margin);
+                            let right = (item.x + item.width + margin).min(crop.width());
+                            let bottom = (item.y + item.height + margin).min(crop.height());
+                            let expanded =
+                                imageops::crop_imm(&crop, left, top, right - left, bottom - top)
+                                    .to_image();
+                            if let Ok((candidate, _, _)) = self.recognize(&expanded)
+                                && (apex_rank::division(&candidate).is_some()
+                                    || candidate.trim_end().ends_with('川'))
+                            {
+                                text = candidate;
+                            }
+                        }
+                        boxes.push(OcrBox::normalized(
+                            text,
+                            [
+                                (x + item.x) as f32,
+                                (y + item.y) as f32,
+                                item.width as f32,
+                                item.height as f32,
+                            ],
+                            img.dimensions(),
+                        ));
+                    }
+                    crate::summary_ocr::reference_boxes(&mut boxes[start..], img.dimensions());
+                }
+            } else if !ranked {
                 let start = boxes.len();
                 self.recognize_summary_cards(img, &mut boxes)?;
                 crate::summary_ocr::reference_boxes(&mut boxes[start..], img.dimensions());
@@ -337,11 +412,28 @@ impl PpOcrBackend {
             }])
         });
         let masked = self.recognize(&image::DynamicImage::ImageLuma8(mask).into_rgb8())?;
-        if masked.1 > rgb.1 {
-            Ok((masked.0, masked.1))
+        let mut best = if masked.1 > rgb.1 {
+            (masked.0, masked.1)
         } else {
-            Ok((rgb.0, rgb.1))
+            (rgb.0, rgb.1)
+        };
+        if best.0.trim().is_empty() || best.1 < 0.45 {
+            if let Ok(readings) = self.read_detected(img) {
+                let count = readings.len();
+                if count > 0 {
+                    let confidence = readings.iter().map(|item| item.2).sum::<f32>() / count as f32;
+                    let text = readings
+                        .into_iter()
+                        .map(|item| item.1)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if confidence > best.1 {
+                        best = (text, confidence);
+                    }
+                }
+            }
         }
+        Ok(best)
     }
 
     fn recognize_summary_cards(&self, img: &RgbImage, output: &mut Vec<OcrBox>) -> io::Result<()> {
@@ -397,19 +489,10 @@ impl PpOcrBackend {
         Ok(())
     }
 
-    fn recognize_ranked_amount(
-        &self,
-        img: &RgbImage,
-        roi: [f32; 4],
-        signed: bool,
-    ) -> io::Result<Option<OcrBox>> {
-        let Some((x, y, width, height)) = reference_rect(img, roi) else {
-            return Ok(None);
-        };
-        let crop = imageops::crop_imm(img, x, y, width, height).to_image();
-        let gray = imageops::grayscale(&crop);
+    fn read_ranked_crop(&self, crop: &RgbImage, signed: bool) -> Option<String> {
+        let gray = imageops::grayscale(crop);
         let read = |threshold: u8| {
-            let mask = GrayImage::from_fn(width, height, |x, y| {
+            let mask = GrayImage::from_fn(crop.width(), crop.height(), |x, y| {
                 image::Luma([if gray.get_pixel(x, y)[0] > threshold {
                     0
                 } else {
@@ -435,17 +518,61 @@ impl PpOcrBackend {
                     }
                 })
         };
-        let Some(text) = read(140) else {
+        let text = read(140)?;
+        (read(180).as_deref() == Some(text.as_str())).then_some(text)
+    }
+
+    fn recognize_ranked_amount(
+        &self,
+        img: &RgbImage,
+        roi: [f32; 4],
+        signed: bool,
+    ) -> io::Result<Option<OcrBox>> {
+        let Some((x, y, width, height)) = reference_rect(img, roi) else {
             return Ok(None);
         };
-        if read(180).as_deref() != Some(text.as_str()) {
-            return Ok(None);
+        let crop = imageops::crop_imm(img, x, y, width, height).to_image();
+        if let Some(text) = self.read_ranked_crop(&crop, signed) {
+            return Ok(Some(OcrBox::normalized(
+                text,
+                [x as f32, y as f32, width as f32, height as f32],
+                img.dimensions(),
+            )));
         }
-        Ok(Some(OcrBox::normalized(
-            text,
-            [x as f32, y as f32, width as f32, height as f32],
-            img.dimensions(),
-        )))
+        let margin_x = width / 5 + 2;
+        let margin_y = height / 3 + 2;
+        let expanded_x = x.saturating_sub(margin_x);
+        let expanded_y = y.saturating_sub(margin_y);
+        let expanded_right = (x + width + margin_x).min(img.width());
+        let expanded_bottom = (y + height + margin_y).min(img.height());
+        let expanded = imageops::crop_imm(
+            img,
+            expanded_x,
+            expanded_y,
+            expanded_right - expanded_x,
+            expanded_bottom - expanded_y,
+        )
+        .to_image();
+        let Ok(detected) = ppocr_det::detect(&expanded, 256) else {
+            return Ok(None);
+        };
+        for item in detected {
+            let crop =
+                imageops::crop_imm(&expanded, item.x, item.y, item.width, item.height).to_image();
+            if let Some(text) = self.read_ranked_crop(&crop, signed) {
+                return Ok(Some(OcrBox::normalized(
+                    text,
+                    [
+                        (expanded_x + item.x) as f32,
+                        (expanded_y + item.y) as f32,
+                        item.width as f32,
+                        item.height as f32,
+                    ],
+                    img.dimensions(),
+                )));
+            }
+        }
+        Ok(None)
     }
 
     fn recognize_region(
@@ -455,6 +582,8 @@ impl PpOcrBackend {
         frame: (u32, u32),
         output: &mut Vec<OcrBox>,
     ) -> io::Result<()> {
+        let start = output.len();
+        let mut needs_detection = false;
         let rows = projection_runs(img, true);
         for (top, bottom) in rows {
             let line_height = bottom - top;
@@ -465,9 +594,14 @@ impl PpOcrBackend {
                 &imageops::crop_imm(img, 0, top, img.width(), line_height).to_image(),
                 false,
             );
+            let column_count = columns.len();
             for (left, right) in columns {
                 if right <= left + 1 {
+                    needs_detection = true;
                     continue;
+                }
+                if column_count == 1 && right - left > line_height.saturating_mul(24) {
+                    needs_detection = true;
                 }
                 let margin = (line_height / 8).clamp(1, 4);
                 let x = left.saturating_sub(margin);
@@ -482,10 +616,14 @@ impl PpOcrBackend {
                     continue;
                 }
                 let crop = imageops::crop_imm(img, x, y, right - x, bottom - y).to_image();
-                let (text, mean, _) = self.recognize(&crop)?;
+                let (text, mean, minimum) = self.recognize(&crop)?;
                 let text = text.trim().to_owned();
                 if text.is_empty() || mean < 0.20 {
+                    needs_detection = true;
                     continue;
+                }
+                if mean < 0.55 || minimum < 0.25 {
+                    needs_detection = true;
                 }
                 let absolute = [
                     (origin.0 + x) as f32,
@@ -495,6 +633,28 @@ impl PpOcrBackend {
                 ];
                 output.push(OcrBox::normalized(text, absolute, frame));
             }
+        }
+        let primary = output.split_off(start);
+        if primary.is_empty() || needs_detection {
+            let detected = self.read_detected(img).unwrap_or_default();
+            if !detected.is_empty() && (primary.is_empty() || detected.len() >= primary.len()) {
+                for (item, text, _, _) in detected {
+                    output.push(OcrBox::normalized(
+                        text,
+                        [
+                            (origin.0 + item.x) as f32,
+                            (origin.1 + item.y) as f32,
+                            item.width as f32,
+                            item.height as f32,
+                        ],
+                        frame,
+                    ));
+                }
+            } else {
+                output.extend(primary);
+            }
+        } else {
+            output.extend(primary);
         }
         Ok(())
     }
@@ -587,11 +747,14 @@ fn take_u32(bytes: &mut &[u8], label: &str) -> Result<usize, String> {
     Ok(u32::from_le_bytes(head.try_into().unwrap()) as usize)
 }
 
-fn unpack(bytes: &[u8]) -> Result<tract_onnx::pb::ModelProto, String> {
+pub(crate) fn unpack(
+    bytes: &[u8],
+    packed_tensors: usize,
+) -> Result<tract_onnx::pb::ModelProto, String> {
     let mut cursor = bytes;
     let proto_len = take_u32(&mut cursor, "protobuf length")?;
     let packed_count = take_u32(&mut cursor, "tensor count")?;
-    if packed_count != PACKED_TENSORS || proto_len == 0 || proto_len > cursor.len() {
+    if packed_count != packed_tensors || proto_len == 0 || proto_len > cursor.len() {
         return Err("packed model header is invalid".into());
     }
     let (proto_bytes, mut weights) = cursor.split_at(proto_len);
@@ -694,7 +857,7 @@ mod tests {
         if !available() {
             return;
         }
-        let model = unpack(MODEL_BYTES).unwrap();
+        let model = unpack(MODEL_BYTES, PACKED_TENSORS).unwrap();
         assert_eq!(model.graph.unwrap().initializer.len(), 297);
     }
 
@@ -704,18 +867,21 @@ mod tests {
             return;
         }
         for length in [0, 1, 4, 8, 100, MODEL_BYTES.len() - 1] {
-            assert!(unpack(&MODEL_BYTES[..length]).is_err(), "length {length}");
+            assert!(
+                unpack(&MODEL_BYTES[..length], PACKED_TENSORS).is_err(),
+                "length {length}"
+            );
         }
         let mut trailing = MODEL_BYTES.to_vec();
         trailing.push(0);
-        assert!(unpack(&trailing).is_err());
+        assert!(unpack(&trailing, PACKED_TENSORS).is_err());
         let mut count = MODEL_BYTES.to_vec();
         count[4..8].copy_from_slice(&0u32.to_le_bytes());
-        assert!(unpack(&count).is_err());
+        assert!(unpack(&count, PACKED_TENSORS).is_err());
         let mut index = MODEL_BYTES.to_vec();
         let proto_len = u32::from_le_bytes(index[..4].try_into().unwrap()) as usize;
         index[proto_len + 8..proto_len + 12].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(unpack(&index).is_err());
+        assert!(unpack(&index, PACKED_TENSORS).is_err());
     }
 
     #[test]

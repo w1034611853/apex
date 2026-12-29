@@ -34,7 +34,7 @@ jobs:
       - run: python scripts/fetch-map-assets.py && python scripts/fetch-ocr-model.py
       - run: npm ci && npx tauri build --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
         working-directory: apps/desktop
-      - name: Check embedded maps and OCR model in the shipped executable
+      - name: Check embedded maps and OCR models in the shipped executable
         run: |
           python scripts/fetch-map-assets.py --check-embedded "$env:RELEASE_DIR/apex-desktop.exe"
           python scripts/fetch-ocr-model.py --check-embedded "$env:RELEASE_DIR/apex-desktop.exe"
