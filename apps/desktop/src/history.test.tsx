@@ -11,8 +11,14 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
   convertFileSrc: vi.fn((path: string) => path),
 }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
-vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.7.2" }));
+let announceSave: (event: { payload: unknown }) => void;
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (name: string, callback: typeof announceSave) => {
+    if (name === "analysis_ready") announceSave = callback;
+    return () => {};
+  },
+}));
+vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.8.0" }));
 vi.mock("@tauri-apps/plugin-updater", () => ({ check: async () => null }));
 vi.mock("./data", async (original) => {
   vi.stubGlobal("__TAURI_INTERNALS__", {});
@@ -91,7 +97,7 @@ test.each(["list_accounts", "list_matches"])(
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
       "database is locked",
     );
-    expect(content()).toContain("Apex Replay v0.7.2");
+    expect(content()).toContain("Apex Replay v0.8.0");
     expect(content()).toContain(path);
     expect(content()).not.toMatch(/暂无对局|自动引导/);
     if (command === "list_matches")
@@ -189,6 +195,14 @@ test("focus refresh keeps the mounted reel draft and export task for the same ma
     await Promise.resolve();
   });
   expect(content()).toContain("00:34 – 00:46");
+  expect(content()).toContain("正在导出高光");
+  const reviewCalls = () => vi.mocked(invoke).mock.calls.filter(([name]) => name === "get_match_review");
+  const beforeSave = reviewCalls().length;
+  await act(async () => {
+    announceSave({ payload: { state: "idle", last_saved_match_id: rows[1].game.id, saved_matches_count: 1 } });
+  });
+  expect(reviewCalls().length).toBeGreaterThan(beforeSave);
+  expect(reviewCalls().at(-1)?.[1]).toMatchObject({ matchId: reviewRow.game.id });
   expect(content()).toContain("正在导出高光");
   expect(
     vi

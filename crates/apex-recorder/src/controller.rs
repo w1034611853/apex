@@ -5417,7 +5417,23 @@ fn stale_save_can_retry_without_overwriting_current_match() -> Result<()> {
     assert!(c.status_snapshot().save_failures.contains_key(&path));
     assert_eq!(c.status_snapshot().output, Some(current));
     fs::create_dir(dir.path().join("missing"))?;
+    let sidecar = path.with_extension("bookmarks.json");
+    fs::write(&sidecar, br#"[[1200,"mark"],[2400,"mark"]]"#)?;
+    c.begin_shutdown()?;
+    assert!(c.wait_shutdown(Duration::ZERO).is_err());
     c.retry_save(path)?;
+    fs::remove_file(sidecar)?;
+    let review = apex_store::Store::open(&cfg.db_path)?
+        .review("apex-10000")?
+        .unwrap();
+    let marks: Vec<_> = review
+        .combat_events
+        .iter()
+        .filter(|e| e.kind == "bookmark")
+        .collect();
+    assert_eq!(marks.len(), 2);
+    assert!(marks.iter().all(|e| !e.counted));
+    assert_ne!(marks[0].id, marks[1].id);
     assert!(c.status_snapshot().save_failures.is_empty());
     assert!(
         apex_store::Store::open(&cfg.db_path)?

@@ -16,6 +16,7 @@ export type SquadMember = {
   survival_time_s: number | null;
 };
 export type Row = {
+  squad_members?: SquadMember[];
   game: Omit<Demo["game"], "video_path" | "ended_at"> & {
     video_path: string | null;
     ended_at: number | null;
@@ -157,7 +158,7 @@ export function position(
 export const seek = (ms: number) => Math.max(0, ms - 5000);
 export function gameMode(row: Row): GameMode {
   const mode = row.game.mode.replace(/\s/g, "").toLowerCase();
-  if (["ranked", "排位赛", "排位賽"].some((label) => mode.includes(label)))
+  if (mode === "排位" || ["ranked", "排位赛", "排位賽"].some((label) => mode.includes(label)))
     return "ranked";
   if (row.game.rp_source === "verified_ranked_page") return "ranked";
   if (

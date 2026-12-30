@@ -184,3 +184,11 @@ test("mode filters group casual modes and exclude their RP from totals", () => {
   expect(filterRowsByMode(rows, "mixtape")).toEqual([control, wildcard]);
   expect(aggregate(rows).rp).toBe(ranked.stats!.rp_delta);
 });
+
+test("排位 summary remains ranked without a verified RP delta", () => {
+  const row = structuredClone(sample[0]) as Row;
+  row.game.mode = "排位";
+  row.game.rp_source = "ranked_top_unverified";
+  row.stats = null;
+  expect(gameMode(row)).toBe("ranked");
+});

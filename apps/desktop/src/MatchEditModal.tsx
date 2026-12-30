@@ -14,6 +14,7 @@ import {
   message,
 } from "antd";
 import {
+  gameModeLabel,
   deleteMatch,
   getMatchSnapshot,
   MatchDetails,
@@ -186,6 +187,15 @@ export default function MatchEditModal({
       }
       destroyOnClose
     >
+      <Typography.Paragraph>
+        {gameModeLabel(match)} · {match.game.needs_review ? "待核对" : "已记录"}
+      </Typography.Paragraph>
+      {match.squad_members?.map((member, slot) => (
+        <Typography.Paragraph key={slot}>
+          {member.is_local ? "本人" : "队友"} · {member.player_name || "未识别"} · {member.legend || "未知传奇"}
+          {" · "}{member.kills ?? "—"} 杀 / {member.assists ?? "—"} 助 / {member.knocks ?? "—"} 击倒 / {member.damage ?? "—"} 伤害 / {member.survival_time_s ?? "—"} 秒
+        </Typography.Paragraph>
+      ))}
       {match.game.review_note && (
         <Alert
           type="warning"
@@ -197,7 +207,7 @@ export default function MatchEditModal({
       <Alert
         type="info"
         showIcon
-        message={`RP 来源：${match.game.rp_source || "unknown"}`}
+        message={`RP 来源：${match.game.rp_source === "ranked_top_unverified" ? "排位页顶部读数（未核实）" : match.game.rp_source || "未知"}`}
         description="保存后，本次编辑字段会由人工锁定，晚到识别与大厅回填不会覆盖。"
         style={{ marginBottom: 16 }}
       />

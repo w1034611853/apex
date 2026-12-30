@@ -426,6 +426,47 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_waits_for_clip_and_reel_owners_and_rejects_late_exports() {
+        use apex_recorder::RecorderController;
+        use std::time::Duration;
+        for key in [
+            export_key("single"),
+            ExportKey::Reel {
+                source: "source.mp4".into(),
+                clips: vec![],
+            },
+        ] {
+            let controller = RecorderController::default();
+            let coordinator = ExportCoordinator::default();
+            let reserve = || {
+                controller
+                    .reserve_output("pending.mp4".into())
+                    .map_err(|e| e.to_string())
+            };
+            coordinator
+                .run_guarded(key.clone(), reserve, || {
+                    controller.begin_shutdown().unwrap();
+                    assert!(
+                        controller
+                            .wait_shutdown(Duration::ZERO)
+                            .unwrap_err()
+                            .to_string()
+                            .contains("pending.mp4")
+                    );
+                    Ok(export_value("pending"))
+                })
+                .unwrap();
+            controller.begin_shutdown().unwrap();
+            controller.wait_shutdown(Duration::ZERO).unwrap();
+            assert!(
+                coordinator
+                    .run_guarded(key, reserve, || panic!("late export"))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn identical_exports_share_one_running_task() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;

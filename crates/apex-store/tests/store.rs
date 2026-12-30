@@ -281,6 +281,18 @@ fn filters_and_counts() -> rusqlite::Result<()> {
 fn lightweight_list_summaries_agree_with_full_match_details() -> rusqlite::Result<()> {
     let mut db = Store::open(":memory:")?;
     let mut review = sample("summary", "Olympus");
+    review.game.mode = "排位".into();
+    review.game.rp_source = "ranked_top_unverified".into();
+    review.game.needs_review = true;
+    review.game.review_note = Some("排位分待核对".into());
+    review.squad_members = (0..3)
+        .map(|slot| apex_store::SquadMember {
+            player_name: format!("player-{slot}"),
+            is_local: slot == 1,
+            damage: Some(100 + slot),
+            ..Default::default()
+        })
+        .collect();
     review.combat_events.push(CombatEvent {
         id: "uncounted-death".into(),
         timestamp_ms: 30,
@@ -292,6 +304,11 @@ fn lightweight_list_summaries_agree_with_full_match_details() -> rusqlite::Resul
     let rows = db.list_summaries_for_account(Filter::default(), None)?;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].deaths, 1);
+    assert_eq!(rows[0].squad_members, review.squad_members);
+    assert_eq!(rows[0].game.mode, "ranked");
+    assert_eq!(rows[0].game.rp_source, "ranked_top_unverified");
+    assert!(rows[0].game.needs_review);
+    assert_eq!(rows[0].game.review_note, review.game.review_note);
     let detail = db.review("summary")?.unwrap();
     assert_eq!(rows[0].game, detail.game);
     assert_eq!(rows[0].stats, detail.stats);

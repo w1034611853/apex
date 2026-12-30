@@ -49,7 +49,10 @@ fn canonical_mode(raw: &str, ranked_evidence: bool) -> &'static str {
     }
     let lower = raw.to_ascii_lowercase();
     let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.contains("ranked") || compact.contains("排位赛") || compact.contains("排位賽")
+    if compact == "排位"
+        || compact.contains("ranked")
+        || compact.contains("排位赛")
+        || compact.contains("排位賽")
     {
         "ranked"
     } else if [
@@ -513,6 +516,7 @@ pub struct Review {
 }
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MatchListRow {
+    pub squad_members: Vec<SquadMember>,
     pub game: Match,
     pub stats: Option<Stats>,
     pub deaths: usize,
@@ -1848,7 +1852,13 @@ impl Store {
             "{base}, s.match_id, s.placement, s.kills, s.assists, s.participations,
                 s.damage, s.survival_secs, s.rp_delta, s.rank_tier, s.rank_points, s.knocks,
                 (SELECT COUNT(*) FROM combat_events e WHERE e.match_id=matches.id
-                    AND e.counted=1 AND e.kind='death')
+                    AND e.counted=1 AND e.kind='death'),
+                (SELECT json_group_array(json_object(
+                    'player_name',player_name,'legend',legend,
+                    'is_local',json(CASE WHEN is_local THEN 'true' ELSE 'false' END),
+                    'kills',kills,'assists',assists,'knocks',knocks,'damage',damage,
+                    'survival_time_s',survival_time_s) ORDER BY slot)
+                 FROM match_squad_members WHERE match_id=matches.id)
              FROM matches LEFT JOIN match_stats s ON s.match_id=matches.id
              WHERE (?1 IS NULL OR matches.map_name=?1)
                 AND (?2 IS NULL OR matches.legend=?2) AND (?3 IS NULL OR matches.mode=?3)
@@ -1888,7 +1898,16 @@ impl Store {
                             })
                         })
                         .transpose()?;
+                    let squad_members =
+                        serde_json::from_str(&row.get::<_, String>(34)?).map_err(|e| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                34,
+                                rusqlite::types::Type::Text,
+                                Box::new(e),
+                            )
+                        })?;
                     Ok(MatchListRow {
+                        squad_members,
                         game,
                         stats,
                         deaths: row.get::<_, i64>(33)? as usize,

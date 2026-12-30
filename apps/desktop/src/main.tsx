@@ -319,7 +319,9 @@ export function Overview({
               title: "模式",
               width: 110,
               render: (_, r) => (
-                <Tag color={gameModeColor(r)}>{gameModeLabel(r)}</Tag>
+                <Tooltip title={r.game.rp_source === "ranked_top_unverified" ? "排位页顶部读数（未核实）" : undefined}>
+                  <Tag color={gameModeColor(r)}>{gameModeLabel(r)}</Tag>
+                </Tooltip>
               ),
             },
             ...(["map_name", "legend"] as const).map((key, i) => ({
@@ -2094,6 +2096,8 @@ export function App() {
         }
       } else {
         choose((current) => {
+          // Background saves must not replace a review with an open editor or export.
+          if (page === "1" && data.some((row) => row.game.id === current)) return current;
           if (ready && data.some((row) => row.game.id === ready)) return ready;
           return data.some((row) => row.game.id === current)
             ? current
