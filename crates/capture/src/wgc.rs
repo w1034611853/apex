@@ -171,6 +171,7 @@ pub struct WgcCapture {
     /// `CoUninitialize` there would unbalance that thread's apartment instead.
     apartment: Option<ApartmentOwner>,
     /// A change of geometry the caller has not been told about yet (see [`CaptureBackend::take_size_change`]).
+    device_changed: bool,
     pending_size: Option<(u32, u32)>,
     /// How long it has been since a frame arrived.
     stall: StallWatch,
@@ -534,6 +535,7 @@ impl WgcCapture {
             started: false,
             com_owned: false,
             apartment: None,
+            device_changed: false,
             pending_size: None,
             stall: StallWatch::new(Instant::now()),
             recovery: None,
@@ -698,7 +700,7 @@ impl WgcCapture {
                 match self.build_session() {
                     Ok(()) => {
                         tracing::info!(attempt, "the graphics device is back; capture resumed");
-                        self.pending_size = Some(self.size);
+                        self.device_changed = true;
                         self.recovery = None;
                     }
                     Err(e) => tracing::debug!(attempt, "rebuilding the capture failed: {e:#}"),
@@ -775,6 +777,11 @@ impl WgcCapture {
     }
 }
 
+impl WgcCapture {
+    pub fn take_device_change(&mut self) -> bool {
+        std::mem::take(&mut self.device_changed)
+    }
+}
 impl CaptureBackend for WgcCapture {
     fn start(&mut self) -> Result<()> {
         if self.started {

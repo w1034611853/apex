@@ -345,6 +345,8 @@ impl LobbyRpTracker {
 struct Inner {
     status: RecorderStatus,
     session_account_name: Option<String>,
+    identity_confirmed: bool,
+    identity_vote: Option<(String, String)>,
     account_candidate: Option<String>,
     session_account_quality: u8,
     session_account_pid: Option<u32>,
@@ -477,6 +479,8 @@ impl RecorderController {
         let mut i = self.0.lock().unwrap();
         ensure!(i.status.state == "idle", "recorder busy");
         ensure!((1..=120).contains(&c.fps), "invalid FPS");
+        i.identity_confirmed = false;
+        i.identity_vote = None;
         i.session_account_name = None;
         i.account_candidate = None;
         i.session_account_quality = 0;
@@ -514,6 +518,8 @@ impl RecorderController {
                 i.status.last_error = Some(format!("{e:#}"))
             }
             i.start = None;
+            i.identity_confirmed = false;
+            i.identity_vote = None;
             i.session_account_name = None;
             i.account_candidate = None;
             i.session_account_quality = 0;
@@ -780,6 +786,8 @@ fn record(c: &RecorderConfig, s: &Shared) -> Result<()> {
             i.status.last_error = Some(format!("{e:#}"))
         }
         i.start = None;
+        i.identity_confirmed = false;
+        i.identity_vote = None;
         i.session_account_name = None;
         i.account_candidate = None;
         i.session_account_quality = 0;
@@ -816,6 +824,8 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
                         let mut i = s.lock().unwrap();
                         i.session_account_pid = None;
                         i.detected_pid = None;
+                        i.identity_confirmed = false;
+                        i.identity_vote = None;
                         i.session_account_name = None;
                         i.account_candidate = None;
                         i.session_account_quality = 0;
@@ -891,8 +901,23 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         finished?;
         let duration = start.elapsed().as_millis() as u64;
         let saved = markers(s, &path, duration);
-        persist(sink.completed(), c, s, &path, ts + duration as i64);
-        return capture.and(sink.check_finalize()).and(saved.map(|_| ()));
+        let finalized = sink.check_finalize().and_then(|_| {
+            ensure!(path.is_file(), "missing video file");
+            Ok(())
+        });
+        let state = recording_end(&finalized, capture.is_err());
+        persist_recording(
+            sink.completed(),
+            c,
+            s,
+            &path,
+            ts + duration as i64,
+            0,
+            false,
+            state,
+            None,
+        );
+        return finalized.and(capture).and(saved.map(|_| ()));
     }
     {
         let mut i = s.lock().unwrap();
@@ -948,7 +973,9 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         Ok(())
     });
     let mut tails = TailBatch::default();
-    let mut feed = |t, scene: apex_events::SceneFrame| -> Result<()> {
+    let mut feed = |t, scene: apex_events::SceneFrame, interrupted: bool| -> Result<()> {
+        let defer = save_tx.depth.load(std::sync::atomic::Ordering::SeqCst) >= 2;
+        sink.defer_analysis(defer);
         sink.lobby_scene(scene.kind == "lobby");
         let boundary = matches!(scene.kind, "lobby" | "pre_match" | "in_match_hud");
         if boundary {
@@ -957,16 +984,24 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         }
         if let Some(job) = session.feed_live(t, &scene, None)? {
             s.lock().unwrap().lobby_save_in_progress = true;
-            let finalized = sink.check_finalize();
+            let finalized = sink.check_finalize().and_then(|_| {
+                ensure!(job.path.is_file(), "missing video file");
+                Ok(())
+            });
             let saved_tx = std::sync::mpsc::sync_channel(1).0;
+            let (owner_generation, bookmarks, target_lost) = {
+                let guard = s.lock().unwrap();
+                (
+                    guard.lobby_rp.generation,
+                    guard.status.bookmark_count,
+                    guard.detected_pid != pid,
+                )
+            };
+            tails.owner_generation = Some(owner_generation);
             save_tx.send(SaveJob {
-                marker_count: s
-                    .lock()
-                    .unwrap()
-                    .status
-                    .bookmark_count
-                    .max(job.bookmarks.len()),
-                confirmed_hud: job.confirmed_hud || finalized.is_err(),
+                outcome: recording_end(&finalized, target_lost || interrupted),
+                marker_count: bookmarks.max(job.bookmarks.len()),
+                confirmed_hud: job.confirmed_hud,
                 tails: std::mem::take(&mut tails),
                 engine: sink.completed(),
                 path: job.path,
@@ -978,22 +1013,23 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         if scene.match_context
             && !boundary
             && session.state() == State::TentativeEnd
+            && !defer
+            && tails.readers.iter().filter(|h| !h.is_finished()).count() < 2
             && !sink.ranked_watching()
         {
             let output = tails.open();
-            sink.watch_ranked(
-                t,
-                ranked_reader(
-                    format!("apex-{}", ts + session.start_ms() as i64),
-                    c.db_path.clone(),
-                    s.clone(),
-                    apex_vision::summary_ocr::default_ocr_backend(),
-                    None,
-                    sink.geometry.clone(),
-                    aspect_mode,
-                    Some(output),
-                ),
+            let (frames, reader) = ranked_reader(
+                format!("apex-{}", ts + session.start_ms() as i64),
+                c.db_path.clone(),
+                s.clone(),
+                apex_vision::summary_ocr::default_ocr_backend(),
+                None,
+                sink.geometry.clone(),
+                aspect_mode,
+                Some(output),
             );
+            tails.readers.push(reader);
+            sink.watch_ranked(t, frames);
             set_ranked_watching(s, true);
         }
         sink.post_match(
@@ -1045,7 +1081,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
             }
             pump(&mut live, s)?;
             for (t, scene) in rx.try_iter() {
-                feed(t, scene)?;
+                feed(t, scene, false)?;
             }
             ensure!(!consumer.is_finished(), "scene worker stopped");
         }
@@ -1058,8 +1094,8 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         .and_then(|r| r);
     let mut outcome = result.and(joined);
     for (t, scene) in rx {
-        if let Err(e) = feed(t, scene) {
-            outcome = outcome.and(Err(e));
+        if let Err(e) = feed(t, scene, outcome.is_err() || stopped.is_err()) {
+            outcome = Err(e);
             break;
         }
     }
@@ -1069,16 +1105,27 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
     let finish = (|| -> Result<()> {
         if let Some(job) = session.finish(start.elapsed().as_millis() as u64)? {
             s.lock().unwrap().lobby_save_in_progress = true;
-            let finalized = sink.check_finalize();
+            let finalized = sink.check_finalize().and_then(|_| {
+                ensure!(job.path.is_file(), "missing video file");
+                Ok(())
+            });
             let saved_tx = std::sync::mpsc::sync_channel(1).0;
+            let (owner_generation, bookmarks, target_lost) = {
+                let guard = s.lock().unwrap();
+                (
+                    guard.lobby_rp.generation,
+                    guard.status.bookmark_count,
+                    guard.detected_pid != pid,
+                )
+            };
+            tails.owner_generation = Some(owner_generation);
             save_tx.send(SaveJob {
-                marker_count: s
-                    .lock()
-                    .unwrap()
-                    .status
-                    .bookmark_count
-                    .max(job.bookmarks.len()),
-                confirmed_hud: job.confirmed_hud || finalized.is_err(),
+                outcome: recording_end(
+                    &finalized,
+                    outcome.is_err() || stopped.is_err() || target_lost,
+                ),
+                marker_count: bookmarks.max(job.bookmarks.len()),
+                confirmed_hud: job.confirmed_hud,
                 tails: std::mem::take(&mut tails),
                 engine: sink.completed(),
                 path: job.path,
@@ -1098,14 +1145,13 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
     while !lobby_join.is_finished() && Instant::now() < until {
         thread::sleep(Duration::from_millis(10));
     }
-    if lobby_join.is_finished() {
-        if lobby_join.join().is_err() {
-            eprintln!("lobby worker panicked");
-        }
-    } else {
-        eprintln!("lobby shutdown timed out");
+    if !lobby_join.is_finished() {
+        eprintln!("lobby shutdown timed out; joining");
     }
-    outcome.and(finish).and(stopped)
+    if lobby_join.join().is_err() {
+        eprintln!("lobby worker panicked");
+    }
+    finish.and(outcome).and(stopped)
 }
 
 #[cfg(any(windows, test))]
@@ -1214,7 +1260,7 @@ fn ranked_worker(
     session: crate::live_analyzer::SessionGeometry,
     aspect_mode: apex_vision::geometry::AspectMode,
 ) -> std::sync::mpsc::SyncSender<(i64, crate::live_analyzer::ReadFrame)> {
-    ranked_reader(id, db, shared, ocr, saved, session, aspect_mode, None)
+    ranked_reader(id, db, shared, ocr, saved, session, aspect_mode, None).0
 }
 #[cfg(any(windows, test))]
 type TailResult = (String, u64, apex_vision::summary_ocr::SummaryStats);
@@ -1228,7 +1274,10 @@ fn ranked_reader(
     session: crate::live_analyzer::SessionGeometry,
     aspect_mode: apex_vision::geometry::AspectMode,
     output: Option<(u64, std::sync::mpsc::Sender<TailResult>)>,
-) -> std::sync::mpsc::SyncSender<(i64, crate::live_analyzer::ReadFrame)> {
+) -> (
+    std::sync::mpsc::SyncSender<(i64, crate::live_analyzer::ReadFrame)>,
+    thread::JoinHandle<()>,
+) {
     let (tx, rx) = std::sync::mpsc::sync_channel::<(i64, crate::live_analyzer::ReadFrame)>(2);
     let (placement, kills, assists) = {
         let guard = shared.lock().unwrap();
@@ -1238,7 +1287,7 @@ fn ranked_reader(
             Some(guard.status.live_assists),
         )
     };
-    thread::spawn(move || {
+    let join = thread::spawn(move || {
         #[cfg(windows)]
         let _runtime = apex_pipeline::decode::Runtime::start().ok();
         let (ocr_tx, ocr_rx) = std::sync::mpsc::sync_channel(2);
@@ -1303,7 +1352,7 @@ fn ranked_reader(
             guard.status.refresh_overlay_prompts();
         }
     });
-    tx
+    (tx, join)
 }
 
 #[cfg(any(windows, test))]
@@ -1346,7 +1395,7 @@ fn lobby_worker(
             let frame_generation = shared.lock().unwrap().lobby_rp.generation;
             let Ok(img) = read() else { continue };
             let reading = apex_vision::lobby::read_lobby_rank_panel(&img, &ocr);
-            let (mut next, backfill, image, rank, account) = {
+            let (mut next, backfill, image, rank, account, pending) = {
                 let mut guard = shared.lock().unwrap();
                 guard.lobby_rp.expire_image();
                 if guard.session_account_pid != pid {
@@ -1388,10 +1437,29 @@ fn lobby_worker(
                 let image = next.image.take();
                 let backfill = next.observe(rank.clone());
                 next.owner = (!account.is_empty()).then_some(account.clone());
-                (next, backfill, image, rank, account)
+                (
+                    next,
+                    backfill,
+                    image,
+                    rank,
+                    account,
+                    guard.lobby_rp.pending_match.clone(),
+                )
             };
             let result = apex_store::Store::open(&db).and_then(|mut store| {
-                let changed = if let Some(backfill) = &backfill {
+                let conflict = if let Some(id) = &pending {
+                    store.protected_balance_conflict(id, &rank.rank_tier, rank.rank_points)?
+                } else {
+                    false
+                };
+                if conflict {
+                    next.quarantined = true;
+                    next.last = None;
+                    next.history_at = None;
+                }
+                let changed = if conflict {
+                    true
+                } else if let Some(backfill) = &backfill {
                     store.apply_lobby_differential(
                         &backfill.match_id,
                         &backfill.rank.rank_tier,
@@ -1495,6 +1563,8 @@ fn bind_session_pid(s: &Shared, pid: u32) {
     let mut guard = s.lock().unwrap();
     if guard.session_account_pid != Some(pid) {
         guard.session_start_ms = Some(epoch());
+        guard.identity_confirmed = false;
+        guard.identity_vote = None;
         guard.session_account_name = None;
         guard.account_candidate = None;
         guard.session_account_quality = 0;
@@ -1510,6 +1580,8 @@ fn bind_session_pid(s: &Shared, pid: u32) {
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct TailBatch {
+    owner_generation: Option<u64>,
+    readers: Vec<thread::JoinHandle<()>>,
     generation: u64,
     channel: Option<(
         std::sync::mpsc::Sender<TailResult>,
@@ -1534,12 +1606,16 @@ impl TailBatch {
         };
         drop(tx);
         let deadline = Instant::now() + Duration::from_secs(6);
+        let joined = crate::live_analyzer::finish_workers(self.readers, deadline);
         let mut best = None;
+        let mut completed = std::collections::HashSet::new();
         loop {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok((key, g, stats))
                     if key == id
+                        && g > 0
                         && g <= self.generation
+                        && completed.insert(g)
                         && (stats.rp_delta.is_some()
                             || stats.rank_points.is_some()
                             || stats.rank_tier.is_some()) =>
@@ -1551,7 +1627,10 @@ impl TailBatch {
                 }
                 Ok(_) => (),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return (best.map(|(_, s)| s), false);
+                    return (
+                        best.map(|(_, s)| s),
+                        !joined || completed.len() as u64 != self.generation,
+                    );
                 }
                 Err(_) => {
                     eprintln!("ranked drain timeout {id}");
@@ -1562,7 +1641,42 @@ impl TailBatch {
     }
 }
 #[cfg(any(windows, test))]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum RecordingEnd {
+    #[default]
+    Normal,
+    Interrupted,
+    NoSamples,
+    FinalizeFailed,
+    Pending,
+}
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+pub(crate) struct NoSamples;
+#[cfg(any(windows, test))]
+impl std::fmt::Display for NoSamples {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no video samples")
+    }
+}
+#[cfg(any(windows, test))]
+impl std::error::Error for NoSamples {}
+#[cfg(any(windows, test))]
+fn recording_end(finalized: &Result<()>, interrupted: bool) -> RecordingEnd {
+    match finalized {
+        Err(e) if e.is::<NoSamples>() => RecordingEnd::NoSamples,
+        Err(_) => RecordingEnd::FinalizeFailed,
+        Ok(_) if interrupted => RecordingEnd::Interrupted,
+        _ => RecordingEnd::Normal,
+    }
+}
+#[cfg(any(windows, test))]
+pub(crate) fn requires_new_writer(_resize: Option<(u32, u32)>, device_changed: bool) -> bool {
+    device_changed
+}
+#[cfg(any(windows, test))]
 struct SaveJob {
+    outcome: RecordingEnd,
     tails: TailBatch,
     marker_count: usize,
     confirmed_hud: bool,
@@ -1573,55 +1687,57 @@ struct SaveJob {
 }
 
 #[cfg(any(windows, test))]
-type DrainTask = (
-    Instant,
-    Vec<thread::JoinHandle<()>>,
-    std::sync::mpsc::SyncSender<bool>,
-);
-#[cfg(any(windows, test))]
 struct SaveQueue {
-    // The FIFO carries only sealed data and completion receipts. Limit live
-    // drain tasks independently so SQLite cannot retain a chain of workers.
-    tx: std::sync::mpsc::Sender<(Instant, SaveJob, std::sync::mpsc::Receiver<bool>)>,
-    drains: std::sync::mpsc::SyncSender<DrainTask>,
+    tx: std::sync::mpsc::SyncSender<(Instant, SaveJob)>,
+    depth: Arc<std::sync::atomic::AtomicUsize>,
 }
 #[cfg(any(windows, test))]
 impl SaveQueue {
     fn send(&self, mut job: SaveJob) -> Result<()> {
-        let now = Instant::now();
-        let (done, receipt) = std::sync::mpsc::sync_channel(1);
         if let Some(engine) = job.engine.as_mut() {
-            engine.seal();
-            let workers = engine.take_workers();
-            if self.drains.try_send((now, workers, done)).is_err() {
-                eprintln!("analyzer drain queue full, retaining current evidence");
-                engine.compact();
+            if engine.deferred() && job.outcome == RecordingEnd::Normal {
+                job.outcome = RecordingEnd::Pending;
             }
+            engine.seal();
+        }
+        let depth = self.depth.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        // The sole producer leaves the pump on overload. Reserve space for
+        // the rollover and EOF while the save worker retains every handle.
+        if depth > 10 && job.outcome == RecordingEnd::Normal {
+            job.outcome = RecordingEnd::Pending;
         }
         self.tx
-            .send((now, job, receipt))
-            .map_err(|_| anyhow::anyhow!("save worker stopped"))
+            .send((Instant::now(), job))
+            .map_err(|_| anyhow::anyhow!("save worker stopped"))?;
+        ensure!(
+            depth <= 10,
+            "save queue saturated; recordings retained for review"
+        );
+        Ok(())
     }
 }
 #[cfg(any(windows, test))]
 fn start_save_worker(c: &RecorderConfig, s: &Shared) -> (SaveQueue, thread::JoinHandle<()>) {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let (drains, tasks) = std::sync::mpsc::sync_channel::<DrainTask>(2);
-    let queue = SaveQueue { tx, drains };
+    let (tx, rx) = std::sync::mpsc::sync_channel(14);
+    let depth = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let queue = SaveQueue {
+        tx,
+        depth: depth.clone(),
+    };
     let c = c.clone();
     let s = s.clone();
-    let reaper = thread::spawn(move || {
-        for (queued, workers, done) in tasks {
-            let complete =
-                crate::live_analyzer::finish_workers(workers, queued + Duration::from_secs(12));
-            let _ = done.send(complete);
-        }
-    });
     let worker = thread::spawn(move || {
-        for (queued, mut job, receipt) in rx {
+        for (queued, mut job) in rx {
             if queued.elapsed() > Duration::from_secs(5) {
-                eprintln!("save queued {:?}", queued.elapsed());
+                eprintln!("save backlog {:?}", queued.elapsed());
             }
+            let complete = job.engine.as_mut().is_some_and(|engine| {
+                crate::live_analyzer::finish_workers(
+                    engine.take_workers(),
+                    queued + Duration::from_secs(12),
+                )
+            });
+            let owner_generation = job.tails.owner_generation;
             let (tail, uncertain) = job.tails.finish(
                 job.path
                     .file_stem()
@@ -1631,23 +1747,36 @@ fn start_save_worker(c: &RecorderConfig, s: &Shared) -> (SaveQueue, thread::Join
             if let Some(engine) = job.engine.as_mut() {
                 engine.tail_result = tail;
             }
-            let complete = receipt
-                .recv_timeout(Duration::from_secs(13).saturating_sub(queued.elapsed()))
-                .unwrap_or(false);
-            let saved = persist_evidence(
-                job.engine,
-                &c,
-                &s,
-                &job.path,
-                job.end,
-                job.marker_count,
-                job.confirmed_hud || uncertain || !complete,
-            )
-            .is_some();
+            if (!complete || uncertain) && job.outcome == RecordingEnd::Normal {
+                job.outcome = RecordingEnd::Pending;
+            }
+            let saved = if job.outcome == RecordingEnd::NoSamples || !job.path.is_file() {
+                let mut guard = s.lock().unwrap();
+                if owner_generation.is_none_or(|g| g == guard.lobby_rp.generation) {
+                    guard.status.last_live_error =
+                        Some(format!("无视频样本或文件: {}", job.path.display()));
+                    guard.lobby_save_in_progress = false;
+                    guard.lobby_rp.invalidate();
+                    guard.session_start_ms = Some(job.end);
+                }
+                false
+            } else {
+                persist_recording(
+                    job.engine,
+                    &c,
+                    &s,
+                    &job.path,
+                    job.end,
+                    job.marker_count,
+                    job.confirmed_hud,
+                    job.outcome,
+                    owner_generation,
+                )
+                .is_some()
+                    && job.outcome == RecordingEnd::Normal
+            };
+            depth.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             let _ = job.saved.send(saved);
-        }
-        if reaper.join().is_err() {
-            eprintln!("analyzer reaper panicked");
         }
     });
     (queue, worker)
@@ -1667,7 +1796,7 @@ fn remove_discarded_recording(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn persist(
     engine: Option<crate::live_analyzer::LiveMatchAnalyzer>,
     c: &RecorderConfig,
@@ -1677,7 +1806,7 @@ fn persist(
 ) -> Option<String> {
     persist_evidence(engine, c, s, path, end, 0, false)
 }
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn persist_evidence(
     engine: Option<crate::live_analyzer::LiveMatchAnalyzer>,
     c: &RecorderConfig,
@@ -1686,6 +1815,30 @@ fn persist_evidence(
     end: i64,
     marker_count: usize,
     confirmed_hud: bool,
+) -> Option<String> {
+    persist_recording(
+        engine,
+        c,
+        s,
+        path,
+        end,
+        marker_count,
+        confirmed_hud,
+        RecordingEnd::Normal,
+        None,
+    )
+}
+#[cfg(any(windows, test))]
+fn persist_recording(
+    engine: Option<crate::live_analyzer::LiveMatchAnalyzer>,
+    c: &RecorderConfig,
+    s: &Shared,
+    path: &std::path::Path,
+    end: i64,
+    marker_count: usize,
+    confirmed_hud: bool,
+    outcome: RecordingEnd,
+    owner_generation: Option<u64>,
 ) -> Option<String> {
     let (session_account_name, session_account_quality, session_match_ids) = {
         let guard = s.lock().unwrap();
@@ -1696,13 +1849,45 @@ fn persist_evidence(
         )
     };
 
+    let mut confirmed = false;
+    let mut stale = false;
+    let mut generation = 0;
     let result = engine
         .context("实时分析器不可用")
         .and_then(|engine| engine.finalize_with_snapshot(path, end, None))
         .and_then(|mut snapshot| {
+            ensure!(outcome != RecordingEnd::NoSamples, "no video samples");
+
+            if outcome != RecordingEnd::Normal {
+                snapshot.review.game.status = match outcome {
+                    RecordingEnd::Interrupted => "interrupted",
+                    RecordingEnd::FinalizeFailed => "finalize_failed",
+                    _ => "pending_analysis",
+                }
+                .into();
+                snapshot.review.game.needs_review = true;
+                snapshot.review.game.review_note = Some("录制或分析未完整结束，请核对录像".into());
+            }
             let mut guard = s.lock().unwrap();
             let name = &mut snapshot.review.game.account_name;
-            if let Some(old) = &session_account_name {
+            stale = owner_generation.is_some_and(|g| g != guard.lobby_rp.generation)
+                || guard.status.output.as_deref().is_some_and(|p| p != path)
+                || guard
+                    .lobby_rp
+                    .active
+                    .as_deref()
+                    .is_some_and(|id| Some(id) != path.file_stem().and_then(|s| s.to_str()));
+            if outcome == RecordingEnd::Normal && !stale && !name.is_empty() {
+                confirmed = guard
+                    .identity_vote
+                    .as_ref()
+                    .is_some_and(|(v, id)| v == name && id != &snapshot.review.game.id);
+                guard.identity_vote = Some((name.clone(), snapshot.review.game.id.clone()));
+            }
+            if outcome == RecordingEnd::Normal
+                && !stale
+                && let Some(old) = &session_account_name
+            {
                 if name.is_empty() {
                     if guard.account_candidate.is_none() {
                         name.clone_from(old);
@@ -1719,17 +1904,23 @@ fn persist_evidence(
                         guard.account_candidate = None;
                     } else {
                         guard.account_candidate = Some(name.clone());
-                        name.clone_from(old);
+                        if guard.identity_confirmed {
+                            name.clone_from(old);
+                        } else {
+                            name.clear();
+                        }
                         snapshot.account_quality = session_account_quality;
                     }
                 }
             }
-            let conflict = guard.account_candidate.is_some();
+            generation = guard.lobby_rp.generation;
+            let conflict = stale || guard.account_candidate.is_some();
             if !conflict {
                 snapshot.review.game.session_start_ms = guard.session_start_ms;
             }
             drop(guard);
-            if marker_count == 0
+            if outcome == RecordingEnd::Normal
+                && marker_count == 0
                 && !confirmed_hud
                 && crate::live_analyzer::should_discard_short_empty_recording(
                     c.mode == RecordingMode::PerMatch,
@@ -1747,7 +1938,7 @@ fn persist_evidence(
                 &c.db_path,
             )?;
             if !conflict
-                && snapshot.account_quality > session_account_quality
+                && confirmed
                 && !snapshot.review.game.account_name.is_empty()
                 && !session_match_ids.is_empty()
             {
@@ -1766,7 +1957,18 @@ fn persist_evidence(
             let account_quality = snapshot.account_quality;
             let review = snapshot.review;
             let account_name = review.game.account_name.clone();
-            if !account_name.is_empty() {
+            if outcome != RecordingEnd::Normal {
+                if !stale && guard.lobby_rp.generation == generation {
+                    guard.lobby_save_in_progress = false;
+                    guard.lobby_rp.invalidate();
+                    guard.session_start_ms = Some(end);
+                    status.last_live_error = Some(format!("录像待核对: {}", review.game.status));
+                    status.analysis = "录像待核对".into();
+                }
+                return None;
+            }
+            if !stale && guard.lobby_rp.generation == generation && !account_name.is_empty() {
+                guard.identity_confirmed |= confirmed;
                 guard.session_account_name = Some(account_name.clone());
                 guard.session_account_quality = account_quality;
             }
@@ -1775,10 +1977,12 @@ fn persist_evidence(
             status.last_saved_match_id = Some(review.game.id.clone());
             status.last_saved_account_name = Some(account_name.clone());
             // The sink path is the recording generation, independent of the DB id.
-            if status
-                .output
-                .as_deref()
-                .is_some_and(|current| current != path)
+            if stale
+                || guard.lobby_rp.generation != generation
+                || status
+                    .output
+                    .as_deref()
+                    .is_some_and(|current| current != path)
             {
                 return Some(review.game.id);
             }
@@ -2215,8 +2419,10 @@ fn three_consecutive_matches_requeue_inherit_account_and_save_immediately() -> R
                 engine: crate::live_analyzer::LiveMatchAnalyzer|
      -> Result<std::sync::mpsc::Receiver<bool>> {
         let (saved_tx, saved_rx) = std::sync::mpsc::sync_channel(1);
+        fs::write(&job.path, b"fixture")?;
         save_tx
             .send(SaveJob {
+                outcome: RecordingEnd::Normal,
                 tails: Default::default(),
                 marker_count: job.bookmarks.len(),
                 confirmed_hud: job.confirmed_hud,
@@ -2406,7 +2612,9 @@ fn summary_account_conflict_preserves_nonempty_pid_matches() -> Result<()> {
         75_000,
     );
     let mut store = apex_store::Store::open(&config.db_path)?;
-    for id in ["apex-10000", "apex-20000", "apex-30000"] {
+    assert_eq!(store.review("apex-10000")?.unwrap().game.account_name, "");
+    assert_eq!(store.review("apex-30000")?.unwrap().game.account_name, "");
+    for id in ["apex-20000"] {
         assert_eq!(store.review(id)?.unwrap().game.account_name, "MisakaMoto86");
     }
 
@@ -3628,6 +3836,7 @@ fn marked_twelve_second_auto_recording_survives() -> Result<()> {
     let (tx, worker) = start_save_worker(&config, &shared);
     let (saved, rx) = std::sync::mpsc::sync_channel(1);
     tx.send(SaveJob {
+        outcome: RecordingEnd::Normal,
         tails: Default::default(),
         engine: Some(crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(10000)),
         path: path.clone(),
@@ -3786,8 +3995,10 @@ fn ten_matches_with_clock_jitter_missed_settlements_and_identity_conflict() -> R
             .unwrap();
         }
         let (saved, rx) = std::sync::mpsc::sync_channel(1);
+        fs::write(&j.path, b"fixture")?;
         queue
             .send(SaveJob {
+                outcome: RecordingEnd::Normal,
                 tails,
                 engine: Some(e),
                 path: j.path,
@@ -3836,6 +4047,7 @@ fn delayed_tail_keeps_unmarked_short_recording_and_ignores_wrong_generation() ->
     let (last, late) = tails.open();
     let (saved, rx) = std::sync::mpsc::sync_channel(1);
     queue.send(SaveJob {
+        outcome: RecordingEnd::Normal,
         tails,
         marker_count: 0,
         confirmed_hud: false,
@@ -3971,7 +4183,9 @@ fn jittered_eof_saves_at_both_long_session_checkpoints() -> Result<()> {
             let job = session.finish(minutes * 60000 - 1)?.unwrap();
             assert_eq!(job.ended_at, start + (minutes * 60000) as i64);
             let (saved, rx) = std::sync::mpsc::sync_channel(1);
+            fs::write(&job.path, b"fixture")?;
             queue.send(SaveJob {
+                outcome: RecordingEnd::Normal,
                 tails: Default::default(),
                 marker_count: 0,
                 confirmed_hud: job.confirmed_hud,
@@ -4025,7 +4239,9 @@ fn blocked_first_tail_does_not_hold_following_analyzers_open() -> Result<()> {
         }
         let (saved, rx) = std::sync::mpsc::sync_channel(1);
         receipts.push(rx);
+        fs::write(dir.path().join(format!("apex-{start}.mp4")), b"fixture")?;
         queue.send(SaveJob {
+            outcome: RecordingEnd::Normal,
             tails: Default::default(),
             marker_count: 0,
             confirmed_hud: true,
@@ -4047,6 +4263,453 @@ fn blocked_first_tail_does_not_hold_following_analyzers_open() -> Result<()> {
             .list(Default::default())?
             .len(),
         10
+    );
+    Ok(())
+}
+
+#[test]
+fn final_audit_identity() -> Result<()> {
+    use crate::live_analyzer::LiveMatchAnalyzer as E;
+    let dir = tempfile::tempdir()?;
+    let cfg = RecorderConfig {
+        db_path: dir.path().join("a.db"),
+        mode: RecordingMode::PerMatch,
+        ..Default::default()
+    };
+    let s = Shared::default();
+    bind_session_pid(&s, 7);
+    for i in 0..8 {
+        let t = i * 100000 + 10;
+        let e = match i {
+            0..=4 => E::spawn_empty(t),
+            5 => E::spawn_summary_named(t, "WrongName"),
+            _ => E::spawn_summary_named(t, "CorrectName"),
+        };
+        let p = dir.path().join(format!("apex-{t}.mp4"));
+        begin(&s, p.clone(), Instant::now());
+        markers(&s, &p, 60000)?;
+        persist_evidence(Some(e), &cfg, &s, &p, t + 60000, 0, true).unwrap();
+    }
+    let mut store = apex_store::Store::open(&cfg.db_path)?;
+    let names = (0..8)
+        .map(|i| {
+            store
+                .review(&format!("apex-{}", i * 100000 + 10))
+                .unwrap()
+                .unwrap()
+                .game
+                .account_name
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(names[5], "WrongName");
+    assert!(names[..5].iter().all(|n| n == "CorrectName"));
+    assert!(names[6..].iter().all(|n| n == "CorrectName"));
+    Ok(())
+}
+#[test]
+fn final_audit_select() -> Result<()> {
+    use apex_events::SceneFrame;
+    let mut session = Session::live(FileSink(["one.mp4".into(), "two.mp4".into()].into()), 100)?;
+    for i in 0..=4 {
+        let scene = if i == 2 {
+            SceneFrame::new("in_match_hud")
+        } else {
+            SceneFrame::legend_select()
+        };
+        assert!(session.feed_live(i * 1000, &scene, None)?.is_none());
+    }
+    assert_eq!(session.finish(90000)?.unwrap().started_at, 100);
+    Ok(())
+}
+#[test]
+fn final_audit_lobby() -> Result<()> {
+    struct Panel;
+    impl apex_vision::summary_ocr::OcrBackend for Panel {
+        fn read(&self, _: &image::GrayImage) -> std::io::Result<String> {
+            Ok("Platinum I Total RP 11,450".into())
+        }
+    }
+    let temp = tempfile::tempdir()?;
+    let db = temp.path().join("review.db");
+    let shared = Shared::default();
+    bind_session_pid(&shared, 7);
+    let mut store = apex_store::Store::open(&db)?;
+    let sample = |id: &str, start, end, pts, src: &str| apex_store::Review {
+        game: apex_store::Match {
+            id: id.into(),
+            account_name: "A".into(),
+            started_at: start,
+            ended_at: Some(end),
+            mode: "ranked".into(),
+            status: "complete".into(),
+            capture: "live".into(),
+            rp_source: src.into(),
+            session_start_ms: Some(100),
+            ..Default::default()
+        },
+        stats: Some(apex_store::Stats {
+            rp_delta: Some(20),
+            rank_tier: Some("Platinum I".into()),
+            rank_points: pts,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    store.save(&sample(
+        "a",
+        2000,
+        900000,
+        Some(11420),
+        "verified_ranked_page",
+    ))?;
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.status.match_state = "idle".into();
+        guard.lobby_rp.saved("a".into(), "A".into(), 900000, None);
+    }
+    let (tx, j) = lobby_worker(db.clone(), shared.clone(), Panel, 0, Some(7));
+    for t in [900500, 901000] {
+        tx.send((t, Box::new(|| Ok(image::RgbImage::new(640, 360)))))
+            .unwrap();
+    }
+    drop(tx);
+    j.join().unwrap();
+    store.save(&sample("b", 910000, 1800000, None, "ranked_breakdown"))?;
+    let prior = store.review("a")?.unwrap();
+    let next = store.review("b")?.unwrap();
+    assert_eq!(prior.stats.unwrap().rank_points, Some(11420));
+    assert!(prior.game.needs_review);
+    assert!(store.latest_lobby_rank("A")?.is_none());
+    assert_eq!(next.stats.unwrap().rank_points, None);
+    Ok(())
+}
+#[test]
+fn final_audit_disconnected_tail() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = RecorderConfig {
+        db_path: dir.path().join("short.db"),
+        mode: RecordingMode::PerMatch,
+        ..Default::default()
+    };
+    let path = dir.path().join("apex-10000.mp4");
+    fs::write(&path, b"fixture")?;
+    let (queue, worker) = start_save_worker(&cfg, &Shared::default());
+    let mut tails = TailBatch::default();
+    drop(tails.open());
+    let (saved, rx) = std::sync::mpsc::sync_channel(1);
+    queue.send(SaveJob {
+        outcome: RecordingEnd::Normal,
+        tails,
+        marker_count: 0,
+        confirmed_hud: false,
+        engine: Some(crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(10000)),
+        path: path.clone(),
+        end: 22000,
+        saved,
+    })?;
+    drop(queue);
+    worker.join().unwrap();
+    assert!(!rx.recv()?);
+    assert!(path.exists());
+    assert_eq!(
+        apex_store::Store::open(&cfg.db_path)?
+            .review("apex-10000")?
+            .unwrap()
+            .game
+            .status,
+        "pending_analysis"
+    );
+    Ok(())
+}
+
+#[test]
+fn final_audit_real_tail() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let cfg = RecorderConfig {
+        db_path: temp.path().join("real-tail.db"),
+        mode: RecordingMode::PerMatch,
+        ..Default::default()
+    };
+    let shared = Shared::default();
+    let path = temp.path().join("apex-10000.mp4");
+    fs::write(&path, b"fixture")?;
+    let mut tails = TailBatch::default();
+    for value in [0, 80] {
+        let (tx, join) = ranked_reader(
+            "apex-10000".into(),
+            cfg.db_path.clone(),
+            shared.clone(),
+            FlashRankedPage {
+                animated: false,
+                started: None,
+                release: None,
+            },
+            None,
+            Default::default(),
+            Default::default(),
+            Some(tails.open()),
+        );
+        tails.readers.push(join);
+        for (t, pixel) in [(0, 0), (50, value), (100, value), (150, 0)] {
+            tx.send((
+                t,
+                Box::new(move || {
+                    Ok(image::RgbImage::from_pixel(
+                        1920,
+                        1080,
+                        image::Rgb([pixel; 3]),
+                    ))
+                }),
+            ))
+            .unwrap();
+        }
+        drop(tx);
+    }
+    let (queue, worker) = start_save_worker(&cfg, &shared);
+    let (saved, rx) = std::sync::mpsc::sync_channel(1);
+    queue.send(SaveJob {
+        outcome: RecordingEnd::Normal,
+        tails,
+        marker_count: 0,
+        confirmed_hud: false,
+        engine: Some(crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(10000)),
+        path: path.clone(),
+        end: 22000,
+        saved,
+    })?;
+    drop(queue);
+    worker.join().unwrap();
+    assert!(rx.recv()? && path.exists());
+    let r = apex_store::Store::open(&cfg.db_path)?
+        .review("apex-10000")?
+        .unwrap();
+    assert_eq!(r.stats.as_ref().unwrap().rank_points, Some(12060));
+    assert_eq!(r.stats.unwrap().rp_delta, Some(-55));
+    Ok(())
+}
+#[test]
+fn final_audit_late_identity() -> Result<()> {
+    use crate::live_analyzer::LiveMatchAnalyzer as E;
+    let temp = tempfile::tempdir()?;
+    let c = RecorderConfig {
+        db_path: temp.path().join("late.db"),
+        mode: RecordingMode::PerMatch,
+        ..Default::default()
+    };
+    let s = Shared::default();
+    bind_session_pid(&s, 1);
+    let p = |n| temp.path().join(format!("apex-{n}.mp4"));
+    let save = |n, name| {
+        persist_evidence(
+            Some(E::spawn_summary_named(n, name)),
+            &c,
+            &s,
+            &p(n),
+            n + 60000,
+            0,
+            true,
+        )
+        .unwrap()
+    };
+    begin(&s, p(10000), Instant::now());
+    markers(&s, &p(10000), 60000)?;
+    save(10000, "RealName");
+    begin(&s, p(80000), Instant::now());
+    markers(&s, &p(80000), 60000)?;
+    begin(&s, p(150000), Instant::now());
+    let generation = s.lock().unwrap().lobby_rp.generation;
+    save(80000, "WrongName");
+    {
+        let g = s.lock().unwrap();
+        assert_eq!(generation, g.lobby_rp.generation);
+        assert!(!g.lobby_rp.quarantined);
+    }
+    markers(&s, &p(150000), 60000)?;
+    save(150000, "RealName");
+    let g = s.lock().unwrap();
+    assert_eq!(g.lobby_rp.pending_match.as_deref(), Some("apex-150000"));
+    assert!(g.account_candidate.is_none() && !g.lobby_rp.quarantined);
+    Ok(())
+}
+#[test]
+fn final_audit_interrupted() -> Result<()> {
+    use apex_events::SceneFrame;
+    let temp = tempfile::tempdir()?;
+    let cfg = RecorderConfig {
+        db_path: temp.path().join("interrupted.db"),
+        mode: RecordingMode::PerMatch,
+        ..Default::default()
+    };
+    let s = Shared::default();
+    let path = temp.path().join("apex-10000.mp4");
+    fs::write(&path, b"fixture")?;
+    let mut session = Session::live(FileSink([path.clone()].into()), 10000)?;
+    for i in 0..12 {
+        let frame = match i {
+            0 | 1 => SceneFrame::legend_select(),
+            10 | 11 => SceneFrame::new("in_match_hud"),
+            _ => SceneFrame::new("other"),
+        };
+        session.feed_live(i * 1000, &frame, None)?;
+    }
+    let job = session.finish(12000)?.unwrap();
+    let (queue, worker) = start_save_worker(&cfg, &s);
+    let (saved, rx) = std::sync::mpsc::sync_channel(1);
+    queue.send(SaveJob {
+        outcome: RecordingEnd::Interrupted,
+        tails: Default::default(),
+        marker_count: 0,
+        confirmed_hud: job.confirmed_hud,
+        engine: Some(crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(10000)),
+        path: path.clone(),
+        end: job.ended_at,
+        saved,
+    })?;
+    drop(queue);
+    worker.join().unwrap();
+    assert!(!rx.recv()?);
+    assert!(path.exists());
+    assert_eq!(
+        apex_store::Store::open(&cfg.db_path)?
+            .review("apex-10000")?
+            .unwrap()
+            .game
+            .status,
+        "interrupted"
+    );
+    Ok(())
+}
+
+#[test]
+fn final_audit_pressure() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let cfg = RecorderConfig {
+        db_path: temp.path().join("pressure.db"),
+        mode: RecordingMode::PerMatch,
+        ..Default::default()
+    };
+    let shared = Shared::default();
+    let (queue, worker) = start_save_worker(&cfg, &shared);
+    let mut release = vec![];
+    let mut receipts = vec![];
+    for i in 0..10 {
+        let t = 100 + i * 100000;
+        let e = crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(t);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (start, started) = std::sync::mpsc::channel();
+        assert!(e.submit_tail(
+            0,
+            Box::new(move || {
+                start.send(()).unwrap();
+                rx.recv().unwrap();
+                Ok(image::GrayImage::new(1, 1))
+            })
+        ));
+        started.recv_timeout(Duration::from_secs(2))?;
+        release.push(tx);
+        let (saved, receipt) = std::sync::mpsc::sync_channel(1);
+        receipts.push(receipt);
+        fs::write(temp.path().join(format!("apex-{t}.mp4")), b"fixture")?;
+        queue.send(SaveJob {
+            outcome: RecordingEnd::Normal,
+            tails: Default::default(),
+            marker_count: 0,
+            confirmed_hud: true,
+            engine: Some(e),
+            path: temp.path().join(format!("apex-{t}.mp4")),
+            end: t + 90000,
+            saved,
+        })?;
+    }
+    for tx in &release[..3] {
+        tx.send(())?;
+    }
+    drop(queue);
+    thread::sleep(Duration::from_millis(100));
+    assert!(!worker.is_finished());
+    let still_blocked = release[3..].iter().filter(|tx| tx.send(()).is_ok()).count();
+    worker.join().unwrap();
+    let saved = receipts.iter().filter(|rx| rx.recv().unwrap()).count();
+
+    assert_eq!(saved, 10);
+    assert_eq!(still_blocked, 7);
+    Ok(())
+}
+#[test]
+fn final_audit_missing_video() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let cfg = RecorderConfig {
+        db_path: temp.path().join("missing.db"),
+        mode: RecordingMode::PerMatch,
+        ..Default::default()
+    };
+    let shared = Shared::default();
+    let (queue, worker) = start_save_worker(&cfg, &shared);
+    let path = temp.path().join("apex-10000.mp4");
+    let (saved, rx) = std::sync::mpsc::sync_channel(1);
+    let finalized: Result<()> = Err(NoSamples.into());
+    queue.send(SaveJob {
+        outcome: recording_end(&finalized, true),
+        tails: Default::default(),
+        marker_count: 0,
+        confirmed_hud: false,
+        engine: Some(crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(10000)),
+        path: path.clone(),
+        end: 12000,
+        saved,
+    })?;
+    drop(queue);
+    worker.join().unwrap();
+    assert!(!rx.recv()?);
+    assert!(
+        apex_store::Store::open(&cfg.db_path)?
+            .review("apex-10000")?
+            .is_none()
+    );
+    assert_eq!(shared.lock().unwrap().status.saved_matches_count, 0);
+    Ok(())
+}
+
+#[test]
+fn manual_resize_keeps_writer() {
+    assert!(!requires_new_writer(Some((1280, 720)), false));
+    assert!(requires_new_writer(None, true));
+}
+
+#[test]
+fn failed_mux_takes_priority_over_interruption_and_keeps_existing_file() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let cfg = RecorderConfig {
+        db_path: temp.path().join("mux.db"),
+        mode: RecordingMode::PerMatch,
+        ..Default::default()
+    };
+    let path = temp.path().join("apex-10000.mp4");
+    fs::write(&path, b"partial")?;
+    let shared = Shared::default();
+    let (queue, worker) = start_save_worker(&cfg, &shared);
+    let (saved, rx) = std::sync::mpsc::sync_channel(1);
+    queue.send(SaveJob {
+        outcome: recording_end(&Err(anyhow::anyhow!("mux failure")), true),
+        tails: Default::default(),
+        marker_count: 0,
+        confirmed_hud: false,
+        engine: Some(crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(10000)),
+        path: path.clone(),
+        end: 12000,
+        saved,
+    })?;
+    drop(queue);
+    worker.join().unwrap();
+    assert!(!rx.recv()? && path.exists());
+    assert_eq!(shared.lock().unwrap().status.saved_matches_count, 0);
+    assert_eq!(
+        apex_store::Store::open(&cfg.db_path)?
+            .review("apex-10000")?
+            .unwrap()
+            .game
+            .status,
+        "finalize_failed"
     );
     Ok(())
 }

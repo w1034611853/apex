@@ -48,6 +48,7 @@ pub struct NativeSink {
     analysis: Rc<RefCell<AnalysisSlot>>,
     lobby: Rc<RefCell<Option<LobbyTail>>>,
     active: Rc<RefCell<Option<(PathBuf, Recording)>>>,
+    defer_analysis: Rc<std::cell::Cell<bool>>,
     finalize_error: Rc<RefCell<Option<anyhow::Error>>>,
 }
 impl NativeSink {
@@ -61,6 +62,9 @@ impl NativeSink {
             analysis.post = post;
             analysis.next = 0;
         }
+    }
+    pub(crate) fn defer_analysis(&self, defer: bool) {
+        self.defer_analysis.set(defer);
     }
     pub(crate) fn check_finalize(&self) -> Result<()> {
         self.finalize_error.borrow_mut().take().map_or(Ok(()), Err)
@@ -129,11 +133,15 @@ impl RecordingSink for NativeSink {
             let mut slot = self.analysis.borrow_mut();
             *slot = AnalysisSlot {
                 completed: slot.completed.take(),
-                active: Some(LiveMatchAnalyzer::new(
-                    self.epoch + t as i64,
-                    self.aspect_mode,
-                    self.geometry.next_generation(),
-                )),
+                active: Some(if self.defer_analysis.get() {
+                    LiveMatchAnalyzer::pending(self.epoch + t as i64)
+                } else {
+                    LiveMatchAnalyzer::new(
+                        self.epoch + t as i64,
+                        self.aspect_mode,
+                        self.geometry.next_generation(),
+                    )
+                }),
                 ..Default::default()
             };
         }
@@ -154,7 +162,9 @@ impl RecordingSink for NativeSink {
         let (path, w) = self.active.borrow_mut().take().context("no recording")?;
         // Let the caller enqueue evidence even if the muxer failed. Report
         // the failure after delivery so it cannot bypass the save worker.
-        if let Err(error) = w.finish() {
+        if !w.started() {
+            *self.finalize_error.borrow_mut() = Some(crate::controller::NoSamples.into());
+        } else if let Err(error) = w.finish() {
             eprintln!("MP4 finalize failed {}: {error:#}", path.display());
             *self.finalize_error.borrow_mut() = Some(error);
         }
@@ -323,13 +333,16 @@ impl LiveCapture {
             }
             return Ok(());
         }
-        if self.video.take_size_change().is_some()
-            && self
-                .sink
-                .active
-                .borrow()
-                .as_ref()
-                .is_some_and(|(_, w)| w.started())
+        // Recording::video fits same-device resizes to the existing stream.
+        if crate::controller::requires_new_writer(
+            self.video.take_size_change(),
+            self.video.take_device_change(),
+        ) && self
+            .sink
+            .active
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, w)| w.started())
         {
             return Err(CaptureChanged.into());
         }

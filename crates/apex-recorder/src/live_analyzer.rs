@@ -2219,8 +2219,8 @@ pub(crate) fn finish_workers(
             thread::sleep(std::time::Duration::from_millis(5));
         }
         if !worker.is_finished() {
-            eprintln!("live analyzer drain timeout");
-            return false;
+            eprintln!("live analyzer drain timeout; waiting for owned worker");
+            complete = false;
         }
         if worker.join().is_err() {
             eprintln!("live analyzer panicked");
@@ -2316,22 +2316,23 @@ impl LiveMatchAnalyzer {
             .send((t, Box::new(move || Ok(img)), post))
             .map_err(|_| anyhow::anyhow!("live analyzer stopped"))
     }
-    // Under sustained SQLite backpressure retain the observed stats, not the
-    // raw review frame or worker handles. Inputs have already been closed.
+    #[cfg(windows)]
+    pub(crate) fn pending(start: i64) -> Self {
+        Self {
+            start,
+            state: Default::default(),
+            workers: vec![],
+            tx: None,
+            flash_tx: None,
+            tail_tx: None,
+            tail_result: None,
+        }
+    }
+    pub(crate) fn deferred(&self) -> bool {
+        self.workers.is_empty()
+    }
     pub(crate) fn take_workers(&mut self) -> Vec<thread::JoinHandle<()>> {
         std::mem::take(&mut self.workers)
-    }
-    pub(crate) fn compact(&mut self) {
-        let frozen = self
-            .state
-            .try_lock()
-            .ok()
-            .map(|mut state| std::mem::take(&mut *state));
-        if let Some(mut state) = frozen {
-            state.review_snapshot = None;
-            state.lines.clear();
-            self.state = Arc::new(Mutex::new(state));
-        }
     }
     pub(crate) fn seal(&mut self) {
         self.tx = None;

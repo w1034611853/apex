@@ -246,10 +246,14 @@ impl MatchTracker {
             }
             _ if scene.match_context && self.active.is_some() => {
                 self.post_match = true;
+                self.selecting = false;
             }
             "in_match_hud" => {
-                self.seen_hud = true;
-                self.selecting = false;
+                let first = *self.hud_first.get_or_insert(t);
+                if t - first >= 1. {
+                    self.seen_hud = true;
+                    self.selecting = false;
+                }
                 if self.spectating {
                     let first = *self.hud_first.get_or_insert(t);
                     if t - first >= 2. {

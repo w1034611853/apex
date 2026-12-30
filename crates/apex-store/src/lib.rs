@@ -1141,6 +1141,45 @@ impl Store {
         Ok(())
     }
 
+    pub fn protected_balance_conflict(
+        &mut self,
+        id: &str,
+        tier: &str,
+        points: i64,
+    ) -> Result<bool> {
+        let tx = self.0.transaction()?;
+        let Some((edited, source, locks)) = tx
+            .query_row(
+                "SELECT edited,rp_source,manual_locks FROM matches WHERE id=?",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, bool>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let protected = edited
+            || matches!(source.as_str(), "manual" | "verified_ranked_page")
+            || ["rank_tier", "rank_points", "rp_delta", "rp_source"]
+                .iter()
+                .any(|key| field_locked(&locks, key));
+        let conflict = protected
+            && read_stats(&tx, id)?.is_some_and(|v| {
+                v.rank_points.is_some_and(|p| p != points)
+                    || v.rank_tier.as_deref().is_some_and(|t| t != tier)
+            });
+        if conflict {
+            update_rp_review_note(&tx, id, false, true)?;
+        }
+        tx.commit()?;
+        Ok(conflict)
+    }
     pub fn apply_lobby_differential(
         &mut self,
         id: &str,
