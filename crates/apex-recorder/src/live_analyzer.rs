@@ -260,10 +260,15 @@ impl Snapshot {
                 .iter()
                 .position(|old| member.column.is_some() && old.column == member.column)
                 .or_else(|| {
-                    self.squad_members.iter().position(|old| {
-                        spectator::normalized_name(&old.player_name) == key
-                            || spectator::names_match(&old.player_name, &member.player_name)
-                    })
+                    if key.is_empty() {
+                        return None;
+                    }
+                    let mut matches = self.squad_members.iter().enumerate().filter(|(_, old)| {
+                        (member.column.is_none() || old.column.is_none())
+                            && spectator::normalized_name(&old.player_name) == key
+                    });
+                    let (index, _) = matches.next()?;
+                    matches.next().is_none().then_some(index)
                 });
             if let Some(index) = existing {
                 let old = &mut self.squad_members[index];
@@ -822,21 +827,19 @@ pub(crate) struct RankedObserver {
     previous: [Option<RankedFrame>; 2],
     calibrator: summary_ocr::PageCalibrator,
     top_delta: Option<i64>,
-    top_delta_votes: u8,
+    top_delta_frames: std::collections::HashSet<i64>,
 }
-
 impl RankedObserver {
-    fn vote_top_delta(&mut self, candidate: Option<i64>) -> Option<i64> {
+    fn vote_top_delta(&mut self, at: i64, candidate: Option<i64>) -> Option<i64> {
         if self.top_delta != candidate {
             self.top_delta = candidate;
-            self.top_delta_votes = 0;
+            self.top_delta_frames.clear();
         }
         if candidate.is_some() {
-            self.top_delta_votes = self.top_delta_votes.saturating_add(1);
+            self.top_delta_frames.insert(at);
         }
-        candidate.filter(|_| self.top_delta_votes >= 2)
+        candidate.filter(|_| self.top_delta_frames.len() >= 2)
     }
-
     #[cfg(test)]
     pub(crate) fn observe(
         &mut self,
@@ -883,6 +886,18 @@ impl RankedObserver {
         kills: Option<i64>,
         assists: Option<i64>,
     ) -> Option<SummaryStats> {
+        let result = self.flush_frames(ocr, placement, kills, assists);
+        self.top_delta = None;
+        self.top_delta_frames.clear();
+        result
+    }
+    fn flush_frames(
+        &mut self,
+        ocr: &dyn summary_ocr::OcrBackend,
+        placement: Option<i64>,
+        kills: Option<i64>,
+        assists: Option<i64>,
+    ) -> Option<SummaryStats> {
         let [recent, older] = std::mem::take(&mut self.previous);
         let mut candidates = [self.best.take(), recent, older];
         if std::mem::take(&mut self.verified) {
@@ -893,6 +908,7 @@ impl RankedObserver {
         let mut first = None;
         for frame in candidates.into_iter().flatten() {
             let Some(stats) = self.read_frame(
+                frame.at,
                 &frame.image,
                 frame.geometry,
                 ocr,
@@ -972,7 +988,9 @@ impl RankedObserver {
         if t - *self.stable_since.get_or_insert(t) < 300 {
             return None;
         }
-        let stats = self.read_frame(img, geometry, ocr, true, false, placement, kills, assists);
+        let stats = self.read_frame(
+            t, img, geometry, ocr, true, false, placement, kills, assists,
+        );
         if stats.is_none() {
             // The settled non-ranked page was already read above.
             self.best = None;
@@ -986,6 +1004,7 @@ impl RankedObserver {
     #[allow(clippy::too_many_arguments)]
     fn read_frame(
         &mut self,
+        at: i64,
         img: &RgbImage,
         geometry: FrameGeometry,
         ocr: &dyn summary_ocr::OcrBackend,
@@ -1042,7 +1061,7 @@ impl RankedObserver {
             if fallback || source_conflict {
                 stats.rp_delta = stats.breakdown_total_rp;
             }
-            self.vote_top_delta(None);
+            self.vote_top_delta(at, None);
         } else if !source_conflict
             && (stats.next_tier.is_none()
                 && stats.rank_points.is_some_and(|points| points >= 1000)
@@ -1051,14 +1070,14 @@ impl RankedObserver {
                 || stats.bonus_rp.is_some()
                 || stats.placement_rp.is_some())
         {
-            self.vote_top_delta(None);
+            self.vote_top_delta(at, None);
         } else {
             let candidate = if source_conflict {
                 None
             } else {
                 stats.rp_delta
             };
-            stats.rp_delta = self.vote_top_delta(candidate);
+            stats.rp_delta = self.vote_top_delta(at, candidate);
         }
         if !fallback
             && !stats.rp_verified
@@ -4242,6 +4261,23 @@ fn ranked_top_delta_requires_repeated_values_and_preserves_gold_iv_text() {
     assert_eq!(first.rp_delta, None);
     assert_eq!(first.rank_tier.as_deref(), Some("黄金 IV"));
     assert_eq!(first.rank_points, Some(5799));
+    let mut single = RankedObserver::default();
+    single.observe(0, &frame, &Page);
+    assert_eq!(single.observe(450, &frame, &Page).unwrap().rp_delta, None);
+    let eof = single.flush_candidates(&Page, None, None, None).unwrap();
+    assert_eq!(eof.rp_delta, None);
+    assert!(!eof.field_conflicts.is_empty());
+    assert!(single.top_delta_frames.is_empty());
+    assert_eq!(eof.top_rp_delta, Some(12));
+    let mut snapshot = Snapshot::default();
+    snapshot.merge_card(eof, Default::default(), Default::default());
+    let review = snapshot.review(0, 1000, Path::new("single.mp4"));
+    let mut db = Store::open(":memory:").unwrap();
+    db.save(&review).unwrap();
+    let saved = db.review(&review.game.id).unwrap().unwrap();
+    assert!(saved.game.needs_review);
+    assert_eq!(saved.game.rp_source, "ranked_top_unverified");
+    assert_eq!(saved.stats.unwrap().rp_delta, None);
     let second = observer.observe(900, &frame, &Page).unwrap();
     assert_eq!(second.rp_delta, Some(12));
     assert!(!second.rp_verified);
@@ -5341,4 +5377,53 @@ fn sealed_analyzer_exits_before_save_consumer_runs() {
         thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(!engine.submit(0, Box::new(|| Ok(RgbImage::new(1, 1))), false));
+}
+
+#[test]
+fn partial_squad_frames_preserve_physical_players() {
+    let member = |name: &str, column, legend: &str, damage| summary_ocr::SummarySquadMember {
+        player_name: name.into(),
+        column: Some(column),
+        is_local: column == 1,
+        legend: Some(legend.into()),
+        damage: Some(damage),
+        ..Default::default()
+    };
+    for names in [
+        ["Alpha", "Bravo", "Charlie"],
+        ["Team001", "Team002", "Team003"],
+    ] {
+        let cards = vec![
+            member(names[0], 0, "Wraith", 340),
+            member(names[1], 1, "Horizon", 1800),
+            member(names[2], 2, "Lifeline", 500),
+        ];
+        let mut snap = Snapshot::default();
+        for missing in [3, 0, 1] {
+            snap.merge_squad(
+                cards
+                    .iter()
+                    .filter(|m| m.column != Some(missing))
+                    .cloned()
+                    .collect(),
+            );
+            assert_eq!(snap.squad_members.len(), 3);
+            for (actual, expected) in snap.squad_members.iter().zip(&cards) {
+                assert_eq!(
+                    (
+                        &actual.player_name,
+                        &actual.legend,
+                        actual.damage,
+                        actual.is_local
+                    ),
+                    (
+                        &expected.player_name,
+                        &expected.legend,
+                        expected.damage,
+                        expected.is_local
+                    )
+                );
+            }
+        }
+    }
 }

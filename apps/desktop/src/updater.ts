@@ -141,6 +141,7 @@ export async function installDownloaded(update: Update) {
 export function useUpdater(recording: boolean) {
   const [state, dispatch] = useReducer(updateReducer, initialUpdateState);
   const stateRef = useRef(state);
+  const downloaded = useRef<Update | null>(null);
   const recordingRef = useRef(recording);
   stateRef.current = state;
   recordingRef.current = recording;
@@ -151,7 +152,10 @@ export function useUpdater(recording: boolean) {
       const version = await getCurrentVersion();
       dispatch({ type: "version", version });
       const update = await checkForUpdate();
-      if (update) dispatch({ type: "available", update });
+      if (update) dispatch({
+        type: "available",
+        update: downloaded.current?.version === update.version ? downloaded.current : update,
+      });
       else if (!silent) dispatch({ type: "up-to-date" });
     } catch (error) {
       if (!silent) dispatch({ type: "error", error: String(error) });
@@ -172,11 +176,14 @@ export function useUpdater(recording: boolean) {
     if (!update) return;
     try {
       assertUpdateAllowed(recordingRef.current);
-      await downloadUpdate(
-        update,
-        (progress) => dispatch({ type: "downloading", progress }),
-        recordingRef.current,
-      );
+      if (downloaded.current !== update) {
+        await downloadUpdate(
+          update,
+          (progress) => dispatch({ type: "downloading", progress }),
+          recordingRef.current,
+        );
+        downloaded.current = update;
+      }
       await installDownloaded(update);
       dispatch({ type: "ready" });
     } catch (error) {

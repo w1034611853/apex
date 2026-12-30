@@ -62,7 +62,7 @@ export default function UpdateModal({
               {downloading
                 ? "正在下载并安装"
                 : error && update
-                  ? "重试下载并更新"
+                  ? "重试更新"
                   : "立即下载并重启更新"}
             </Button>
           )}

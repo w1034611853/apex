@@ -120,12 +120,7 @@ fn decode(
             .arg(path)
             .args([
                 "-vf",
-                &format!(
-                    "select='isnan(prev_selected_t)+gte(t-prev_selected_t,{})'",
-                    1.0 / fps
-                ),
-                "-fps_mode",
-                "vfr",
+                &format!("fps={fps}"),
                 "-f",
                 "image2pipe",
                 "-vcodec",

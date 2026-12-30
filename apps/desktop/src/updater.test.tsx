@@ -129,11 +129,14 @@ test("modal exposes release details and a manual-download error fallback", () =>
   expect(failed).toContain(`href="${RELEASES_URL}"`);
 });
 
-test("a match starting during download must drain before install", async ()=>{
- const update=fakeUpdate();
- await downloadUpdate(update,vi.fn(),false);
- vi.mocked(invoke).mockRejectedValueOnce(new Error("pending.mp4"));
- await expect(installDownloaded(update)).rejects.toThrow("pending.mp4");
- expect(invoke).toHaveBeenCalledWith("prepare_install");
- expect(update.install).not.toHaveBeenCalled();
-});
+test.each(["对局录制中", "已取消退出", "超时 pending.mp4"])(
+  "installation is skipped when admission fails: %s",
+  async (reason) => {
+    const update = fakeUpdate();
+    await downloadUpdate(update, vi.fn(), false);
+    vi.mocked(invoke).mockRejectedValueOnce(new Error(reason));
+    await expect(installDownloaded(update)).rejects.toThrow(reason);
+    expect(invoke).toHaveBeenCalledWith("prepare_install");
+    expect(update.install).not.toHaveBeenCalled();
+  },
+);

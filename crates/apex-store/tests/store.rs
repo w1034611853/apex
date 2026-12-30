@@ -1967,3 +1967,102 @@ fn uncertain_predecessor_blocks_older_lobby_anchor() -> rusqlite::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn manual_rank_nulls_survive_sql_detail_and_summary() -> Result<(), Box<dyn std::error::Error>> {
+    for field in ["rank_tier", "rank_points", "rp_delta"] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("review.sqlite");
+        let mut db = Store::open(&path)?;
+        let r = sample("clear", "Olympus");
+        db.save(&r)?;
+        let mut patch = MatchDetailsPatch {
+            base: details(&db.review("clear")?.unwrap()),
+            ..Default::default()
+        };
+        match field {
+            "rank_tier" => patch.rank_tier = Some(None),
+            "rank_points" => patch.rank_points = Some(None),
+            _ => patch.rp_delta = Some(None),
+        }
+        assert!(db.patch_match_details("clear", &patch)?);
+        drop(db);
+        let raw = rusqlite::Connection::open(&path)?;
+        let stored = raw.query_row(
+            "SELECT rank_tier,rank_points,rp_delta FROM match_stats WHERE match_id='clear'",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            },
+        )?;
+        let expected = (
+            (field != "rank_tier").then(|| "钻石 III".to_string()),
+            (field != "rank_points").then_some(13110),
+            (field != "rp_delta").then_some(-5),
+        );
+        assert_eq!(stored, expected);
+        let mut db = Store::open(&path)?;
+        for stats in [
+            db.review("clear")?.unwrap().stats,
+            db.list_summaries_for_account(Filter::default(), None)?
+                .remove(0)
+                .stats,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert_eq!(
+                (stats.rank_tier, stats.rank_points, stats.rp_delta),
+                expected
+            );
+        }
+    }
+    Ok(())
+}
+#[test]
+fn shared_bookmarks_obey_half_open_source_windows() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("review.sqlite");
+    let video = dir.path().join("long.mp4");
+    let side = video.with_extension("bookmarks.json");
+    std::fs::write(
+        &side,
+        br#"[[50000,"first"],[1200000,"start"],[1250000,"a"],[1250000,"b"],[1800000,"end"]]"#,
+    )?;
+    let mut db = Store::open(&path)?;
+    for (id, start, end) in [
+        ("one", Some(0), 1200000),
+        ("two", Some(1200000), 600000),
+        ("unknown", None, 600000),
+    ] {
+        let mut r = sample(id, "Olympus");
+        r.game.video_path = Some(video.to_string_lossy().into_owned());
+        r.game.video_start_ms = start;
+        r.game.ended_at = Some(end);
+        r.combat_events.clear();
+        db.save(&r)?;
+    }
+    for sidecar in [true, false] {
+        if !sidecar {
+            std::fs::remove_file(&side)?;
+            let raw = rusqlite::Connection::open(&path)?;
+            raw.execute("INSERT INTO combat_events(match_id,id,timestamp_ms,kind,confidence,counted) VALUES('two','legacy',50000,'bookmark',1,0)",[])?;
+        }
+        for (id, expected) in [
+            ("one", vec![50000]),
+            ("two", vec![1200000, 1250000, 1250000]),
+            ("unknown", vec![]),
+        ] {
+            let events = db.review(id)?.unwrap().combat_events;
+            assert_eq!(
+                events.iter().map(|e| e.timestamp_ms).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+    Ok(())
+}

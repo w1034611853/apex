@@ -471,9 +471,13 @@ fn safe_quit(app: &AppHandle) {
 #[tauri::command]
 async fn prepare_install(recorder: Recorder<'_>) -> Result<()> {
     let c = recorder.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || drain(&c))
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        c.begin_install()
+            .and_then(|_| c.wait_shutdown(std::time::Duration::from_secs(45)))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 fn cancel_shutdown(recorder: Recorder<'_>) {

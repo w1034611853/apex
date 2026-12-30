@@ -916,7 +916,7 @@ pub fn parse_spatial_squad(
             }
             Some(SummarySquadMember {
                 player_name,
-                column: Some(index as u8),
+                column: Some((x * 3.).floor().clamp(0., 2.) as u8),
                 legend: stats.legend,
                 is_local: Some(index) == local,
                 kills: stats.kills,
@@ -1836,6 +1836,22 @@ fn summary_squad_reads_all_visible_cards_without_changing_local_stats() {
             bx(x, 0.70, "生存时间"),
             bx(x, 0.75, time),
         ]);
+    }
+    for missing in [0.06, 0.37] {
+        let partial: Vec<_> = boxes.iter().filter(|b| b.x != missing).cloned().collect();
+        let cards = parse_spatial_squad(&partial, Some("Bravo"));
+        assert_eq!(cards.len(), 2);
+        for card in cards {
+            assert_eq!(
+                card.column,
+                Some(match card.player_name.as_str() {
+                    "Alpha" => 0,
+                    "Bravo" => 1,
+                    "Charlie" => 2,
+                    _ => panic!(),
+                })
+            );
+        }
     }
     for limit in [0.6, 1.0] {
         let partial: Vec<_> = boxes

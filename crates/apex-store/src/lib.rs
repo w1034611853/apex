@@ -402,7 +402,7 @@ fn plausible_rp_delta(stats: &Stats, value: Option<i64>) -> Option<i64> {
 }
 
 impl Stats {
-    fn sanitized(mut self) -> Self {
+    fn sanitized(mut self, locks: &str) -> Self {
         let plausible = |value: Option<i64>, max: i64| value.filter(|v| (0..=max).contains(v));
         self.kills = plausible(self.kills, 60);
         self.assists = plausible(self.assists, 60);
@@ -413,7 +413,9 @@ impl Stats {
             .rank_points
             .filter(|v| *v >= minimum_rank_points(self.rank_tier.as_deref()))
             .filter(|v| (0..=999_999).contains(v));
-        if let Some(points) = self.rank_points {
+        if let Some(points) = self.rank_points
+            && !(self.rank_tier.is_none() && field_locked(locks, "rank_tier"))
+        {
             let language = self
                 .rank_tier
                 .as_deref()
@@ -711,7 +713,22 @@ fn read_sidecar_bookmarks(video_path: Option<&str>) -> Result<Vec<CombatEvent>> 
         .collect())
 }
 
-fn merge_bookmark_events(events: &mut Vec<CombatEvent>, bookmarks: Vec<CombatEvent>) {
+fn merge_bookmark_events(
+    game: &Match,
+    events: &mut Vec<CombatEvent>,
+    mut bookmarks: Vec<CombatEvent>,
+) {
+    // Source timestamps are absolute. Without an offset we cannot assign sidecar marks.
+    let in_window = |event: &CombatEvent| {
+        game.video_start_ms.is_some_and(|start| {
+            event.timestamp_ms >= start
+                && game.ended_at.is_none_or(|end| {
+                    event.timestamp_ms < start.saturating_add(end.saturating_sub(game.started_at))
+                })
+        })
+    };
+    events.retain(|event| event.kind != "bookmark" || in_window(event));
+    bookmarks.retain(in_window);
     if bookmarks.is_empty() {
         return;
     }
@@ -898,7 +915,7 @@ impl Store {
                 let mut stats = if m.rank_table_version == "legacy_v1" {
                     stats
                 } else {
-                    stats.sanitized()
+                    stats.sanitized(&m.manual_locks)
                 };
                 if non_ranked_mode(mode) {
                     stats.rp_delta = None;
@@ -925,6 +942,7 @@ impl Store {
         {
             let mut events = bundle.combat_events.clone();
             merge_bookmark_events(
+                m,
                 &mut events,
                 read_sidecar_bookmarks(m.video_path.as_deref())?,
             );
@@ -1140,7 +1158,7 @@ impl Store {
             },
             ..Default::default()
         }
-        .sanitized();
+        .sanitized(&manual_locks);
         let rank_tier = if protect_verified {
             current.rank_tier.clone()
         } else {
@@ -1288,6 +1306,22 @@ impl Store {
         if let Some(value) = patch.rp_delta {
             stats.rp_delta = value;
         }
+        let dirty = patch.locks();
+        let rank_dirty = dirty
+            .iter()
+            .any(|field| matches!(*field, "rank_tier" | "rank_points" | "rp_delta"));
+        let mut locks: Vec<String> = game
+            .manual_locks
+            .split(',')
+            .filter(|field| !field.is_empty())
+            .map(str::to_owned)
+            .collect();
+        for field in dirty {
+            if !locks.iter().any(|locked| locked == field) {
+                locks.push(field.into());
+            }
+        }
+        let locks = locks.join(",");
         let legacy = game.rank_table_version == "legacy_v1";
         if non_ranked_mode(&game.mode)
             && (patch.rank_tier.is_some()
@@ -1313,7 +1347,7 @@ impl Store {
             ));
         }
         if !legacy {
-            let sanitized = stats.clone().sanitized();
+            let sanitized = stats.clone().sanitized(&locks);
             if sanitized.rp_delta != stats.rp_delta {
                 return Err(rusqlite::Error::InvalidParameterName(
                     "RP 变化与排名和击杀数据冲突".into(),
@@ -1322,22 +1356,6 @@ impl Store {
             stats = sanitized;
         }
 
-        let dirty = patch.locks();
-        let rank_dirty = dirty
-            .iter()
-            .any(|field| matches!(*field, "rank_tier" | "rank_points" | "rp_delta"));
-        let mut locks: Vec<String> = game
-            .manual_locks
-            .split(',')
-            .filter(|field| !field.is_empty())
-            .map(str::to_owned)
-            .collect();
-        for field in dirty {
-            if !locks.iter().any(|locked| locked == field) {
-                locks.push(field.into());
-            }
-        }
-        let locks = locks.join(",");
         let map_name = patch.map_name.as_deref().map(str::trim);
         let legend = patch.legend.as_deref().map(str::trim);
         let account_name = patch.account_name.as_deref().map(str::trim);
@@ -1461,7 +1479,11 @@ impl Store {
             rp_delta: details.rp_delta,
             ..current
         };
-        let stats = if legacy { stats } else { stats.sanitized() };
+        let stats = if legacy {
+            stats
+        } else {
+            stats.sanitized("rank_tier,rank_points,rp_delta")
+        };
         if stats.rp_delta != details.rp_delta {
             return Err(rusqlite::Error::InvalidParameterName(
                 "RP 变化与排名和击杀数据冲突".into(),
@@ -1894,7 +1916,7 @@ impl Store {
                             Ok(if game.rank_table_version == "legacy_v1" {
                                 stats
                             } else {
-                                stats.sanitized()
+                                stats.sanitized(&game.manual_locks)
                             })
                         })
                         .transpose()?;
@@ -2032,6 +2054,7 @@ impl Store {
             })?
             .collect::<Result<Vec<_>>>()?;
         merge_bookmark_events(
+            &game,
             &mut combat_events,
             read_sidecar_bookmarks(game.video_path.as_deref())?,
         );
@@ -2305,7 +2328,7 @@ fn read_stats(db: &Connection, id: &str) -> Result<Option<Stats>> {
     db.query_row(
         "SELECT s.placement, s.kills, s.assists, s.participations, s.damage,
                 s.survival_secs, s.rp_delta, s.rank_tier, s.rank_points, s.knocks,
-                m.rank_table_version
+                m.rank_table_version,COALESCE(m.manual_locks,'')
              FROM match_stats s JOIN matches m ON m.id=s.match_id WHERE s.match_id=?",
         [id],
         |row| {
@@ -2324,7 +2347,7 @@ fn read_stats(db: &Connection, id: &str) -> Result<Option<Stats>> {
             Ok(if row.get::<_, String>(10)? == "legacy_v1" {
                 stats
             } else {
-                stats.sanitized()
+                stats.sanitized(&row.get::<_, String>(11)?)
             })
         },
     )

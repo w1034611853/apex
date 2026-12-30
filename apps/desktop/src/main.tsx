@@ -595,7 +595,17 @@ export function Replay({
       : matchDuration;
   const eventTime = (event: Hit) =>
     event.timestamp_ms - (offsetMs === null ? 0 : (offsetMs ?? 0));
-  const orderedRings = normalizeRingZones(r.ring_zones);
+  // Keep export events on the source clock. Map consumers use match time.
+  const offset = offsetMs ?? 0;
+  const tracks = r.track_points.map((point) => ({
+    ...point, timestamp_ms: point.timestamp_ms - offset,
+  }));
+  const orderedRings = normalizeRingZones(r.ring_zones.map((zone) => ({
+    ...zone,
+    timestamp_ms: zone.timestamp_ms - offset,
+    closing_started_at_ms: zone.closing_started_at_ms == null ? zone.closing_started_at_ms : zone.closing_started_at_ms - offset,
+    closed_at_ms: zone.closed_at_ms == null ? zone.closed_at_ms : zone.closed_at_ms - offset,
+  })));
   useEffect(() => {
     toggle(orderedRings.map((zone) => zone.round));
     setRingMode("timeline");
@@ -630,10 +640,10 @@ export function Replay({
       video.current.currentTime = replayMediaTime(target, offsetMs) / 1000;
   }
   const hit = (e: Hit) => jump(seek(eventTime(e)), e.id);
-  const segments = filterTrackSegments(trackSegments(r.track_points), actors);
+  const segments = filterTrackSegments(trackSegments(tracks), actors);
   const p = actors.includes("self")
     ? position(
-        r.track_points.filter((p) => (p.actor ?? "self") === "self"),
+        tracks.filter((p) => (p.actor ?? "self") === "self"),
         t,
       )
     : undefined;
@@ -821,7 +831,7 @@ export function Replay({
                 const analysis = analyzeRound(
                   zone,
                   orderedRings[index + 1],
-                  r.track_points,
+                  tracks,
                   duration,
                 );
                 return (

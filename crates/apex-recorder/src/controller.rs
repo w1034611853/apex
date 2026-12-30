@@ -352,6 +352,7 @@ impl LobbyRpTracker {
 #[derive(Default)]
 struct Inner {
     retries: std::collections::BTreeMap<PathBuf, (PathBuf, apex_store::Review)>,
+    feeding_scene: bool,
     cancel_requested: bool,
     pending_saves: Vec<PathBuf>,
     exports: Vec<PathBuf>,
@@ -376,6 +377,27 @@ struct Inner {
     detected_pid: Option<u32>,
 }
 type Shared = Arc<Mutex<Inner>>;
+
+// Admission spans feed_live (which can arm a writer) through publication of match_state.
+#[cfg(any(windows, test))]
+struct SceneAdmission(Shared);
+#[cfg(any(windows, test))]
+impl SceneAdmission {
+    fn enter(s: &Shared) -> Option<Self> {
+        let mut i = s.lock().unwrap();
+        if i.stop.is_some() || i.status.draining {
+            return None;
+        }
+        i.feeding_scene = true;
+        Some(Self(s.clone()))
+    }
+}
+#[cfg(any(windows, test))]
+impl Drop for SceneAdmission {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().feeding_scene = false;
+    }
+}
 #[derive(Clone)]
 pub struct RecorderController(Shared);
 impl Default for RecorderController {
@@ -1013,9 +1035,9 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
             sink.stop_ranked();
             set_ranked_watching(s, false);
         }
-        if s.lock().unwrap().stop.is_some() {
+        let Some(_admission) = SceneAdmission::enter(s) else {
             return Ok(());
-        }
+        };
         if let Some(job) = session.feed_live(t, &scene, None)? {
             s.lock().unwrap().lobby_save_in_progress = true;
             let finalized = sink.check_finalize().and_then(|_| {
@@ -5228,8 +5250,25 @@ impl RecorderController {
         Ok(OutputGuard(self.0.clone(), path))
     }
     pub fn begin_shutdown(&self) -> Result<()> {
+        self.begin_drain(false)
+    }
+    pub fn begin_install(&self) -> Result<()> {
+        self.begin_drain(true)
+    }
+    fn begin_drain(&self, install: bool) -> Result<()> {
         let mut i = self.0.lock().unwrap();
         ensure!(!i.status.draining, "已在安全收尾");
+        if install {
+            ensure!(
+                !i.feeding_scene
+                    && i.start.is_none()
+                    && (i.status.state == "idle"
+                        || (i.status.auto
+                            && matches!(i.status.state, "waiting" | "watching")
+                            && i.status.match_state == "idle")),
+                "更新已下载，正在进入对局或录制中，请在本局结束后重试安装"
+            );
+        }
         i.cancel_requested = false;
         i.status.can_cancel_shutdown = true;
         i.status.draining = true;
@@ -5453,4 +5492,47 @@ fn device_loss_survives_sample_and_mux_context() {
     assert!(!recoverable(&anyhow::Error::new(
         ::windows::core::Error::from_hresult(::windows::core::HRESULT(0x80070070u32 as i32))
     )));
+}
+
+#[test]
+fn install_never_stops_a_match_or_races_scene_admission() {
+    let c = RecorderController::default();
+    for (state, phase) in [
+        ("starting", "idle"),
+        ("watching", "countdown"),
+        ("recording", "in_match"),
+    ] {
+        {
+            let mut i = c.0.lock().unwrap();
+            i.status.auto = true;
+            i.status.state = state;
+            i.status.match_state = phase.into();
+        }
+        assert!(c.begin_install().is_err());
+        assert_eq!(c.0.lock().unwrap().stop, None);
+    }
+    {
+        let mut i = c.0.lock().unwrap();
+        i.status.state = "watching";
+        i.status.match_state = "idle".into();
+    }
+    let scene = SceneAdmission::enter(&c.0).unwrap();
+    assert!(c.begin_install().is_err());
+    assert_eq!(c.0.lock().unwrap().stop, None);
+    drop(scene);
+    c.begin_install().unwrap();
+    assert!(SceneAdmission::enter(&c.0).is_none());
+}
+#[test]
+fn install_cancel_or_timeout_never_stops_idle_recorder() {
+    let c = RecorderController::default();
+    let _output = c.reserve_output("clip.mp4".into()).unwrap();
+    for cancel in [true, false] {
+        c.begin_install().unwrap();
+        if cancel {
+            c.cancel_shutdown()
+        }
+        assert!(c.wait_shutdown(Duration::ZERO).is_err());
+        assert_eq!(c.0.lock().unwrap().stop, None);
+    }
 }

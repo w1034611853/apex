@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { App } from "./main";
+import { App, Replay } from "./main";
 import { sample } from "./data";
 import { DEFAULT_PREFERENCES } from "./settings";
 
@@ -242,4 +242,30 @@ test("an empty account filter offers all matches without opening onboarding", as
   expect(
     document.querySelectorAll(".match-history-table tr[data-row-key]"),
   ).toHaveLength(2);
+});
+
+test("second match uses source time once for map position and ring jumps", async () => {
+  const review = {
+    ...rows[0],
+    game: { ...rows[0].game, started_at: 0, ended_at: 600000, video_start_ms: 1200000, video_path: "G:/long.mp4" },
+    track_points: [111, 222].map((map_x, index) => ({
+      map_x, map_y: 333, timestamp_ms: 1200000 + index * 50000, confidence: 1,
+    })),
+    ring_zones: [{
+      round: 1, timestamp_ms: 1250000, closing_started_at_ms: 1260000, closed_at_ms: 1280000,
+      center_x: 100, center_y: 200, radius: 300, kind: "safe", confidence: 1,
+    }],
+    combat_events: [],
+  };
+  await act(async () => root.render(<Replay r={review} />));
+  const video = document.querySelector("video")!;
+  await act(async () => {
+    video.currentTime = 1250;
+    video.dispatchEvent(new Event("timeupdate"));
+  });
+  expect(document.querySelector("circle.pulse")?.getAttribute("cx")).toBe("222");
+  video.currentTime = 1210;
+  const button = Array.from(document.querySelectorAll("button")).find(b => b.textContent?.includes("R1 ·"))!;
+  await act(async () => button.click());
+  expect(video.currentTime).toBe(1250);
 });
