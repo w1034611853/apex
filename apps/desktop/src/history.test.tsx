@@ -7,7 +7,10 @@ import { App } from "./main";
 import { sample } from "./data";
 import { DEFAULT_PREFERENCES } from "./settings";
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(),
+  convertFileSrc: vi.fn((path: string) => path),
+}));
 vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.7.2" }));
 vi.mock("@tauri-apps/plugin-updater", () => ({ check: async () => null }));
@@ -73,8 +76,8 @@ afterEach(async () => {
 });
 
 async function click(text: string) {
-  const button = Array.from(document.querySelectorAll("button")).find(
-    (b) => b.textContent?.replace(/\s/g, "") === text,
+  const button = Array.from(document.querySelectorAll("button")).find((b) =>
+    b.textContent?.replace(/\s/g, "").includes(text.replace(/\s/g, "")),
   );
   expect(button).toBeDefined();
   await act(async () => button!.click());
@@ -105,20 +108,21 @@ test.each(["list_accounts", "list_matches"])(
   },
 );
 
-test("history renders before overview, and stays visible if overview rejects", async () => {
-  let reject!: (error: Error) => void;
-  queries.get_stats_overview = () =>
-    new Promise((_, fail) => {
-      reject = fail;
-    });
+test("history overview reuses the lightweight list without a second match query", async () => {
   await act(async () => root.render(<App />));
   expect(
     document.querySelectorAll(".match-history-table tr[data-row-key]"),
   ).toHaveLength(2);
-  await act(async () => reject(new Error("overview failed")));
-  expect(content()).toContain("概览统计异常");
-  expect(content()).toContain("overview failed");
-  expect(content()).not.toMatch(/暂无对局|自动引导|无法读取对局历史/);
+  expect(
+    vi
+      .mocked(invoke)
+      .mock.calls.filter(([command]) => command === "list_matches"),
+  ).toHaveLength(1);
+  expect(
+    vi
+      .mocked(invoke)
+      .mock.calls.filter(([command]) => command === "get_stats_overview"),
+  ).toHaveLength(0);
   const records = document.querySelectorAll(
     ".match-history-table tr[data-row-key]",
   );
@@ -140,6 +144,68 @@ test("account counts appear while rows load and prevent false empty-library onbo
   await act(async () => finish([]));
   expect(content()).toContain("对局数量与账号统计不一致");
   expect(content()).not.toMatch(/暂无对局|自动引导/);
+});
+
+test("focus refresh keeps the mounted reel draft and export task for the same match", async () => {
+  const reviewRow = {
+    ...rows[0],
+    game: { ...rows[0].game, video_path: "G:/match.mp4" },
+  };
+  queries.list_matches = () => rows.map((row) => ({ ...row }));
+  queries.get_match_review = () => structuredClone(reviewRow);
+  let finishExport!: (value: unknown) => void;
+  queries.export_highlight_reel = () =>
+    new Promise((resolve) => {
+      finishExport = resolve;
+    });
+  await act(async () => root.render(<App />));
+  const row = document.querySelector<HTMLTableRowElement>(
+    ".match-history-table tr[data-row-key]",
+  )!;
+  await act(async () => row.click());
+  await click("高光一键成片");
+  expect(content()).toContain("高光一键成片");
+
+  const input = document.querySelector<HTMLInputElement>(
+    'input[aria-label="自定义高光秒数"]',
+  )!;
+  const setter = Object.getOwnPropertyDescriptor(
+    HTMLInputElement.prototype,
+    "value",
+  )!.set!;
+  await act(async () => {
+    setter.call(input, "42");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await click("添加");
+  expect(content()).toContain("00:34 – 00:46");
+  await click("导出高光 MP4");
+  expect(content()).toContain("正在导出高光");
+
+  await act(async () => {
+    window.dispatchEvent(new Event("focus"));
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(content()).toContain("00:34 – 00:46");
+  expect(content()).toContain("正在导出高光");
+  expect(
+    vi
+      .mocked(invoke)
+      .mock.calls.filter(([command]) => command === "export_highlight_reel"),
+  ).toHaveLength(1);
+
+  await act(async () => {
+    finishExport({
+      output_path: "G:/highlights/preserved.mp4",
+      clip_count: 1,
+      duration_sec: 12,
+      bytes_written: 100,
+    });
+    await Promise.resolve();
+  });
+  expect(content()).toContain("G:/highlights/preserved.mp4");
 });
 
 test("an empty account filter offers all matches without opening onboarding", async () => {

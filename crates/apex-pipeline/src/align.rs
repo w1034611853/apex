@@ -45,6 +45,7 @@ pub fn align(events: &[Event], points: &[TrackPoint], window_ms: u64) -> Vec<Com
                 map_y,
                 confidence: e.score.clamp(0., 1.),
                 counted: is_counted(e),
+                label: None,
             }
         })
         .collect()

@@ -8,6 +8,8 @@ import {
   trackSegments,
   filterTrackSegments,
   filterRowsByMode,
+  dirtyMatchDetails,
+  matchDetailsForRow,
   gameMode,
   TrackPoint,
   Row,
@@ -23,6 +25,26 @@ test("interpolates and clamps playback", () => {
 });
 test("five second pre-roll", () =>
   expect([1200, 7300].map(seek)).toEqual([0, 2300]));
+test("an old legend-only form never sends empty RP fields", () => {
+  const stale = structuredClone(sample[0]) as Row;
+  stale.stats = {
+    ...stale.stats!,
+    rank_tier: null,
+    rank_points: null,
+    rp_delta: null,
+  };
+  const base = matchDetailsForRow(stale);
+  const patch = dirtyMatchDetails(base, { ...base, legend: "Loba" });
+  expect(patch).toEqual({ base, legend: "Loba" });
+  expect(patch).not.toHaveProperty("rank_tier");
+  expect(patch).not.toHaveProperty("rank_points");
+  expect(patch).not.toHaveProperty("rp_delta");
+  expect(dirtyMatchDetails(base, { ...base, rank_points: null })).toEqual({
+    base,
+  });
+  expect(dirtyMatchDetails(base, { ...base, rank_tier: "" })).toEqual({ base });
+});
+
 test("career totals", () =>
   expect(aggregate(sample)).toMatchObject({
     total: 4,
@@ -128,15 +150,30 @@ test("mode filters group casual modes and exclude their RP from totals", () => {
   const pubs = structuredClone(sample[0]) as Row;
   pubs.game.id = "pubs";
   pubs.game.mode = "pubs";
-  pubs.stats = { ...pubs.stats!, rank_tier: "白金 IV", rank_points: null, rp_delta: 0 };
+  pubs.stats = {
+    ...pubs.stats!,
+    rank_tier: "白金 IV",
+    rank_points: null,
+    rp_delta: 0,
+  };
   const control = structuredClone(sample[1]) as Row;
   control.game.id = "control";
   control.game.mode = "Control";
-  control.stats = { ...control.stats!, rank_tier: null, rank_points: null, rp_delta: null };
+  control.stats = {
+    ...control.stats!,
+    rank_tier: null,
+    rank_points: null,
+    rp_delta: null,
+  };
   const wildcard = structuredClone(sample[2]) as Row;
   wildcard.game.id = "wildcard";
   wildcard.game.mode = "Wildcard";
-  wildcard.stats = { ...wildcard.stats!, rank_tier: null, rank_points: null, rp_delta: null };
+  wildcard.stats = {
+    ...wildcard.stats!,
+    rank_tier: null,
+    rank_points: null,
+    rp_delta: null,
+  };
   const ranked = sample[3];
   const rows = [pubs, control, wildcard, ranked];
 

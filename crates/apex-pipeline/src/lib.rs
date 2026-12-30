@@ -351,6 +351,7 @@ fn analyze_inner(
             map_y,
             confidence: if opts.deaths_ms.is_empty() { 0.75 } else { 1. },
             counted: true,
+            label: None,
         });
     }
     combat_events.sort_by_key(|e| e.timestamp_ms);

@@ -232,6 +232,48 @@ test("a custom timestamp can be selected without automatic events", async () => 
   expect(document.body.textContent).toContain("00:34 – 00:46");
 });
 
+test("two bookmarks without kills are selected and can create a reel", async () => {
+  vi.mocked(invoke).mockResolvedValue({
+    output_path: "bookmarks.mp4",
+    clip_count: 2,
+    duration_sec: 24,
+    bytes_written: 12345,
+  });
+  await render(
+    modal([
+      {
+        ...hits[2],
+        id: "bookmark-1",
+        timestamp_ms: 30_000,
+        kind: "bookmark",
+        label: "同一精彩标签",
+      },
+      {
+        ...hits[2],
+        id: "bookmark-2",
+        timestamp_ms: 65_000,
+        kind: "bookmark",
+        label: "同一精彩标签",
+      },
+    ]),
+  );
+  expect(
+    document.querySelector(".highlight-reel-summary")?.textContent,
+  ).toContain("已选 2 个高光");
+  expect(document.body.textContent).toContain("含高光书签");
+  expect(document.body.textContent).toContain("同一精彩标签");
+  await click(button("导出高光 MP4"));
+  expect(invoke).toHaveBeenCalledWith(
+    "export_highlight_reel",
+    expect.objectContaining({
+      events: [
+        { ts_s: 30, kind: "bookmark", label: "同一精彩标签" },
+        { ts_s: 65, kind: "bookmark", label: "同一精彩标签" },
+      ],
+    }),
+  );
+});
+
 test("second imported match uses original timestamps for automatic and manual clips", async () => {
   await render(
     <HighlightReelModal

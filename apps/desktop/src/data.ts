@@ -30,6 +30,7 @@ export type Row = {
     shared_video?: boolean;
     video_start_ms?: number | null;
     manual_locks: string;
+    edited: boolean;
     rank_table_version?: "legacy_v1" | "current_v2" | string;
   };
   stats:
@@ -60,6 +61,7 @@ export type Hit = {
   id: string;
   map_x: number | null;
   map_y: number | null;
+  label?: string | null;
 };
 export type RingZone = {
   round: number;
@@ -159,18 +161,39 @@ export function gameMode(row: Row): GameMode {
     return "ranked";
   if (row.game.rp_source === "verified_ranked_page") return "ranked";
   if (
-    ["pubs", "trios", "duos", "battleroyale", "三人组", "三人組", "双人组", "雙人組"].some(
-      (label) => mode.includes(label),
-    )
+    [
+      "pubs",
+      "trios",
+      "duos",
+      "battleroyale",
+      "三人组",
+      "三人組",
+      "双人组",
+      "雙人組",
+    ].some((label) => mode.includes(label))
   )
     return "pubs";
   if (
-    ["mixtape", "tdm", "control", "gunrun", "团队死斗", "團隊死鬥", "控制", "子弹时间", "子彈時間", "混战", "混戰"].some(
-      (label) => mode.includes(label),
-    )
+    [
+      "mixtape",
+      "tdm",
+      "control",
+      "gunrun",
+      "团队死斗",
+      "團隊死鬥",
+      "控制",
+      "子弹时间",
+      "子彈時間",
+      "混战",
+      "混戰",
+    ].some((label) => mode.includes(label))
   )
     return "mixtape";
-  if (["ltm", "wildcard", "外卡", "限时", "限時"].some((label) => mode.includes(label)))
+  if (
+    ["ltm", "wildcard", "外卡", "限时", "限時"].some((label) =>
+      mode.includes(label),
+    )
+  )
     return "ltm";
   if (
     row.stats?.rank_points != null ||
@@ -185,7 +208,9 @@ export function filterRowsByMode(rows: Row[], filter: ModeFilter) {
   if (filter === "all") return rows;
   return rows.filter((row) => {
     const mode = gameMode(row);
-    return filter === "mixtape" ? mode === "mixtape" || mode === "ltm" : mode === filter;
+    return filter === "mixtape"
+      ? mode === "mixtape" || mode === "ltm"
+      : mode === filter;
   });
 }
 
@@ -251,6 +276,7 @@ export const sample = demos.map((r) => ({
     review_snapshot_path: null,
     rp_source: "unknown",
     manual_locks: "",
+    edited: false,
   },
   track_points: r.track_points as TrackPoint[],
   squad_members: [] as SquadMember[],
@@ -292,7 +318,9 @@ export const listAccounts = async (): Promise<AccountSummary[]> => {
         .filter((row) => gameMode(row) === "ranked")
         .reduce<Row | undefined>(
           (latest, row) =>
-            !latest || row.game.started_at > latest.game.started_at ? row : latest,
+            !latest || row.game.started_at > latest.game.started_at
+              ? row
+              : latest,
           undefined,
         );
       return {
@@ -351,35 +379,94 @@ export async function deleteMatch(matchId: string, deleteVideoFile: boolean) {
   return exists;
 }
 
+export type MatchDetailsPatch = Partial<MatchDetails> & {
+  base: MatchDetails;
+};
+
+export function matchDetailsForRow(row: Row): MatchDetails {
+  return {
+    map_name: row.game.map_name,
+    legend: row.game.legend,
+    placement: row.stats?.placement ?? null,
+    kills: row.stats?.kills ?? null,
+    assists: row.stats?.assists ?? null,
+    knocks: row.stats?.knocks ?? null,
+    damage: row.stats?.damage ?? null,
+    rank_tier: row.stats?.rank_tier ?? null,
+    rank_points: row.stats?.rank_points ?? null,
+    rp_delta: row.stats?.rp_delta ?? null,
+    account_name: row.game.account_name,
+  };
+}
+
+export function dirtyMatchDetails(
+  base: MatchDetails,
+  values: MatchDetails,
+): MatchDetailsPatch {
+  const patch: MatchDetailsPatch = { base };
+  const target = patch as Record<string, unknown>;
+  const keys = [
+    "map_name",
+    "legend",
+    "placement",
+    "kills",
+    "assists",
+    "knocks",
+    "damage",
+    "rank_tier",
+    "rank_points",
+    "rp_delta",
+    "account_name",
+  ] as const;
+  for (const key of keys) {
+    const nullable = !["map_name", "legend", "account_name"].includes(key);
+    const value = values[key] ?? (nullable ? null : "");
+    const previous =
+      key === "rank_tier"
+        ? (base[key] ?? "")
+        : (base[key] ?? (nullable ? null : ""));
+    const compared = key === "rank_tier" ? (value ?? "") : value;
+    if (!Object.is(compared, previous)) target[key] = value;
+  }
+  return patch;
+}
+
 export async function updateMatchDetails(
   matchId: string,
-  details: MatchDetails,
+  details: MatchDetailsPatch,
 ) {
-  details = { ...details, rank_tier: details.rank_tier?.trim() || null };
+  if ("rank_tier" in details)
+    details = { ...details, rank_tier: details.rank_tier?.trim() || null };
   if (desktop)
     return invoke<boolean>("update_match_details", { matchId, details });
-  const row = sample.find((row) => row.game.id === matchId);
+  const row = sample.find((row) => row.game.id === matchId) as Row | undefined;
   if (!row) return false;
-  Object.assign(row.game, {
-    map_name: details.map_name,
-    legend: details.legend,
-    account_name: details.account_name,
-    needs_review: false,
-    review_note: null,
-    rp_source: "manual",
-    manual_locks:
-      "map_name,legend,placement,kills,assists,knocks,damage,rank_tier,rank_points,rp_delta,account_name",
-  });
-  Object.assign(row.stats, {
-    placement: details.placement,
-    kills: details.kills,
-    assists: details.assists,
-    knocks: details.knocks,
-    damage: details.damage,
-    rank_tier: details.rank_tier,
-    rank_points: details.rank_points,
-    rp_delta: details.rp_delta,
-  });
+  const { base: _, ...patch } = details;
+  for (const key of ["map_name", "legend", "account_name"] as const)
+    if (key in patch) row.game[key] = patch[key]!;
+  if (row.stats)
+    for (const key of [
+      "placement",
+      "kills",
+      "assists",
+      "knocks",
+      "damage",
+      "rank_tier",
+      "rank_points",
+      "rp_delta",
+    ] as const)
+      if (key in patch) Object.assign(row.stats, { [key]: patch[key] });
+  const dirty = Object.keys(patch);
+  row.game.manual_locks = [
+    ...new Set([...row.game.manual_locks.split(",").filter(Boolean), ...dirty]),
+  ].join(",");
+  row.game.edited = true;
+  if (
+    dirty.some((key) => ["rank_tier", "rank_points", "rp_delta"].includes(key))
+  )
+    row.game.rp_source = "manual";
+  row.game.needs_review = false;
+  row.game.review_note = null;
   return true;
 }
 

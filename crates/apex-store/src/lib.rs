@@ -135,7 +135,7 @@ impl Default for Match {
         }
     }
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct MatchDetails {
     pub map_name: String,
     pub legend: String,
@@ -149,13 +149,102 @@ pub struct MatchDetails {
     pub rp_delta: Option<i64>,
     pub account_name: String,
 }
+fn deserialize_patch_field<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct MatchDetailsPatch {
+    pub base: MatchDetails,
+    pub map_name: Option<String>,
+    pub legend: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_patch_field")]
+    pub placement: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_patch_field")]
+    pub kills: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_patch_field")]
+    pub assists: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_patch_field")]
+    pub knocks: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_patch_field")]
+    pub damage: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_patch_field")]
+    pub rank_tier: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_patch_field")]
+    pub rank_points: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_patch_field")]
+    pub rp_delta: Option<Option<i64>>,
+    pub account_name: Option<String>,
+}
+
+impl MatchDetailsPatch {
+    fn is_empty(&self) -> bool {
+        self.map_name.is_none()
+            && self.legend.is_none()
+            && self.placement.is_none()
+            && self.kills.is_none()
+            && self.assists.is_none()
+            && self.knocks.is_none()
+            && self.damage.is_none()
+            && self.rank_tier.is_none()
+            && self.rank_points.is_none()
+            && self.rp_delta.is_none()
+            && self.account_name.is_none()
+    }
+
+    fn locks(&self) -> Vec<&'static str> {
+        let mut fields = Vec::new();
+        if self.map_name.is_some() {
+            fields.push("map_name");
+        }
+        if self.legend.is_some() {
+            fields.push("legend");
+        }
+        if self.placement.is_some() {
+            fields.push("placement");
+        }
+        if self.kills.is_some() {
+            fields.push("kills");
+        }
+        if self.assists.is_some() {
+            fields.push("assists");
+        }
+        if self.knocks.is_some() {
+            fields.push("knocks");
+        }
+        if self.damage.is_some() {
+            fields.push("damage");
+        }
+        if self.rank_tier.is_some() {
+            fields.push("rank_tier");
+        }
+        if self.rank_points.is_some() {
+            fields.push("rank_points");
+        }
+        if self.rp_delta.is_some() {
+            fields.push("rp_delta");
+        }
+        if self.account_name.is_some() {
+            fields.push("account_name");
+        }
+        fields
+    }
+}
+
 fn trim_account_name<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     Ok(String::deserialize(deserializer)?.trim().to_owned())
 }
-const MATCH_SELECT: &str = "SELECT id, started_at, ended_at, map_name, mode, legend, video_path, pack_id, status, TRIM(COALESCE(account_name, '')), teammate_1_name, teammate_2_name, needs_review, review_note, review_snapshot_path, capture, edited, rp_source, manual_locks, rank_table_version,video_start_ms, EXISTS(SELECT 1 FROM matches x WHERE x.id<>matches.id AND x.video_path=matches.video_path COLLATE NOCASE) FROM matches";
+const MATCH_SELECT: &str = "SELECT matches.id, matches.started_at, matches.ended_at, matches.map_name, matches.mode, matches.legend, matches.video_path, matches.pack_id, matches.status, TRIM(COALESCE(matches.account_name, '')), matches.teammate_1_name, matches.teammate_2_name, matches.needs_review, matches.review_note, matches.review_snapshot_path, matches.capture, matches.edited, matches.rp_source, matches.manual_locks, matches.rank_table_version,matches.video_start_ms, EXISTS(SELECT 1 FROM matches x WHERE x.id<>matches.id AND x.video_path=matches.video_path COLLATE NOCASE) FROM matches";
 fn decode_match(row: &rusqlite::Row) -> Result<Match> {
     Ok(Match {
         id: row.get(0)?,
@@ -347,6 +436,8 @@ pub struct CombatEvent {
     pub map_y: Option<f64>,
     pub confidence: f64,
     pub counted: bool,
+    #[serde(default)]
+    pub label: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrackPoint {
@@ -420,6 +511,12 @@ pub struct Review {
     #[serde(default)]
     pub squad_members: Vec<SquadMember>,
 }
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MatchListRow {
+    pub game: Match,
+    pub stats: Option<Stats>,
+    pub deaths: usize,
+}
 #[derive(Default, Clone, Copy)]
 pub struct Filter<'a> {
     pub map_name: Option<&'a str>,
@@ -454,6 +551,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("010.sql"),
     include_str!("011.sql"),
     include_str!("012.sql"),
+    include_str!("013.sql"),
 ];
 const CURRENT_SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -556,6 +654,81 @@ fn remove_media_file(path: &Path, extensions: &[&str]) -> Result<()> {
             path.display()
         ))),
     }
+}
+
+fn bookmark_event_id(timestamp_ms: i64, label: &str) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in label.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("bookmark-{timestamp_ms}-{hash:016x}")
+}
+
+fn read_sidecar_bookmarks(video_path: Option<&str>) -> Result<Vec<CombatEvent>> {
+    let Some(video_path) = video_path.filter(|path| !path.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let path = Path::new(video_path).with_extension("bookmarks.json");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(migration_error(format!(
+                "读取书签文件 {} 失败: {error}",
+                path.display()
+            )));
+        }
+    };
+    let marks: Vec<(u64, String)> = match serde_json::from_slice(&bytes) {
+        Ok(marks) => marks,
+        Err(_) => return Ok(Vec::new()),
+    };
+    Ok(marks
+        .into_iter()
+        .filter_map(|(timestamp, label)| {
+            let timestamp_ms = i64::try_from(timestamp).ok()?;
+            let label = label.trim().to_owned();
+            let label = if label.is_empty() {
+                "高光书签".into()
+            } else {
+                label
+            };
+            Some(CombatEvent {
+                id: bookmark_event_id(timestamp_ms, &label),
+                timestamp_ms,
+                kind: "bookmark".into(),
+                confidence: 1.0,
+                counted: false,
+                label: Some(label),
+                ..Default::default()
+            })
+        })
+        .collect())
+}
+
+fn merge_bookmark_events(events: &mut Vec<CombatEvent>, bookmarks: Vec<CombatEvent>) {
+    if bookmarks.is_empty() {
+        return;
+    }
+    let mut ids: std::collections::HashSet<String> =
+        events.iter().map(|event| event.id.clone()).collect();
+    let mut keys: std::collections::HashSet<(i64, String)> = events
+        .iter()
+        .filter(|event| event.kind == "bookmark")
+        .map(|event| (event.timestamp_ms, event.label.clone().unwrap_or_default()))
+        .collect();
+    for event in bookmarks {
+        let key = (event.timestamp_ms, event.label.clone().unwrap_or_default());
+        if ids.insert(event.id.clone()) && keys.insert(key) {
+            events.push(event);
+        }
+    }
+    events.sort_by(|a, b| {
+        a.timestamp_ms
+            .cmp(&b.timestamp_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 pub struct Store(Connection, std::collections::HashMap<String, i64>);
@@ -746,12 +919,17 @@ impl Store {
             }
         }
         {
+            let mut events = bundle.combat_events.clone();
+            merge_bookmark_events(
+                &mut events,
+                read_sidecar_bookmarks(m.video_path.as_deref())?,
+            );
             let mut stmt = tx.prepare(
                 "INSERT INTO combat_events
-                (match_id, id, timestamp_ms, kind, map_x, map_y, confidence, counted)
-                VALUES (?,?,?,?,?,?,?,?)",
+                (match_id, id, timestamp_ms, kind, map_x, map_y, confidence, counted, label)
+                VALUES (?,?,?,?,?,?,?,?,?)",
             )?;
-            for v in bundle.combat_events.iter() {
+            for v in &events {
                 stmt.execute(params![
                     m.id,
                     v.id,
@@ -760,7 +938,8 @@ impl Store {
                     v.map_x,
                     v.map_y,
                     v.confidence,
-                    v.counted
+                    v.counted,
+                    v.label
                 ])?;
             }
         }
@@ -901,9 +1080,6 @@ impl Store {
         {
             return Ok(false);
         }
-        if is_edited(&tx, id)? {
-            return Ok(false);
-        }
         let current = read_stats(&tx, id)?.unwrap_or_default();
         let current_source = tx
             .query_row("SELECT rp_source FROM matches WHERE id=?", [id], |row| {
@@ -911,6 +1087,19 @@ impl Store {
             })
             .optional()?
             .unwrap_or_else(|| "unknown".into());
+        let manual_locks = tx
+            .query_row("SELECT manual_locks FROM matches WHERE id=?", [id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+            .unwrap_or_default();
+        if current_source == "manual"
+            || ["rank_tier", "rank_points", "rp_delta", "rp_source"]
+                .iter()
+                .any(|field| field_locked(&manual_locks, field))
+        {
+            return Ok(false);
+        }
         let protect_verified = current_source == "verified_ranked_page"
             && source != "verified_ranked_page"
             && current.rp_delta.is_some();
@@ -1026,6 +1215,169 @@ impl Store {
             self.notify_hwapex_outbox();
         }
         Ok(changed)
+    }
+
+    pub fn patch_match_details(&mut self, id: &str, patch: &MatchDetailsPatch) -> Result<bool> {
+        let tx = self
+            .0
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(game) = tx
+            .query_row(&format!("{MATCH_SELECT} WHERE id=?"), [id], decode_match)
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        if patch.is_empty() {
+            return Ok(true);
+        }
+        let current = read_stats(&tx, id)?.unwrap_or_default();
+        let base = &patch.base;
+        let conflict = (patch.map_name.is_some() && game.map_name != base.map_name)
+            || (patch.legend.is_some() && game.legend != base.legend)
+            || (patch.account_name.is_some() && game.account_name != base.account_name.trim())
+            || (patch.placement.is_some() && current.placement != base.placement)
+            || (patch.kills.is_some() && current.kills != base.kills)
+            || (patch.assists.is_some() && current.assists != base.assists)
+            || (patch.knocks.is_some() && current.knocks != base.knocks)
+            || (patch.damage.is_some() && current.damage != base.damage)
+            || (patch.rank_tier.is_some()
+                && current.rank_tier.as_deref()
+                    != base
+                        .rank_tier
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty()))
+            || (patch.rank_points.is_some() && current.rank_points != base.rank_points)
+            || (patch.rp_delta.is_some() && current.rp_delta != base.rp_delta);
+        if conflict {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "对局的这些字段已被其他识别结果更新，请重新打开编辑后再保存".into(),
+            ));
+        }
+
+        let mut stats = current.clone();
+        if let Some(value) = patch.placement {
+            stats.placement = value;
+        }
+        if let Some(value) = patch.kills {
+            stats.kills = value;
+        }
+        if let Some(value) = patch.assists {
+            stats.assists = value;
+        }
+        if let Some(value) = patch.knocks {
+            stats.knocks = value;
+        }
+        if let Some(value) = patch.damage {
+            stats.damage = value;
+        }
+        if let Some(value) = &patch.rank_tier {
+            stats.rank_tier = value
+                .as_deref()
+                .map(str::trim)
+                .filter(|tier| !tier.is_empty())
+                .map(str::to_owned);
+        }
+        if let Some(value) = patch.rank_points {
+            stats.rank_points = value;
+        }
+        if let Some(value) = patch.rp_delta {
+            stats.rp_delta = value;
+        }
+        let legacy = game.rank_table_version == "legacy_v1";
+        if non_ranked_mode(&game.mode)
+            && (patch.rank_tier.is_some()
+                || patch.rank_points.is_some()
+                || patch.rp_delta.is_some())
+        {
+            stats.rank_tier = None;
+            stats.rank_points = None;
+            stats.rp_delta = None;
+        }
+        if !legacy
+            && (stats
+                .rank_points
+                .is_some_and(|points| points < minimum_rank_points(stats.rank_tier.as_deref()))
+                || stats.rank_tier.as_deref().is_some_and(|tier| {
+                    stats
+                        .rank_points
+                        .is_some_and(|points| !apex_rank::contains(tier, points))
+                }))
+        {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "总 RP 与所选段位不符，低于 1000 请明确选择菜鸟段位".into(),
+            ));
+        }
+        if !legacy {
+            let sanitized = stats.clone().sanitized();
+            if sanitized.rp_delta != stats.rp_delta {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "RP 变化与排名和击杀数据冲突".into(),
+                ));
+            }
+            stats = sanitized;
+        }
+
+        let dirty = patch.locks();
+        let rank_dirty = dirty
+            .iter()
+            .any(|field| matches!(*field, "rank_tier" | "rank_points" | "rp_delta"));
+        let mut locks: Vec<String> = game
+            .manual_locks
+            .split(',')
+            .filter(|field| !field.is_empty())
+            .map(str::to_owned)
+            .collect();
+        for field in dirty {
+            if !locks.iter().any(|locked| locked == field) {
+                locks.push(field.into());
+            }
+        }
+        let locks = locks.join(",");
+        let map_name = patch.map_name.as_deref().map(str::trim);
+        let legend = patch.legend.as_deref().map(str::trim);
+        let account_name = patch.account_name.as_deref().map(str::trim);
+        tx.execute(
+            "UPDATE matches SET map_name=COALESCE(?2,map_name),
+                legend=COALESCE(?3,legend),account_name=COALESCE(?4,account_name),
+                edited=1,rp_source=?5,manual_locks=?6,needs_review=0,review_note=NULL
+             WHERE id=?1",
+            params![
+                id,
+                map_name,
+                legend,
+                account_name,
+                if rank_dirty {
+                    "manual"
+                } else {
+                    &game.rp_source
+                },
+                locks
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO match_stats
+                (match_id,placement,kills,assists,knocks,damage,rank_tier,rank_points,rp_delta)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(match_id) DO UPDATE SET
+                placement=excluded.placement,kills=excluded.kills,assists=excluded.assists,
+                knocks=excluded.knocks,damage=excluded.damage,rank_tier=excluded.rank_tier,
+                rank_points=excluded.rank_points,rp_delta=excluded.rp_delta",
+            params![
+                id,
+                stats.placement,
+                stats.kills,
+                stats.assists,
+                stats.knocks,
+                stats.damage,
+                stats.rank_tier,
+                stats.rank_points,
+                stats.rp_delta
+            ],
+        )?;
+        hwapex::cancel_pending(&tx, id)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn update_match_details(&mut self, id: &str, details: &MatchDetails) -> Result<bool> {
@@ -1148,24 +1500,17 @@ impl Store {
         points: i64,
     ) -> Result<bool> {
         let tx = self.0.transaction()?;
-        let Some((edited, source, locks)) = tx
+        let Some((source, locks)) = tx
             .query_row(
-                "SELECT edited,rp_source,manual_locks FROM matches WHERE id=?",
+                "SELECT rp_source,manual_locks FROM matches WHERE id=?",
                 [id],
-                |r| {
-                    Ok((
-                        r.get::<_, bool>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                },
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?
         else {
             return Ok(false);
         };
-        let protected = edited
-            || matches!(source.as_str(), "manual" | "verified_ranked_page")
+        let protected = matches!(source.as_str(), "manual" | "verified_ranked_page")
             || ["rank_tier", "rank_points", "rp_delta", "rp_source"]
                 .iter()
                 .any(|key| field_locked(&locks, key));
@@ -1189,14 +1534,14 @@ impl Store {
     ) -> Result<bool> {
         let tx = self.0.transaction()?;
         let current = read_stats(&tx, id)?.unwrap_or_default();
-        let (edited, source, locks, mode): (bool, String, String, String) = tx
+        let (source, locks, mode): (String, String, String) = tx
             .query_row(
-                "SELECT edited,rp_source,manual_locks,mode FROM matches WHERE id=?",
+                "SELECT rp_source,manual_locks,mode FROM matches WHERE id=?",
                 [id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?
-            .unwrap_or_else(|| (false, "unknown".into(), String::new(), String::new()));
+            .unwrap_or_else(|| ("unknown".into(), String::new(), String::new()));
         if non_ranked_mode(&mode) {
             return Ok(false);
         }
@@ -1209,8 +1554,7 @@ impl Store {
         }
         let tier = rank_tier.trim();
         let trusted = valid_lobby_rank(tier, rank_points);
-        let protected = edited
-            || matches!(source.as_str(), "manual" | "verified_ranked_page")
+        let protected = matches!(source.as_str(), "manual" | "verified_ranked_page")
             || ["rank_tier", "rank_points", "rp_delta", "rp_source"]
                 .iter()
                 .any(|key| field_locked(&locks, key));
@@ -1371,7 +1715,9 @@ impl Store {
         let mut enqueued = false;
         for id in ids {
             let updated = tx.execute(
-                "UPDATE matches SET account_name=?2 WHERE id=?1 AND edited=0 AND TRIM(COALESCE(account_name,''))='' AND ?2<>''",
+                "UPDATE matches SET account_name=?2 WHERE id=?1 AND edited=0
+                 AND (','||COALESCE(manual_locks,'')||',') NOT LIKE '%,account_name,%'
+                 AND TRIM(COALESCE(account_name,''))='' AND ?2<>''",
                 params![id, account_name.trim()],
             )?;
             if updated == 0 {
@@ -1490,6 +1836,68 @@ impl Store {
             .collect()
     }
 
+    pub fn list_summaries_for_account(
+        &self,
+        filter: Filter,
+        account_name: Option<&str>,
+    ) -> Result<Vec<MatchListRow>> {
+        let base = MATCH_SELECT
+            .strip_suffix(" FROM matches")
+            .unwrap_or(MATCH_SELECT);
+        let sql = format!(
+            "{base}, s.match_id, s.placement, s.kills, s.assists, s.participations,
+                s.damage, s.survival_secs, s.rp_delta, s.rank_tier, s.rank_points, s.knocks,
+                (SELECT COUNT(*) FROM combat_events e WHERE e.match_id=matches.id
+                    AND e.counted=1 AND e.kind='death')
+             FROM matches LEFT JOIN match_stats s ON s.match_id=matches.id
+             WHERE (?1 IS NULL OR matches.map_name=?1)
+                AND (?2 IS NULL OR matches.legend=?2) AND (?3 IS NULL OR matches.mode=?3)
+                AND (?4 IS NULL OR TRIM(COALESCE(matches.account_name,''))=?4)
+             ORDER BY matches.started_at DESC,matches.id"
+        );
+        self.0
+            .prepare(&sql)?
+            .query_map(
+                params![
+                    filter.map_name,
+                    filter.legend,
+                    filter.mode,
+                    account_name.map(str::trim)
+                ],
+                |row| {
+                    let game = decode_match(row)?;
+                    let stats = row
+                        .get::<_, Option<String>>(22)?
+                        .map(|_| -> Result<Stats> {
+                            let stats = Stats {
+                                placement: row.get(23)?,
+                                kills: row.get(24)?,
+                                assists: row.get(25)?,
+                                participations: row.get(26)?,
+                                damage: row.get(27)?,
+                                survival_secs: row.get(28)?,
+                                rp_delta: row.get(29)?,
+                                rank_tier: row.get(30)?,
+                                rank_points: row.get(31)?,
+                                knocks: row.get(32)?,
+                            };
+                            Ok(if game.rank_table_version == "legacy_v1" {
+                                stats
+                            } else {
+                                stats.sanitized()
+                            })
+                        })
+                        .transpose()?;
+                    Ok(MatchListRow {
+                        game,
+                        stats,
+                        deaths: row.get::<_, i64>(33)? as usize,
+                    })
+                },
+            )?
+            .collect()
+    }
+
     pub fn list_accounts(&self) -> Result<Vec<AccountSummary>> {
         self.0
             .prepare(
@@ -1556,7 +1964,12 @@ impl Store {
         }
         hwapex::forget_account(&tx, old_name.trim())?;
         let renamed = tx.execute(
-            "UPDATE matches SET account_name=?2,edited=1 WHERE TRIM(COALESCE(account_name,''))=?1",
+            "UPDATE matches SET account_name=?2,
+                manual_locks=CASE
+                    WHEN (','||COALESCE(manual_locks,'')||',') LIKE '%,account_name,%' THEN manual_locks
+                    WHEN COALESCE(manual_locks,'')='' THEN 'account_name'
+                    ELSE manual_locks||',account_name' END
+             WHERE TRIM(COALESCE(account_name,''))=?1",
             params![old_name.trim(), new_name],
         )?;
         tx.execute(
@@ -1580,9 +1993,9 @@ impl Store {
             return Ok(None);
         };
         let stats = read_stats(&tx, id)?;
-        let combat_events = tx
+        let mut combat_events = tx
             .prepare(
-                "SELECT id, timestamp_ms, kind, map_x, map_y, confidence, counted
+                "SELECT id, timestamp_ms, kind, map_x, map_y, confidence, counted, label
              FROM combat_events
              WHERE match_id=? ORDER BY timestamp_ms, rowid",
             )?
@@ -1595,9 +2008,14 @@ impl Store {
                     map_y: row.get(4)?,
                     confidence: row.get(5)?,
                     counted: row.get(6)?,
+                    label: row.get(7)?,
                 })
             })?
             .collect::<Result<Vec<_>>>()?;
+        merge_bookmark_events(
+            &mut combat_events,
+            read_sidecar_bookmarks(game.video_path.as_deref())?,
+        );
         let track_points = tx
             .prepare(
                 "SELECT timestamp_ms, map_x, map_y, confidence, actor, segment_id FROM track_points
@@ -1813,7 +2231,7 @@ fn backfill_unique_lobby_gap(
     let major = apex_rank::major_floor(rank_tier);
     let mut missing = None;
     let mut known = 0;
-    for (id, delta, edited, source, locks, mode, status, capture, tier, ended_at) in rows {
+    for (id, delta, _edited, source, locks, mode, status, capture, tier, ended_at) in rows {
         if !mode.eq_ignore_ascii_case("ranked")
             || status != "complete"
             || ended_at.is_none()
@@ -1825,18 +2243,18 @@ fn backfill_unique_lobby_gap(
             return Ok(None);
         }
         if let Some(delta) = delta {
-            if !edited
-                && !matches!(
-                    source.as_str(),
-                    "verified_ranked_page" | "lobby_diff" | "manual"
-                )
+            if !matches!(
+                source.as_str(),
+                "verified_ranked_page" | "lobby_diff" | "manual"
+            ) && !field_locked(&locks, "rp_delta")
             {
                 return Ok(None);
             }
             known += delta;
-        } else if edited
-            || source == "verified_ranked_page"
-            || field_locked(&locks, "rp_delta")
+        } else if source == "verified_ranked_page"
+            || ["rank_tier", "rank_points", "rp_delta", "rp_source"]
+                .iter()
+                .any(|field| field_locked(&locks, field))
             || missing.is_some()
         {
             return Ok(None);
@@ -1862,13 +2280,6 @@ fn backfill_unique_lobby_gap(
     )?;
     update_rp_review_note(db, &id, true, false)?;
     Ok(Some(id))
-}
-
-fn is_edited(db: &Connection, id: &str) -> Result<bool> {
-    Ok(db
-        .query_row("SELECT edited FROM matches WHERE id=?", [id], |r| r.get(0))
-        .optional()?
-        .unwrap_or(false))
 }
 
 fn read_stats(db: &Connection, id: &str) -> Result<Option<Stats>> {

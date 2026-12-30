@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Alert,
   Button,
@@ -53,6 +53,37 @@ export type HighlightReelResult = {
   duration_sec: number;
   bytes_written: number;
 };
+
+export type HighlightReelDraft = {
+  customEvents: HighlightReelEvent[];
+  selectedIds: string[];
+  prePaddingS: number;
+  postPaddingS: number;
+  mergeGapS: number;
+  customSeconds: number;
+  customLabel: string;
+  busy: boolean;
+  error: string;
+  result?: HighlightReelResult;
+  initialized: boolean;
+};
+
+export function createHighlightReelDraft(): HighlightReelDraft {
+  return {
+    customEvents: [],
+    selectedIds: [],
+    prePaddingS: DEFAULT_REEL_OPTIONS.prePaddingS,
+    postPaddingS: DEFAULT_REEL_OPTIONS.postPaddingS,
+    mergeGapS: DEFAULT_REEL_OPTIONS.mergeGapS,
+    customSeconds: 0,
+    customLabel: "",
+    busy: false,
+    error: "",
+    initialized: false,
+  };
+}
+
+let nextCustomEventId = 0;
 
 const eventLabels: Record<string, string> = {
   kill: "击杀",
@@ -159,6 +190,8 @@ export default function HighlightReelModal({
   durationMs,
   events,
   onClose,
+  draft,
+  onDraftChange,
 }: {
   open: boolean;
   videoPath?: string | null;
@@ -167,6 +200,10 @@ export default function HighlightReelModal({
   durationMs: number;
   events: Hit[];
   onClose: () => void;
+  draft?: HighlightReelDraft;
+  onDraftChange?: (
+    change: (current: HighlightReelDraft) => HighlightReelDraft,
+  ) => void;
 }) {
   const unknown = segmentStart === null;
   const offsetMs = segmentStart ?? 0;
@@ -180,25 +217,33 @@ export default function HighlightReelModal({
         id: event.id,
         tsS: event.timestamp_ms / 1000,
         kind: event.kind,
-        label: highlightEventLabel(event.kind),
+        label:
+          event.kind === "bookmark"
+            ? event.label?.trim() || "高光书签"
+            : highlightEventLabel(event.kind),
       })),
     [events],
   );
-  const [customEvents, setCustomEvents] = useState<HighlightReelEvent[]>([]);
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [prePaddingS, setPrePaddingS] = useState(
-    DEFAULT_REEL_OPTIONS.prePaddingS,
-  );
-  const [postPaddingS, setPostPaddingS] = useState(
-    DEFAULT_REEL_OPTIONS.postPaddingS,
-  );
-  const [mergeGapS, setMergeGapS] = useState(DEFAULT_REEL_OPTIONS.mergeGapS);
-  const [customSeconds, setCustomSeconds] = useState(0);
-  const [customLabel, setCustomLabel] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [result, setResult] = useState<HighlightReelResult>();
-  const customId = useRef(0);
+  const [localDraft, setLocalDraft] = useState(createHighlightReelDraft);
+  const state = draft ?? localDraft;
+  const updateDraft = (
+    change: (current: HighlightReelDraft) => HighlightReelDraft,
+  ) => {
+    if (onDraftChange) onDraftChange(change);
+    else setLocalDraft(change);
+  };
+  const {
+    customEvents,
+    selectedIds,
+    prePaddingS,
+    postPaddingS,
+    mergeGapS,
+    customSeconds,
+    customLabel,
+    busy,
+    error,
+    result,
+  } = state;
   const allEvents = useMemo(
     () => [...automaticEvents, ...customEvents],
     [automaticEvents, customEvents],
@@ -222,45 +267,81 @@ export default function HighlightReelModal({
     [selectedEvents, durationS, offsetMs, prePaddingS, postPaddingS, mergeGapS],
   );
   const totalDuration = clips.reduce((sum, clip) => sum + clip.durationS, 0);
+  const bookmarkIds = allEvents
+    .filter((event) => event.kind === "bookmark")
+    .map((event) => event.id);
+  const allBookmarksSelected =
+    bookmarkIds.length > 0 &&
+    bookmarkIds.every((id) => selectedIds.includes(id));
 
   useEffect(() => {
-    if (!open) return;
-    setSelectedIds(
-      automaticEvents
-        .filter((event) => ["kill", "elim", "knock"].includes(event.kind))
+    if (!open || state.initialized) return;
+    updateDraft((current) => ({
+      ...current,
+      selectedIds: automaticEvents
+        .filter((event) =>
+          ["kill", "elim", "knock", "bookmark"].includes(event.kind),
+        )
         .map((event) => event.id),
-    );
-    setResult(undefined);
-    setError("");
-  }, [open, automaticEvents]);
+      initialized: true,
+      result: undefined,
+      error: "",
+    }));
+  }, [open, state.initialized, automaticEvents]);
 
-  useEffect(() => {
-    setResult(undefined);
-    setError("");
-  }, [selectedIds, prePaddingS, postPaddingS, mergeGapS]);
+  function changeOption(
+    key: "prePaddingS" | "postPaddingS" | "mergeGapS",
+    value: number,
+  ) {
+    updateDraft((current) => ({
+      ...current,
+      [key]: value,
+      result: undefined,
+      error: "",
+    }));
+  }
 
-  useEffect(() => {
-    setCustomEvents([]);
-    setCustomSeconds(0);
-  }, [videoPath, segmentStart]);
   function selectKinds(kinds?: string[]) {
-    setSelectedIds(
-      allEvents
-        .filter((event) => !kinds || kinds.includes(event.kind))
+    updateDraft((current) => ({
+      ...current,
+      selectedIds: allEvents
+        .filter(
+          (event) =>
+            event.kind !== "bookmark" && (!kinds || kinds.includes(event.kind)),
+        )
         .map((event) => event.id),
-    );
+      result: undefined,
+      error: "",
+    }));
+  }
+
+  function toggleBookmarks(checked: boolean) {
+    const ids = allEvents
+      .filter((event) => event.kind === "bookmark")
+      .map((event) => event.id);
+    updateDraft((current) => ({
+      ...current,
+      selectedIds: checked
+        ? [...new Set([...current.selectedIds, ...ids])]
+        : current.selectedIds.filter((id) => !ids.includes(id)),
+      result: undefined,
+      error: "",
+    }));
   }
 
   function toggleEvent(id: string, checked: boolean) {
-    setSelectedIds((current) =>
-      checked
-        ? [...new Set([...current, id])]
-        : current.filter((x) => x !== id),
-    );
+    updateDraft((current) => ({
+      ...current,
+      selectedIds: checked
+        ? [...new Set([...current.selectedIds, id])]
+        : current.selectedIds.filter((x) => x !== id),
+      result: undefined,
+      error: "",
+    }));
   }
 
   function addCustomEvent() {
-    const id = `custom-${++customId.current}`;
+    const id = `custom-${++nextCustomEventId}`;
     const event: HighlightReelEvent = {
       id,
       tsS: customSeconds + offsetMs / 1000,
@@ -268,34 +349,41 @@ export default function HighlightReelModal({
       label: customLabel.trim() || "自定义高光",
       custom: true,
     };
-    setCustomEvents((current) => [...current, event]);
-    setSelectedIds((current) => [...current, id]);
-    setCustomLabel("");
+    updateDraft((current) => ({
+      ...current,
+      customEvents: [...current.customEvents, event],
+      selectedIds: [...current.selectedIds, id],
+      customLabel: "",
+      result: undefined,
+      error: "",
+    }));
   }
 
   async function runExport() {
-    if (!videoPath || !selectedEvents.length) return;
-    setBusy(true);
-    setError("");
-    setResult(undefined);
+    if (!videoPath || !selectedEvents.length || busy) return;
+    updateDraft((current) => ({
+      ...current,
+      busy: true,
+      error: "",
+      result: undefined,
+    }));
     try {
-      setResult(
-        await exportHighlightReel(
-          videoPath,
-          durationS,
-          selectedEvents,
-          {
-            prePaddingS,
-            postPaddingS,
-            mergeGapS,
-          },
-          offsetMs / 1000,
-        ),
+      const exported = await exportHighlightReel(
+        videoPath,
+        durationS,
+        selectedEvents,
+        {
+          prePaddingS,
+          postPaddingS,
+          mergeGapS,
+        },
+        offsetMs / 1000,
       );
+      updateDraft((current) => ({ ...current, result: exported }));
     } catch (cause) {
-      setError(String(cause));
+      updateDraft((current) => ({ ...current, error: String(cause) }));
     } finally {
-      setBusy(false);
+      updateDraft((current) => ({ ...current, busy: false }));
     }
   }
 
@@ -304,7 +392,7 @@ export default function HighlightReelModal({
     try {
       await invoke("reveal_file_in_explorer", { path: result.output_path });
     } catch (cause) {
-      setError(String(cause));
+      updateDraft((current) => ({ ...current, error: String(cause) }));
     }
   }
 
@@ -375,7 +463,24 @@ export default function HighlightReelModal({
             <Button size="small" onClick={() => selectKinds()}>
               全选战斗事件
             </Button>
-            <Button size="small" onClick={() => setSelectedIds([])}>
+            <Checkbox
+              checked={allBookmarksSelected}
+              disabled={!bookmarkIds.length}
+              onChange={(event) => toggleBookmarks(event.target.checked)}
+            >
+              含高光书签
+            </Checkbox>
+            <Button
+              size="small"
+              onClick={() =>
+                updateDraft((current) => ({
+                  ...current,
+                  selectedIds: [],
+                  result: undefined,
+                  error: "",
+                }))
+              }
+            >
               清空
             </Button>
           </Space>
@@ -398,9 +503,16 @@ export default function HighlightReelModal({
                 <span className="highlight-reel-event-time">
                   {formatReelClock(event.tsS)}
                 </span>
-                <Tag color={eventColors[event.kind] ?? "cyan"}>
-                  {event.label}
-                </Tag>
+                {event.kind === "bookmark" ? (
+                  <>
+                    <Tag color="gold">书签</Tag>
+                    <span>{event.label}</span>
+                  </>
+                ) : (
+                  <Tag color={eventColors[event.kind] ?? "cyan"}>
+                    {event.label}
+                  </Tag>
+                )}
                 {event.custom && <Tag>手动</Tag>}
               </label>
             ))}
@@ -416,14 +528,24 @@ export default function HighlightReelModal({
                 max={Math.max(0, (endMs - offsetMs) / 1000)}
                 precision={1}
                 value={customSeconds}
-                onChange={(value) => setCustomSeconds(value ?? 0)}
+                onChange={(value) =>
+                  updateDraft((current) => ({
+                    ...current,
+                    customSeconds: value ?? 0,
+                  }))
+                }
                 placeholder="时间"
                 suffix="秒"
               />
               <Input
                 aria-label="自定义高光描述"
                 value={customLabel}
-                onChange={(event) => setCustomLabel(event.target.value)}
+                onChange={(event) =>
+                  updateDraft((current) => ({
+                    ...current,
+                    customLabel: event.target.value,
+                  }))
+                }
                 placeholder="例如：残局一打三"
                 maxLength={40}
               />
@@ -454,7 +576,7 @@ export default function HighlightReelModal({
                 max={30}
                 precision={1}
                 value={prePaddingS}
-                onChange={(value) => setPrePaddingS(value ?? 8)}
+                onChange={(value) => changeOption("prePaddingS", value ?? 8)}
               />
             </label>
             <label>
@@ -465,7 +587,7 @@ export default function HighlightReelModal({
                 max={30}
                 precision={1}
                 value={postPaddingS}
-                onChange={(value) => setPostPaddingS(value ?? 4)}
+                onChange={(value) => changeOption("postPaddingS", value ?? 4)}
               />
             </label>
             <label>
@@ -476,7 +598,7 @@ export default function HighlightReelModal({
                 max={30}
                 precision={1}
                 value={mergeGapS}
-                onChange={(value) => setMergeGapS(value ?? 2)}
+                onChange={(value) => changeOption("mergeGapS", value ?? 2)}
               />
             </label>
           </div>

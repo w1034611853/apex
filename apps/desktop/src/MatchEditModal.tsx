@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Alert,
   Button,
@@ -18,6 +18,8 @@ import {
   getMatchSnapshot,
   MatchDetails,
   Row,
+  dirtyMatchDetails,
+  matchDetailsForRow,
   updateMatchDetails,
 } from "./data";
 
@@ -34,6 +36,7 @@ export default function MatchEditModal({
 }) {
   const [form] = Form.useForm<MatchDetails>();
   const [snapshot, setSnapshot] = useState<string | null>(null);
+  const baseline = useRef<MatchDetails | null>(null);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteVideo, setDeleteVideo] = useState(false);
@@ -61,6 +64,13 @@ export default function MatchEditModal({
     match?.game.review_snapshot_path,
   ]);
 
+  useEffect(() => {
+    if (!open || !match) return;
+    const base = matchDetailsForRow(match);
+    baseline.current = base;
+    form.setFieldsValue({ ...base, rank_tier: base.rank_tier ?? "" });
+  }, [open, match?.game.id]);
+
   if (!match) return null;
   const stats = match.stats;
 
@@ -68,16 +78,15 @@ export default function MatchEditModal({
     if (!match) return;
     setSaving(true);
     try {
-      if (
-        !(await updateMatchDetails(match.game.id, {
-          ...values,
-          rank_tier: values.rank_tier ?? "",
-          rank_points: values.rank_points ?? null,
-        }))
-      )
+      const base = baseline.current ?? matchDetailsForRow(match);
+      const patch = dirtyMatchDetails(base, {
+        ...values,
+        rank_tier: values.rank_tier ?? "",
+      });
+      if (!(await updateMatchDetails(match.game.id, patch)))
         throw new Error("未找到对局");
-      await onSaved(values.account_name);
-      message.success("对局数据已更新，编辑字段已人工锁定");
+      await onSaved(patch.account_name ?? base.account_name);
+      message.success("对局数据已更新，本次修改字段已人工锁定");
       onClose();
     } catch (error) {
       const reason = String(error);

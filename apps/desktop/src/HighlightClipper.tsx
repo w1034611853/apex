@@ -5,23 +5,51 @@ import { invoke } from "@tauri-apps/api/core";
 import "./highlight_clipper.css";
 
 export type ClipWindow = { startSec: number; endSec: number };
+export type MediaRange = { startMs: number; endMs: number };
 export type HighlightClipResult = {
   output_path: string;
   duration_sec: number;
   bytes_written: number;
 };
 
+export function originalMediaRange(
+  durationMs: number,
+  offsetMs: number | null = 0,
+  mediaDurationMs?: number,
+): MediaRange {
+  const unknown = offsetMs === null;
+  const startMs = unknown ? 0 : Math.max(0, offsetMs || 0);
+  const logicalEndMs = unknown
+    ? Math.max(0, durationMs)
+    : startMs + Math.max(0, durationMs);
+  const hasMediaDuration =
+    mediaDurationMs != null && Number.isFinite(mediaDurationMs);
+  return {
+    startMs,
+    endMs: unknown
+      ? hasMediaDuration
+        ? Math.max(0, mediaDurationMs)
+        : logicalEndMs
+      : hasMediaDuration
+        ? Math.min(logicalEndMs, Math.max(startMs, mediaDurationMs))
+        : logicalEndMs,
+  };
+}
+
 export function highlightClipWindow(
   timestampMs: number,
   beforeMs = 10_000,
   afterMs = 5_000,
   durationMs?: number,
+  offsetMs: number | null = 0,
+  mediaDurationMs?: number,
 ): ClipWindow {
-  const startMs = Math.max(0, timestampMs - beforeMs);
+  const range = originalMediaRange(durationMs ?? 0, offsetMs, mediaDurationMs);
   const sourceEndMs =
     durationMs == null || !Number.isFinite(durationMs)
       ? Number.POSITIVE_INFINITY
-      : Math.max(0, durationMs);
+      : range.endMs;
+  const startMs = Math.max(range.startMs, timestampMs - beforeMs);
   const endMs = Math.min(timestampMs + afterMs, sourceEndMs);
   return {
     startSec: startMs / 1000,
@@ -92,11 +120,15 @@ export function EventClipButton({
   videoPath,
   timestampMs,
   durationMs,
+  offsetMs = 0,
+  mediaDurationMs,
   label,
 }: {
   videoPath?: string | null;
   timestampMs: number;
   durationMs?: number;
+  offsetMs?: number | null;
+  mediaDurationMs?: number;
   label: string;
 }) {
   const { busy, run } = useClipExport();
@@ -112,7 +144,14 @@ export function EventClipButton({
         videoPath &&
         void run(
           videoPath,
-          highlightClipWindow(timestampMs, 10_000, 5_000, durationMs),
+          highlightClipWindow(
+            timestampMs,
+            10_000,
+            5_000,
+            durationMs,
+            offsetMs,
+            mediaDurationMs,
+          ),
           label,
         )
       }
@@ -139,38 +178,58 @@ export default function HighlightClipper({
   videoPath,
   currentMs,
   durationMs,
+  offsetMs = 0,
+  mediaDurationMs,
 }: {
   videoPath?: string | null;
   currentMs: number;
   durationMs: number;
+  offsetMs?: number | null;
+  mediaDurationMs?: number;
 }) {
   const [preset, setPreset] = useState<Preset>("short");
   const [custom, setCustom] = useState<ClipWindow>({ startSec: 0, endSec: 15 });
   const { busy, run } = useClipExport();
   const selected = presets[preset];
+  const range = originalMediaRange(durationMs, offsetMs, mediaDurationMs);
+  const currentOriginalMs =
+    currentMs + (offsetMs === null ? 0 : (offsetMs ?? 0));
   const window =
     preset === "custom"
       ? custom
       : highlightClipWindow(
-          currentMs,
+          currentOriginalMs,
           selected.before,
           selected.after,
           durationMs,
+          offsetMs,
+          mediaDurationMs,
         );
 
   function selectPreset(value: Preset) {
     setPreset(value);
     if (value === "custom") {
-      const next = highlightClipWindow(currentMs, 10_000, 5_000, durationMs);
+      const next = highlightClipWindow(
+        currentOriginalMs,
+        10_000,
+        5_000,
+        durationMs,
+        offsetMs,
+        mediaDurationMs,
+      );
       setCustom(next);
     }
   }
+  const relative = (seconds: number) =>
+    offsetMs === null ? seconds : seconds - range.startMs / 1000;
+  const absolute = (seconds: number) =>
+    offsetMs === null ? seconds : seconds + range.startMs / 1000;
 
   return (
     <div className="highlight-clip-bar">
       <div className="highlight-clip-heading">
         <Scissors size={15} />
-        <span>截取当前片段</span>
+        <span>截取当前片段{offsetMs === null ? "（原片绝对时间）" : ""}</span>
       </div>
       <Space wrap size={8}>
         <Segmented<Preset>
@@ -187,11 +246,14 @@ export default function HighlightClipper({
             <InputNumber
               aria-label="自定义开始秒数"
               min={0}
-              max={durationMs / 1000}
+              max={(range.endMs - range.startMs) / 1000}
               precision={1}
-              value={custom.startSec}
+              value={relative(custom.startSec)}
               onChange={(value) =>
-                setCustom((current) => ({ ...current, startSec: value ?? 0 }))
+                setCustom((current) => ({
+                  ...current,
+                  startSec: absolute(value ?? 0),
+                }))
               }
               addonBefore="开始"
               suffix="秒"
@@ -199,11 +261,14 @@ export default function HighlightClipper({
             <InputNumber
               aria-label="自定义结束秒数"
               min={0}
-              max={durationMs / 1000}
+              max={(range.endMs - range.startMs) / 1000}
               precision={1}
-              value={custom.endSec}
+              value={relative(custom.endSec)}
               onChange={(value) =>
-                setCustom((current) => ({ ...current, endSec: value ?? 0 }))
+                setCustom((current) => ({
+                  ...current,
+                  endSec: absolute(value ?? 0),
+                }))
               }
               addonBefore="结束"
               suffix="秒"
