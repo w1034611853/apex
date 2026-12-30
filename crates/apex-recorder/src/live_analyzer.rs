@@ -2137,6 +2137,7 @@ pub(crate) struct ReplaySnapshot {
     pub review_image: Option<RgbImage>,
 }
 pub(crate) struct LiveMatchAnalyzer {
+    replay: bool,
     pub(crate) tail_result: Option<summary_ocr::SummaryStats>,
     workers: Vec<thread::JoinHandle<()>>,
     tx: Option<SyncSender<(i64, ReadFrame, bool)>>,
@@ -2209,6 +2210,49 @@ pub(crate) fn should_discard_short_empty_recording(
         || !review.ring_zones.is_empty())
 }
 
+// Keep ownership of late workers across recorder restarts. A single supervisor
+// polls every batch so one stalled OCR call cannot prevent other joins.
+#[derive(Default)]
+struct Reaper {
+    workers: Vec<thread::JoinHandle<()>>,
+    supervisor: Option<thread::JoinHandle<()>>,
+}
+static REAPER: std::sync::Mutex<Reaper> = std::sync::Mutex::new(Reaper {
+    workers: Vec::new(),
+    supervisor: None,
+});
+
+fn reap_later(worker: thread::JoinHandle<()>) {
+    let mut state = REAPER.lock().unwrap();
+    let idle = state.workers.is_empty();
+    state.workers.push(worker);
+    if idle {
+        if let Some(previous) = state.supervisor.take() {
+            let _ = previous.join();
+        }
+        state.supervisor = Some(thread::spawn(|| {
+            loop {
+                {
+                    let mut state = REAPER.lock().unwrap();
+                    for worker in state.workers.extract_if(.., |w| w.is_finished()) {
+                        if worker.join().is_err() {
+                            eprintln!("late worker panicked");
+                        }
+                    }
+                    if state.workers.is_empty() {
+                        return;
+                    }
+                }
+                thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }));
+    }
+}
+
+pub(crate) fn late_workers() -> usize {
+    REAPER.lock().unwrap().workers.len()
+}
+
 pub(crate) fn finish_workers(
     workers: Vec<thread::JoinHandle<()>>,
     deadline: std::time::Instant,
@@ -2219,8 +2263,10 @@ pub(crate) fn finish_workers(
             thread::sleep(std::time::Duration::from_millis(5));
         }
         if !worker.is_finished() {
-            eprintln!("live analyzer drain timeout; waiting for owned worker");
+            eprintln!("worker drain timeout; transferred to reaper");
+            reap_later(worker);
             complete = false;
+            continue;
         }
         if worker.join().is_err() {
             eprintln!("live analyzer panicked");
@@ -2325,6 +2371,7 @@ impl LiveMatchAnalyzer {
             tx: None,
             flash_tx: None,
             tail_tx: None,
+            replay: false,
             tail_result: None,
         }
     }
@@ -2339,14 +2386,26 @@ impl LiveMatchAnalyzer {
         self.flash_tx = None;
         self.tail_tx = None;
     }
-    pub(crate) fn drain(self, start: i64, end: i64, path: &Path) -> Result<ReplaySnapshot> {
-        drop(self.tx);
-        drop(self.flash_tx);
-        drop(self.tail_tx);
-        let incomplete = !finish_workers(
-            self.workers,
-            std::time::Instant::now() + std::time::Duration::from_secs(12),
-        );
+    pub(crate) fn finish_until(&mut self, deadline: std::time::Instant) -> bool {
+        if finish_workers(self.take_workers(), deadline) {
+            return true;
+        }
+        // Never wait for a state lock still held by a timed-out worker.
+        self.state = Default::default();
+        false
+    }
+    pub(crate) fn drain(mut self, start: i64, end: i64, path: &Path) -> Result<ReplaySnapshot> {
+        self.seal();
+        // Offline replay promises exhaustive processing of the input sequence.
+        let incomplete = if self.replay {
+            let mut failed = false;
+            for worker in self.take_workers() {
+                failed |= worker.join().is_err();
+            }
+            failed
+        } else {
+            !self.finish_until(std::time::Instant::now() + std::time::Duration::from_secs(12))
+        };
         let mut s = std::mem::take(&mut *self.state.lock().unwrap());
         if let Some(stats) = self.tail_result {
             s.summary.merge_from(&stats);
@@ -2885,6 +2944,7 @@ impl LiveMatchAnalyzer {
             tail_tx: Some(tail_tx),
             state,
             start,
+            replay,
             tail_result: None,
             workers: vec![event_worker, maps_worker, flash_worker, ocr_worker],
         }

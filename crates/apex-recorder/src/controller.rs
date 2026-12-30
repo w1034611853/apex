@@ -256,6 +256,8 @@ struct LobbyRpTracker {
     history_at: Option<i64>,
     last: Option<apex_vision::lobby::LobbyRank>,
     pending_match: Option<String>,
+    // Unlike the differential, protection lasts for the whole lobby.
+    protected_match: Option<String>,
     active: Option<String>,
     owner: Option<String>,
     after_ms: i64,
@@ -293,6 +295,7 @@ impl LobbyRpTracker {
             self.history_at = None;
             self.last = None;
         }
+        self.protected_match = None;
         self.pending_match = None;
         self.active = Some(id);
         self.image = None;
@@ -305,6 +308,7 @@ impl LobbyRpTracker {
         }
         self.owner = Some(account);
         self.active = None;
+        self.protected_match = Some(id.clone());
         self.pending_match = Some(id);
         self.after_ms = end;
         self.image = image.map(|img| (Instant::now(), std::sync::Arc::new(img)));
@@ -974,7 +978,9 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
     });
     let mut tails = TailBatch::default();
     let mut feed = |t, scene: apex_events::SceneFrame, interrupted: bool| -> Result<()> {
-        let defer = save_tx.depth.load(std::sync::atomic::Ordering::SeqCst) >= 2;
+        let defer = save_tx.depth.load(std::sync::atomic::Ordering::SeqCst)
+            + crate::live_analyzer::late_workers()
+            >= 2;
         sink.defer_analysis(defer);
         sink.lobby_scene(scene.kind == "lobby");
         let boundary = matches!(scene.kind, "lobby" | "pre_match" | "in_match_hud");
@@ -1137,20 +1143,13 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         Ok(())
     })();
     drop(save_tx);
-    save_worker
-        .join()
-        .map_err(|_| anyhow::anyhow!("save worker crashed"))?;
-
-    let until = Instant::now() + Duration::from_secs(3);
-    while !lobby_join.is_finished() && Instant::now() < until {
-        thread::sleep(Duration::from_millis(10));
-    }
-    if !lobby_join.is_finished() {
-        eprintln!("lobby shutdown timed out; joining");
-    }
-    if lobby_join.join().is_err() {
-        eprintln!("lobby worker panicked");
-    }
+    ensure!(
+        crate::live_analyzer::finish_workers(
+            vec![save_worker, lobby_join],
+            Instant::now() + Duration::from_secs(20)
+        ),
+        "save or lobby worker failed to stop within deadline"
+    );
     finish.and(outcome).and(stopped)
 }
 
@@ -1421,11 +1420,7 @@ fn lobby_worker(
                 guard.status.live_lobby_rank_tier = Some(rank.rank_tier.clone());
                 guard.status.live_lobby_rank_points = Some(rank.rank_points);
                 guard.status.live_lobby_observed_at = Some(epoch + t);
-                let account = guard
-                    .session_account_name
-                    .clone()
-                    .or_else(|| guard.lobby_rp.owner.clone())
-                    .unwrap_or_default();
+                let account = guard.lobby_rp.owner.clone().unwrap_or_default();
                 guard.status.live_lobby_account_name =
                     (!account.is_empty()).then_some(account.clone());
                 let mut next = guard.lobby_rp.clone();
@@ -1443,7 +1438,7 @@ fn lobby_worker(
                     image,
                     rank,
                     account,
-                    guard.lobby_rp.pending_match.clone(),
+                    guard.lobby_rp.protected_match.clone(),
                 )
             };
             let result = apex_store::Store::open(&db).and_then(|mut store| {
@@ -1600,12 +1595,16 @@ impl TailBatch {
                 .clone(),
         )
     }
-    fn finish(self, id: &str) -> (Option<apex_vision::summary_ocr::SummaryStats>, bool) {
+    fn finish(
+        self,
+        id: &str,
+        save_deadline: Instant,
+    ) -> (Option<apex_vision::summary_ocr::SummaryStats>, bool) {
         let Some((tx, rx)) = self.channel else {
             return (None, false);
         };
         drop(tx);
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let deadline = save_deadline.min(Instant::now() + Duration::from_secs(6));
         let joined = crate::live_analyzer::finish_workers(self.readers, deadline);
         let mut best = None;
         let mut completed = std::collections::HashSet::new();
@@ -1726,23 +1725,23 @@ fn start_save_worker(c: &RecorderConfig, s: &Shared) -> (SaveQueue, thread::Join
     };
     let c = c.clone();
     let s = s.clone();
+    let owner_pid = s.lock().unwrap().session_account_pid;
     let worker = thread::spawn(move || {
         for (queued, mut job) in rx {
             if queued.elapsed() > Duration::from_secs(5) {
                 eprintln!("save backlog {:?}", queued.elapsed());
             }
-            let complete = job.engine.as_mut().is_some_and(|engine| {
-                crate::live_analyzer::finish_workers(
-                    engine.take_workers(),
-                    queued + Duration::from_secs(12),
-                )
-            });
+            let complete = job
+                .engine
+                .as_mut()
+                .is_some_and(|engine| engine.finish_until(queued + Duration::from_secs(12)));
             let owner_generation = job.tails.owner_generation;
             let (tail, uncertain) = job.tails.finish(
                 job.path
                     .file_stem()
                     .and_then(|v| v.to_str())
                     .unwrap_or_default(),
+                queued + Duration::from_secs(12),
             );
             if let Some(engine) = job.engine.as_mut() {
                 engine.tail_result = tail;
@@ -1752,7 +1751,9 @@ fn start_save_worker(c: &RecorderConfig, s: &Shared) -> (SaveQueue, thread::Join
             }
             let saved = if job.outcome == RecordingEnd::NoSamples || !job.path.is_file() {
                 let mut guard = s.lock().unwrap();
-                if owner_generation.is_none_or(|g| g == guard.lobby_rp.generation) {
+                if owner_pid == guard.session_account_pid
+                    && owner_generation.is_none_or(|g| g == guard.lobby_rp.generation)
+                {
                     guard.status.last_live_error =
                         Some(format!("无视频样本或文件: {}", job.path.display()));
                     guard.lobby_save_in_progress = false;
@@ -1770,7 +1771,7 @@ fn start_save_worker(c: &RecorderConfig, s: &Shared) -> (SaveQueue, thread::Join
                     job.marker_count,
                     job.confirmed_hud,
                     job.outcome,
-                    owner_generation,
+                    Some((owner_pid, owner_generation)),
                 )
                 .is_some()
                     && job.outcome == RecordingEnd::Normal
@@ -1838,7 +1839,7 @@ fn persist_recording(
     marker_count: usize,
     confirmed_hud: bool,
     outcome: RecordingEnd,
-    owner_generation: Option<u64>,
+    owner: Option<(Option<u32>, Option<u64>)>,
 ) -> Option<String> {
     let (session_account_name, session_account_quality, session_match_ids) = {
         let guard = s.lock().unwrap();
@@ -1870,14 +1871,19 @@ fn persist_recording(
             }
             let mut guard = s.lock().unwrap();
             let name = &mut snapshot.review.game.account_name;
-            stale = owner_generation.is_some_and(|g| g != guard.lobby_rp.generation)
+            let same_session = owner.is_none_or(|(pid, _)| pid == guard.session_account_pid);
+            stale = !same_session
+                || owner
+                    .and_then(|(_, g)| g)
+                    .is_some_and(|g| g != guard.lobby_rp.generation)
                 || guard.status.output.as_deref().is_some_and(|p| p != path)
                 || guard
                     .lobby_rp
                     .active
                     .as_deref()
                     .is_some_and(|id| Some(id) != path.file_stem().and_then(|s| s.to_str()));
-            if outcome == RecordingEnd::Normal && !stale && !name.is_empty() {
+            // begin advances lobby ownership, but ordered saves still vote within this PID.
+            if outcome == RecordingEnd::Normal && same_session && !name.is_empty() {
                 confirmed = guard
                     .identity_vote
                     .as_ref()
@@ -1885,7 +1891,7 @@ fn persist_recording(
                 guard.identity_vote = Some((name.clone(), snapshot.review.game.id.clone()));
             }
             if outcome == RecordingEnd::Normal
-                && !stale
+                && same_session
                 && let Some(old) = &session_account_name
             {
                 if name.is_empty() {
@@ -1894,16 +1900,18 @@ fn persist_recording(
                         snapshot.account_quality = session_account_quality;
                     }
                 } else if old == name {
-                    guard.account_candidate = None;
+                    if !stale {
+                        guard.account_candidate = None;
+                    }
                     snapshot.account_quality =
                         snapshot.account_quality.max(session_account_quality);
                 } else {
-                    guard.lobby_rp.invalidate();
-                    guard.session_start_ms = Some(end);
-                    if guard.account_candidate.as_ref() == Some(name) {
-                        guard.account_candidate = None;
-                    } else {
-                        guard.account_candidate = Some(name.clone());
+                    if !stale {
+                        guard.lobby_rp.invalidate();
+                        guard.session_start_ms = Some(end);
+                        guard.account_candidate = (!confirmed).then(|| name.clone());
+                    }
+                    if !confirmed {
                         if guard.identity_confirmed {
                             name.clone_from(old);
                         } else {
@@ -1914,7 +1922,7 @@ fn persist_recording(
                 }
             }
             generation = guard.lobby_rp.generation;
-            let conflict = stale || guard.account_candidate.is_some();
+            let conflict = !same_session || (!stale && guard.account_candidate.is_some());
             if !conflict {
                 snapshot.review.game.session_start_ms = guard.session_start_ms;
             }
@@ -1967,15 +1975,16 @@ fn persist_recording(
                 }
                 return None;
             }
-            if !stale && guard.lobby_rp.generation == generation && !account_name.is_empty() {
+            if owner.is_some_and(|(pid, _)| pid != guard.session_account_pid) {
+                return Some(review.game.id);
+            }
+            if !account_name.is_empty() {
                 guard.identity_confirmed |= confirmed;
                 guard.session_account_name = Some(account_name.clone());
                 guard.session_account_quality = account_quality;
             }
             guard.session_match_ids.push(review.game.id.clone());
             status.saved_matches_count += 1;
-            status.last_saved_match_id = Some(review.game.id.clone());
-            status.last_saved_account_name = Some(account_name.clone());
             // The sink path is the recording generation, independent of the DB id.
             if stale
                 || guard.lobby_rp.generation != generation
@@ -1986,6 +1995,8 @@ fn persist_recording(
             {
                 return Some(review.game.id);
             }
+            status.last_saved_match_id = Some(review.game.id.clone());
+            status.last_saved_account_name = Some(account_name.clone());
             guard.lobby_rp.saved(
                 review.game.id.clone(),
                 account_name,
@@ -2050,7 +2061,13 @@ fn persist_recording(
         }
         Ok(None) => {
             eprintln!("已忽略短暂非对局画面并清理录像: {}", path.display());
-            if status.output.as_deref().is_some_and(|p| p != path) {
+            if stale
+                || owner.is_some_and(|(pid, g)| {
+                    pid != guard.session_account_pid
+                        || g.is_some_and(|v| v != guard.lobby_rp.generation)
+                })
+                || status.output.as_deref().is_some_and(|p| p != path)
+            {
                 return None;
             }
             guard.lobby_save_in_progress = false;
@@ -2072,7 +2089,13 @@ fn persist_recording(
             None
         }
         Err(e) => {
-            if status.output.as_deref().is_some_and(|p| p != path) {
+            if stale
+                || owner.is_some_and(|(pid, g)| {
+                    pid != guard.session_account_pid
+                        || g.is_some_and(|v| v != guard.lobby_rp.generation)
+                })
+                || status.output.as_deref().is_some_and(|p| p != path)
+            {
                 return None;
             }
             guard.lobby_save_in_progress = false;
@@ -2096,7 +2119,7 @@ fn update_live_counts(s: &Shared, c: crate::live_analyzer::Counts) {
     } else if c.knocks > status.live_knocks {
         status.toast("knock", "击倒", format!("本局 {} 次", c.knocks))
     }
-    if let Some(name) = guard.session_account_name.clone() {
+    if let Some(name) = guard.lobby_rp.owner.clone().filter(|n| !n.is_empty()) {
         status.live_player_name = Some(name);
     } else if let Some(name) = c
         .player_name
@@ -4711,5 +4734,226 @@ fn failed_mux_takes_priority_over_interruption_and_keeps_existing_file() -> Resu
             .status,
         "finalize_failed"
     );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn same_pid_requeue_protects_and_backfills_identity() -> Result<()> {
+    use crate::live_analyzer::LiveMatchAnalyzer as E;
+    for established in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let cfg = RecorderConfig {
+            db_path: dir.path().join("a.db"),
+            mode: RecordingMode::PerMatch,
+            ..Default::default()
+        };
+        let s = Shared::default();
+        bind_session_pid(&s, 7);
+        let p = |t| dir.path().join(format!("apex-{t}.mp4"));
+        let (q, worker) = start_save_worker(&cfg, &s);
+        begin(&s, p(10), Instant::now());
+        for i in 0..8 {
+            let t = i * 100000 + 10;
+            let e = match (established, i) {
+                (true, 2) => E::spawn_summary_named(t, "WrongName"),
+                (true, _) => E::spawn_summary_named(t, "CorrectName"),
+                (_, 0..=4) => E::spawn_empty(t),
+                (_, 5) => E::spawn_summary_named(t, "WrongName"),
+                _ => E::spawn_summary_named(t, "CorrectName"),
+            };
+            let (release, wait) = std::sync::mpsc::channel();
+            assert!(e.submit_tail(
+                0,
+                Box::new(move || {
+                    wait.recv().unwrap();
+                    Ok(image::GrayImage::new(1, 1))
+                })
+            ));
+            fs::write(p(t), b"fixture")?;
+            markers(&s, &p(t), 60000)?;
+            let owner = s.lock().unwrap().lobby_rp.generation;
+            let (saved, rx) = std::sync::mpsc::sync_channel(1);
+            q.send(SaveJob {
+                outcome: RecordingEnd::Normal,
+                tails: TailBatch {
+                    owner_generation: Some(owner),
+                    ..Default::default()
+                },
+                marker_count: 0,
+                confirmed_hud: true,
+                engine: Some(e),
+                path: p(t),
+                end: t + 60000,
+                saved,
+            })?;
+            if i < 7 && (!established || i >= 2) {
+                begin(&s, p(t + 100000), Instant::now());
+            }
+            release.send(())?;
+            assert!(rx.recv_timeout(Duration::from_secs(4))?);
+            if established && i < 2 {
+                begin(&s, p(t + 100000), Instant::now());
+            }
+        }
+        drop(q);
+        worker.join().unwrap();
+        let mut store = apex_store::Store::open(&cfg.db_path)?;
+        let names = (0..8)
+            .map(|i| {
+                store
+                    .review(&format!("apex-{}", i * 100000 + 10))
+                    .unwrap()
+                    .unwrap()
+                    .game
+                    .account_name
+            })
+            .collect::<Vec<_>>();
+        if established {
+            assert_eq!(names, vec!["CorrectName"; 8]);
+        } else {
+            assert_eq!(&names[..5], &["CorrectName"; 5]);
+            assert_eq!(names[5], "WrongName");
+            assert_eq!(names[7], "CorrectName");
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn timed_out_analyzer_does_not_block_next_save() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = RecorderConfig {
+        db_path: dir.path().join("b.db"),
+        mode: RecordingMode::PerMatch,
+        ..Default::default()
+    };
+    let s = Shared::default();
+    let (q, worker) = start_save_worker(&cfg, &s);
+    let (release, wait) = std::sync::mpsc::channel();
+    let mut rx = Some(wait);
+    let mut receipts = vec![];
+    for t in [10, 100010] {
+        let e = crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(t);
+        if let Some(wait) = rx.take() {
+            assert!(e.submit_tail(
+                0,
+                Box::new(move || {
+                    wait.recv().unwrap();
+                    Ok(image::GrayImage::new(1, 1))
+                })
+            ));
+        }
+        let path = dir.path().join(format!("apex-{t}.mp4"));
+        fs::write(&path, b"fixture")?;
+        let (saved, receipt) = std::sync::mpsc::sync_channel(1);
+        receipts.push(receipt);
+        q.send(SaveJob {
+            outcome: RecordingEnd::Normal,
+            tails: Default::default(),
+            marker_count: 0,
+            confirmed_hud: true,
+            engine: Some(e),
+            path,
+            end: t + 60000,
+            saved,
+        })?;
+    }
+    drop(q);
+    assert!(!receipts[0].recv_timeout(Duration::from_secs(16))?);
+    assert!(receipts[1].recv_timeout(Duration::from_secs(2))?);
+    worker.join().unwrap();
+    let mut store = apex_store::Store::open(&cfg.db_path)?;
+    assert_eq!(
+        store.review("apex-10")?.unwrap().game.status,
+        "pending_analysis"
+    );
+    assert_eq!(
+        store.review("apex-100010")?.unwrap().game.status,
+        "complete"
+    );
+    assert!(crate::live_analyzer::late_workers() > 0);
+    release.send(())?;
+    let until = Instant::now() + Duration::from_secs(3);
+    while crate::live_analyzer::late_workers() > 0 && Instant::now() < until {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(crate::live_analyzer::late_workers(), 0);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn protected_balance_survives_first_lobby_reading() -> Result<()> {
+    struct Panel(Arc<std::sync::atomic::AtomicUsize>);
+    impl apex_vision::summary_ocr::OcrBackend for Panel {
+        fn read(&self, _: &image::GrayImage) -> std::io::Result<String> {
+            Ok(format!(
+                "Platinum I Total RP {}",
+                self.0.load(std::sync::atomic::Ordering::SeqCst)
+            ))
+        }
+    }
+    let temp = tempfile::tempdir()?;
+    let db = temp.path().join("review.db");
+    let shared = Shared::default();
+    bind_session_pid(&shared, 7);
+    let mut store = apex_store::Store::open(&db)?;
+    let sample = |id: &str, start, end, pts, src: &str| apex_store::Review {
+        game: apex_store::Match {
+            id: id.into(),
+            account_name: "A".into(),
+            started_at: start,
+            ended_at: Some(end),
+            mode: "ranked".into(),
+            status: "complete".into(),
+            capture: "live".into(),
+            rp_source: src.into(),
+            session_start_ms: Some(100),
+            ..Default::default()
+        },
+        stats: Some(apex_store::Stats {
+            rp_delta: Some(20),
+            rank_tier: Some("Platinum I".into()),
+            rank_points: pts,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    store.save(&sample(
+        "a",
+        2000,
+        900000,
+        Some(11420),
+        "verified_ranked_page",
+    ))?;
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.status.match_state = "idle".into();
+        guard.lobby_rp.saved("a".into(), "A".into(), 900000, None);
+    }
+    let pts = Arc::new(std::sync::atomic::AtomicUsize::new(11420));
+    let (tx, j) = lobby_worker(db.clone(), shared.clone(), Panel(pts.clone()), 0, Some(7));
+    for t in [900500, 901000, 901500, 902000] {
+        let pts = pts.clone();
+        tx.send((
+            t,
+            Box::new(move || {
+                if t > 901000 {
+                    pts.store(11450, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(image::RgbImage::new(640, 360))
+            }),
+        ))
+        .unwrap();
+    }
+    drop(tx);
+    j.join().unwrap();
+    store.save(&sample("b", 910000, 1800000, None, "ranked_breakdown"))?;
+    let prior = store.review("a")?.unwrap();
+    let next = store.review("b")?.unwrap();
+    assert!(prior.game.needs_review);
+    assert!(shared.lock().unwrap().lobby_rp.quarantined);
+    assert_ne!(next.stats.unwrap().rank_points, Some(11470));
     Ok(())
 }
