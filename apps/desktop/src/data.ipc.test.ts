@@ -25,9 +25,9 @@ test("account IPC preserves empty unclassified names and uses camelCase argument
   });
 });
 
-test("match edits and snapshots use the Tauri IPC contract", async () => {
+test("match edits send only dirty fields and explicit clears over Tauri IPC", async () => {
   vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
-  const details = {
+  const base = {
     map_name: "风暴点",
     legend: "恶灵",
     placement: 2,
@@ -40,29 +40,23 @@ test("match edits and snapshots use the Tauri IPC contract", async () => {
     rp_delta: 128,
     account_name: "MisakaMikoto008",
   };
-  vi.mocked(invoke).mockResolvedValueOnce(true);
-  const { getMatchSnapshot, updateMatchDetails } = await import("./data");
-  await expect(updateMatchDetails("match", details)).resolves.toBe(true);
+  vi.mocked(invoke).mockResolvedValue(true);
+  const { dirtyMatchDetails, getMatchSnapshot, updateMatchDetails } =
+    await import("./data");
+  const legendOnly = dirtyMatchDetails(base, { ...base, legend: "Loba" });
+  expect(legendOnly).toEqual({ base, legend: "Loba" });
+  await expect(updateMatchDetails("match", legendOnly)).resolves.toBe(true);
   expect(invoke).toHaveBeenLastCalledWith("update_match_details", {
     matchId: "match",
-    details,
+    details: legendOnly,
   });
 
-  for (const rank of [
-    { rank_tier: "", rank_points: null },
-    { rank_tier: "Platinum I", rank_points: 10450 },
-  ]) {
-    await updateMatchDetails("match", { ...details, ...rank, kills: 4 });
-    expect(invoke).toHaveBeenLastCalledWith("update_match_details", {
-      matchId: "match",
-      details: {
-        ...details,
-        ...rank,
-        kills: 4,
-        rank_tier: rank.rank_tier || null,
-      },
-    });
-  }
+  const cleared = { base, rank_tier: null, rank_points: null };
+  await updateMatchDetails("match", cleared);
+  expect(invoke).toHaveBeenLastCalledWith("update_match_details", {
+    matchId: "match",
+    details: cleared,
+  });
   vi.mocked(invoke).mockResolvedValueOnce("data:image/jpeg;base64,/9j/");
   await expect(getMatchSnapshot("match")).resolves.toBe(
     "data:image/jpeg;base64,/9j/",

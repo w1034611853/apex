@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, ensure};
-#[cfg(not(target_os = "windows"))]
-use anyhow::bail;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+
+use crate::highlight::{HighlightEvent, PlannedClip, ReelRequest, export_highlight_reel};
 
 pub const MAX_CLIP_SECONDS: f64 = 180.0;
 
@@ -94,182 +94,26 @@ pub fn default_clip_path(
 pub fn clip(request: ClipRequest) -> Result<ClipResult> {
     let request = validate(&request)?;
     let duration_sec = request.end_sec - request.start_sec;
-    let existed = request.output_path.exists();
-    let result = platform::clip(&request);
-    if result.is_err() && !existed {
-        let _ = std::fs::remove_file(&request.output_path);
-    }
-    result?;
-    let bytes_written = std::fs::metadata(&request.output_path)
-        .context("读取剪辑文件信息")?
-        .len();
-    ensure!(bytes_written > 0, "剪辑未生成有效文件");
-    Ok(ClipResult {
+    let result = export_highlight_reel(ReelRequest {
+        source_video: request.source_video,
         output_path: request.output_path,
+        clips: vec![PlannedClip {
+            start_s: request.start_sec,
+            end_s: request.end_sec,
+            duration_s: duration_sec,
+            event_count: 1,
+            events: vec![HighlightEvent {
+                ts_s: request.start_sec,
+                kind: "clip".into(),
+                label: None,
+            }],
+        }],
+    })?;
+    Ok(ClipResult {
+        output_path: result.output_path,
         duration_sec,
-        bytes_written,
+        bytes_written: result.bytes_written,
     })
-}
-
-#[cfg(not(target_os = "windows"))]
-mod platform {
-    use super::*;
-
-    pub fn clip(request: &ClipRequest) -> Result<()> {
-        let output = std::process::Command::new("ffmpeg")
-            .arg("-hide_banner")
-            .arg("-loglevel")
-            .arg("error")
-            .arg("-ss")
-            .arg(format!("{:.3}", request.start_sec))
-            .arg("-i")
-            .arg(&request.source_video)
-            .arg("-t")
-            .arg(format!("{:.3}", request.end_sec - request.start_sec))
-            .arg("-map")
-            .arg("0:v:0")
-            .arg("-map")
-            .arg("0:a?")
-            .arg("-c")
-            .arg("copy")
-            .arg("-avoid_negative_ts")
-            .arg("make_zero")
-            .arg("-movflags")
-            .arg("+faststart")
-            .arg("-y")
-            .arg(&request.output_path)
-            .output()
-            .context("启动 ffmpeg；请安装 ffmpeg 并加入 PATH")?;
-        if !output.status.success() {
-            bail!(
-                "ffmpeg 剪辑失败：{}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        Ok(())
-    }
-}
-
-#[cfg(target_os = "windows")]
-mod platform {
-    use super::*;
-    use apex_pipeline::decode::Runtime;
-    use std::collections::{BTreeMap, BTreeSet};
-    use windows::{
-        Win32::{Media::MediaFoundation::*, System::Com::StructuredStorage::PROPVARIANT},
-        core::{GUID, HSTRING},
-    };
-
-    const ANY_STREAM: u32 = MF_SOURCE_READER_ANY_STREAM.0 as u32;
-    const ALL_STREAMS: u32 = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
-    const ERROR: u32 = MF_SOURCE_READERF_ERROR.0 as u32;
-    const END_OF_STREAM: u32 = MF_SOURCE_READERF_ENDOFSTREAM.0 as u32;
-
-    pub fn clip(request: &ClipRequest) -> Result<()> {
-        let _runtime = Runtime::start()?;
-        let start = (request.start_sec * 10_000_000.0).round() as i64;
-        let end = (request.end_sec * 10_000_000.0).round() as i64;
-        unsafe {
-            let reader =
-                MFCreateSourceReaderFromURL(&HSTRING::from(request.source_video.as_path()), None)
-                    .context("打开源录像")?;
-            reader.SetStreamSelection(ALL_STREAMS, false)?;
-
-            let mut attributes = None;
-            MFCreateAttributes(&mut attributes, 1)?;
-            let attributes = attributes.context("创建写入属性")?;
-            attributes.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
-            let writer = MFCreateSinkWriterFromURL(
-                &HSTRING::from(request.output_path.as_path()),
-                None,
-                &attributes,
-            )
-            .context("创建 MP4 写入器")?;
-
-            let mut streams = BTreeMap::new();
-            let mut video_added = false;
-            let mut video_source = None;
-            let mut audio_added = false;
-            for source_index in 0..16u32 {
-                let Ok(media_type) = reader.GetNativeMediaType(source_index, 0) else {
-                    break;
-                };
-                let major = media_type.GetGUID(&MF_MT_MAJOR_TYPE)?;
-                let should_add = (major == MFMediaType_Video && !video_added)
-                    || (major == MFMediaType_Audio && !audio_added);
-                if !should_add {
-                    continue;
-                }
-                reader.SetStreamSelection(source_index, true)?;
-                let sink_index = writer.AddStream(&media_type)?;
-                writer.SetInputMediaType(sink_index, &media_type, None)?;
-                streams.insert(source_index, sink_index);
-                if major == MFMediaType_Video {
-                    video_added = true;
-                    video_source = Some(source_index);
-                }
-                audio_added |= major == MFMediaType_Audio;
-            }
-            ensure!(video_added, "源录像没有可写入的视频流");
-
-            let position = PROPVARIANT::from(start);
-            reader.SetCurrentPosition(&GUID::default(), &position)?;
-            writer.BeginWriting()?;
-
-            let mut origins = BTreeMap::<u32, i64>::new();
-            let mut finished = BTreeSet::new();
-            let mut video_samples = 0u64;
-            loop {
-                let (mut source_index, mut flags, mut timestamp, mut sample) = (0, 0, 0, None);
-                reader.ReadSample(
-                    ANY_STREAM,
-                    0,
-                    Some(&mut source_index),
-                    Some(&mut flags),
-                    Some(&mut timestamp),
-                    Some(&mut sample),
-                )?;
-                ensure!(flags & ERROR == 0, "读取源录像失败（flags {flags:#x}）");
-                if flags & END_OF_STREAM != 0 {
-                    break;
-                }
-                let Some(sink_index) = streams.get(&source_index).copied() else {
-                    continue;
-                };
-                let Some(sample) = sample else {
-                    continue;
-                };
-                if timestamp >= end {
-                    finished.insert(source_index);
-                    if finished.len() == streams.len() {
-                        break;
-                    }
-                    continue;
-                }
-                let duration = sample.GetSampleDuration().unwrap_or(0);
-                if timestamp + duration <= start {
-                    continue;
-                }
-                let origin = *origins.entry(source_index).or_insert(timestamp);
-                let output_duration = duration.min(end - timestamp).max(1);
-                sample.SetSampleTime((timestamp - origin).max(0))?;
-                sample.SetSampleDuration(output_duration)?;
-                writer.WriteSample(sink_index, &sample)?;
-                if video_source == Some(source_index) {
-                    video_samples += 1;
-                }
-                if timestamp + output_duration >= end {
-                    finished.insert(source_index);
-                    if finished.len() == streams.len() {
-                        break;
-                    }
-                }
-            }
-            ensure!(video_samples > 0, "所选时间范围内没有视频样本");
-            writer.Finalize()?;
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -344,7 +188,7 @@ mod tests {
 
     #[cfg(not(target_os = "windows"))]
     #[test]
-    fn ffmpeg_clip_smoke_test() -> Result<()> {
+    fn arbitrary_gop_cut_reencodes_and_short_audio_does_not_truncate_video() -> Result<()> {
         let available = std::process::Command::new("ffmpeg")
             .arg("-version")
             .output()
@@ -357,17 +201,11 @@ mod tests {
         let source = dir.path().join("source.mp4");
         let status = std::process::Command::new("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
-            .arg("testsrc2=size=320x180:rate=30:duration=2")
-            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
+            .arg("testsrc2=size=320x180:rate=30:duration=4")
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
             .args([
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-shortest",
-                "-y",
+                "-c:v", "libx264", "-g", "120", "-bf", "2", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                "-t", "4", "-y",
             ])
             .arg(&source)
             .status()?;
@@ -375,12 +213,12 @@ mod tests {
         let output = dir.path().join("exports").join("clip.mp4");
         let result = clip(ClipRequest {
             source_video: source,
-            start_sec: 0.25,
-            end_sec: 0.9,
+            start_sec: 1.1,
+            end_sec: 3.5,
             output_path: output,
         })?;
         assert!(result.bytes_written > 0);
-        assert!((result.duration_sec - 0.65).abs() < 0.001);
+        assert!((result.duration_sec - 2.4).abs() < 0.001);
         let probe = std::process::Command::new("ffprobe")
             .args([
                 "-v",
@@ -391,18 +229,30 @@ mod tests {
                 "csv=p=0",
             ])
             .arg(&result.output_path)
-            .output();
-        if let Some(probe) = probe.ok().filter(|output| output.status.success()) {
-            let duration: f64 = String::from_utf8(probe.stdout)
+            .output()?;
+        ensure!(probe.status.success(), "probe exported clip");
+        let duration: f64 = String::from_utf8(probe.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            duration > 2.2 && duration < 2.7,
+            "short audio truncated video: {duration}"
+        );
+        let decoded = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&result.output_path)
+            .args(["-f", "null", "-"])
+            .status()?;
+        ensure!(decoded.success(), "decode exported clip");
+        assert!(
+            !std::fs::read_dir(result.output_path.parent().unwrap())?.any(|entry| entry
                 .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
-            assert!(
-                duration > 0.3 && duration < 1.5,
-                "unexpected duration {duration}"
-            );
-        }
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp.mp4"))
+        );
         Ok(())
     }
 }

@@ -2,7 +2,9 @@
 use anyhow::bail;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DEFAULT_PRE_PADDING_S: f64 = 8.0;
 pub const DEFAULT_POST_PADDING_S: f64 = 4.0;
@@ -194,20 +196,129 @@ pub fn default_highlight_path(source_video: &Path, output_dir: &Path) -> PathBuf
         .join(format!("{stem}_highlight_{timestamp}.mp4"))
 }
 
+static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
+
+struct TempExport {
+    path: PathBuf,
+    published: bool,
+}
+
+impl TempExport {
+    fn new(output_path: &Path) -> Result<Self> {
+        let parent = output_path.parent().unwrap_or_else(|| Path::new("."));
+        let name = output_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("highlight.mp4");
+        for _ in 0..100 {
+            let id = TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!("{}.{}.{}.tmp.mp4", name, std::process::id(), id));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => {
+                    return Ok(Self {
+                        path,
+                        published: false,
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error).context("创建独占临时导出文件"),
+            }
+        }
+        anyhow::bail!("无法创建独占临时导出文件")
+    }
+
+    fn publish(mut self, output_path: &Path) -> Result<()> {
+        validate_mp4_metadata(&self.path)?;
+        atomic_replace(&self.path, output_path)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for TempExport {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn atomic_replace(temp: &Path, output: &Path) -> Result<()> {
+    std::fs::rename(temp, output).context("发布完整导出文件")
+}
+
+#[cfg(target_os = "windows")]
+fn atomic_replace(temp: &Path, output: &Path) -> Result<()> {
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    use windows::core::HSTRING;
+
+    unsafe {
+        MoveFileExW(
+            &HSTRING::from(temp),
+            &HSTRING::from(output),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_mp4_metadata(path: &Path) -> Result<u64> {
+    let mut file = std::fs::File::open(path).context("读取导出文件信息")?;
+    let length = file.metadata()?.len();
+    let mut position = 0u64;
+    let (mut ftyp, mut moov, mut mdat) = (false, false, false);
+    while position + 8 <= length {
+        file.seek(SeekFrom::Start(position))?;
+        let mut header = [0u8; 8];
+        file.read_exact(&mut header)?;
+        let kind = [header[4], header[5], header[6], header[7]];
+        let mut size = u64::from(u32::from_be_bytes(header[..4].try_into().unwrap()));
+        let mut header_size = 8u64;
+        if size == 1 {
+            file.read_exact(&mut header)?;
+            size = u64::from_be_bytes(header);
+            header_size = 16;
+        } else if size == 0 {
+            size = length - position;
+        }
+        ensure!(
+            size >= header_size && position + size <= length,
+            "导出 MP4 原子结构不完整"
+        );
+        match &kind {
+            b"ftyp" => ftyp = true,
+            b"moov" => moov = true,
+            b"mdat" => mdat = true,
+            _ => {}
+        }
+        position += size;
+    }
+    ensure!(
+        position == length && ftyp && moov && mdat,
+        "导出 MP4 缺少必要的封装元数据"
+    );
+    Ok(length)
+}
+
 pub fn export_highlight_reel(request: ReelRequest) -> Result<ReelResult> {
     let request = validate_reel_request(&request)?;
     let duration_sec = planned_duration(&request.clips);
     let clip_count = request.clips.len();
-    let existed = request.output_path.exists();
-    let result = platform::export(&request);
-    if result.is_err() && !existed {
-        let _ = std::fs::remove_file(&request.output_path);
-    }
-    result?;
+    let temp = TempExport::new(&request.output_path)?;
+    let mut temp_request = request.clone();
+    temp_request.output_path = temp.path.clone();
+    platform::export(&temp_request)?;
+    temp.publish(&request.output_path)?;
     let bytes_written = std::fs::metadata(&request.output_path)
-        .context("读取高光文件信息")?
+        .context("读取导出文件信息")?
         .len();
-    ensure!(bytes_written > 0, "高光导出未生成有效文件");
     Ok(ReelResult {
         output_path: request.output_path,
         clip_count,
@@ -246,12 +357,117 @@ fn retime_sample(
     })
 }
 
+#[cfg(any(windows, test))]
+fn aac_average_bytes_per_second(sample_rate: u32, channels: u32, bits: u32) -> Result<u32> {
+    ensure!(
+        matches!(sample_rate, 44_100 | 48_000),
+        "AAC 音频采样率不受支持：{sample_rate} Hz（需要 44100 或 48000 Hz）"
+    );
+    ensure!(bits == 16, "AAC 音频需要 16-bit PCM，当前为 {bits} bit");
+    ensure!(
+        matches!(channels, 1 | 2 | 6),
+        "AAC 音频声道布局不受支持：{channels} 声道（需要单声道、双声道或 5.1 声道）"
+    );
+    Ok(if channels == 6 { 24_000 * 6 } else { 24_000 })
+}
+
 #[cfg(not(target_os = "windows"))]
 mod platform {
     use super::*;
+    use std::process::Command;
 
-    pub fn export(_request: &ReelRequest) -> Result<()> {
-        bail!("高光一键成片目前仅支持 Windows Media Foundation 导出")
+    fn run_ffmpeg(request: &ReelRequest) -> Result<()> {
+        let audio = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=index",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&request.source_video)
+            .output()
+            .context("检查源录像音轨；请安装 ffprobe 并加入 PATH")?;
+        ensure!(
+            audio.status.success(),
+            "检查源录像音轨失败：{}",
+            String::from_utf8_lossy(&audio.stderr).trim()
+        );
+        let has_audio = !String::from_utf8_lossy(&audio.stdout).trim().is_empty();
+        let mut command = Command::new("ffmpeg");
+        command.args(["-hide_banner", "-loglevel", "error"]);
+        if let [clip] = request.clips.as_slice() {
+            command
+                .arg("-ss")
+                .arg(format!("{:.6}", clip.start_s))
+                .arg("-i")
+                .arg(&request.source_video)
+                .arg("-t")
+                .arg(format!("{:.6}", clip.duration_s))
+                .args(["-map", "0:v:0"]);
+            if has_audio {
+                command.args(["-map", "0:a:0"]);
+            }
+        } else {
+            command.arg("-i").arg(&request.source_video);
+            let mut graph = String::new();
+            for (index, clip) in request.clips.iter().enumerate() {
+                graph.push_str(&format!(
+                    "[0:v:0]trim=start={:.6}:end={:.6},setpts=PTS-STARTPTS[v{index}];",
+                    clip.start_s, clip.end_s
+                ));
+                if has_audio {
+                    graph.push_str(&format!(
+                        "[0:a:0]atrim=start={:.6}:end={:.6},asetpts=PTS-STARTPTS[a{index}];",
+                        clip.start_s, clip.end_s
+                    ));
+                }
+            }
+            for index in 0..request.clips.len() {
+                graph.push_str(&format!("[v{index}]"));
+                if has_audio {
+                    graph.push_str(&format!("[a{index}]"));
+                }
+            }
+            graph.push_str(&format!(
+                "concat=n={}:v=1:a={}[v]",
+                request.clips.len(),
+                usize::from(has_audio)
+            ));
+            if has_audio {
+                graph.push_str("[a]");
+            }
+            command
+                .arg("-filter_complex")
+                .arg(graph)
+                .args(["-map", "[v]"]);
+            if has_audio {
+                command.args(["-map", "[a]"]);
+            }
+        }
+        let output = command
+            .args([
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+            ])
+            .args(["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"])
+            .args(["-movflags", "+faststart", "-y"])
+            .arg(&request.output_path)
+            .output()
+            .context("启动 ffmpeg；请安装 ffmpeg 并加入 PATH")?;
+        if !output.status.success() {
+            bail!(
+                "ffmpeg 重编码失败：{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+
+    pub fn export(request: &ReelRequest) -> Result<()> {
+        run_ffmpeg(request)
     }
 }
 
@@ -325,7 +541,22 @@ mod platform {
                         &MFAudioFormat_PCM
                     },
                 )?;
-                reader.SetCurrentMediaType(source_index, None, &decoded)?;
+                if !video {
+                    decoded.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+                    decoded.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
+                    decoded.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+                    decoded.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+                    decoded.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 192_000)?;
+                }
+                let negotiated = reader.SetCurrentMediaType(source_index, None, &decoded);
+                if video {
+                    negotiated?;
+                } else if negotiated.is_err() {
+                    let fallback = MFCreateMediaType()?;
+                    fallback.SetGUID(&MF_MT_MAJOR_TYPE, &major)?;
+                    fallback.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+                    reader.SetCurrentMediaType(source_index, None, &fallback)?;
+                }
                 let input = reader.GetCurrentMediaType(source_index)?;
                 let output = MFCreateMediaType()?;
                 output.SetGUID(&MF_MT_MAJOR_TYPE, &major)?;
@@ -349,16 +580,26 @@ mod platform {
                         .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
                     output.SetUINT32(&MF_MT_AVG_BITRATE, 16_000_000)?;
                 } else {
-                    pcm = Some((
-                        input.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?,
-                        input.GetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT)?,
-                    ));
+                    ensure!(
+                        input.GetGUID(&MF_MT_SUBTYPE)? == MFAudioFormat_PCM,
+                        "无法将源音轨解码为 PCM"
+                    );
+                    let sample_rate = input.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?;
+                    let channels = input.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?;
+                    let bits = input.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE)?;
+                    let bytes_per_second =
+                        aac_average_bytes_per_second(sample_rate, channels, bits)?;
+                    let alignment = input.GetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT)?;
+                    ensure!(
+                        alignment == channels * 2,
+                        "AAC 音频 PCM 块对齐无效：{alignment} 字节，{channels} 声道 {bits} bit"
+                    );
+                    pcm = Some((sample_rate, alignment));
                     output.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
-                    for key in [MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND] {
-                        output.SetUINT32(&key, input.GetUINT32(&key)?)?;
-                    }
+                    output.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels)?;
+                    output.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate)?;
                     output.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-                    output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?;
+                    output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes_per_second)?;
                 }
                 let sink_index = writer.AddStream(&output)?;
                 writer.SetInputMediaType(sink_index, &input, None)?;
@@ -614,6 +855,48 @@ mod tests {
             ..request
         };
         assert!(validate_reel_request(&overwrite).is_err());
+    }
+
+    #[test]
+    fn aac_bitrate_follows_the_negotiated_pcm_layout() {
+        assert_eq!(aac_average_bytes_per_second(48_000, 2, 16).unwrap(), 24_000);
+        assert_eq!(
+            aac_average_bytes_per_second(44_100, 6, 16).unwrap(),
+            144_000
+        );
+        for (rate, channels, bits) in [(32_000, 2, 16), (48_000, 8, 16), (48_000, 2, 24)] {
+            assert!(aac_average_bytes_per_second(rate, channels, bits).is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_temporary_mp4_never_replaces_an_existing_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("reel.mp4");
+        std::fs::write(&output, b"known-good").unwrap();
+        let temp = TempExport::new(&output).unwrap();
+        let temp_path = temp.path.clone();
+        std::fs::write(&temp_path, b"partial").unwrap();
+        assert!(temp.publish(&output).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"known-good");
+        assert!(!temp_path.exists());
+    }
+
+    #[test]
+    fn complete_mp4_atoms_pass_validation_before_publication() {
+        fn atom(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut bytes = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+            bytes.extend(kind);
+            bytes.extend(payload);
+            bytes
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("valid.mp4");
+        let mut bytes = atom(b"ftyp", b"isom");
+        bytes.extend(atom(b"mdat", b"video"));
+        bytes.extend(atom(b"moov", b"metadata"));
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(validate_mp4_metadata(&path).unwrap(), bytes.len() as u64);
     }
 
     #[test]

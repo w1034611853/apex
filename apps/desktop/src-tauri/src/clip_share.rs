@@ -4,10 +4,113 @@ use apex_recorder::highlight::{
     ReelRequest, ReelResult, default_highlight_path, export_highlight_reel as export_reel,
     plan_highlights,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use tauri::AppHandle;
 
 type Result<T> = std::result::Result<T, String>;
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+struct ExportEventKey {
+    ts_s: u64,
+    kind: String,
+    label: Option<String>,
+}
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+struct ExportClipKey {
+    start_s: u64,
+    end_s: u64,
+    events: Vec<ExportEventKey>,
+}
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+enum ExportKey {
+    Clip {
+        source: PathBuf,
+        start_s: u64,
+        end_s: u64,
+        label: String,
+    },
+    Reel {
+        source: PathBuf,
+        clips: Vec<ExportClipKey>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum ExportValue {
+    Clip(ClipResult),
+    Reel(ReelResult),
+}
+
+#[derive(Default)]
+struct ExportTask {
+    result: Mutex<Option<Result<ExportValue>>>,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct CoordinatorState {
+    tasks: HashMap<ExportKey, Arc<ExportTask>>,
+    running: usize,
+}
+
+#[derive(Default)]
+struct ExportCoordinator {
+    state: Mutex<CoordinatorState>,
+    ready: Condvar,
+}
+
+impl ExportCoordinator {
+    fn run(
+        &self,
+        key: ExportKey,
+        operation: impl FnOnce() -> Result<ExportValue>,
+    ) -> Result<ExportValue> {
+        let (task, owner) = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(task) = state.tasks.get(&key) {
+                (task.clone(), false)
+            } else {
+                let task = Arc::new(ExportTask::default());
+                state.tasks.insert(key.clone(), task.clone());
+                (task, true)
+            }
+        };
+        if !owner {
+            let mut result = task.result.lock().unwrap();
+            while result.is_none() {
+                result = task.done.wait(result).unwrap();
+            }
+            return result.as_ref().unwrap().clone();
+        }
+
+        {
+            let mut state = self.state.lock().unwrap();
+            while state.running >= 2 {
+                state = self.ready.wait(state).unwrap();
+            }
+            state.running += 1;
+        }
+        let result = operation();
+        *task.result.lock().unwrap() = Some(result.clone());
+        task.done.notify_all();
+        {
+            let mut state = self.state.lock().unwrap();
+            state.tasks.remove(&key);
+            state.running -= 1;
+        }
+        self.ready.notify_all();
+        result
+    }
+}
+
+fn exports() -> &'static ExportCoordinator {
+    static EXPORTS: OnceLock<ExportCoordinator> = OnceLock::new();
+    EXPORTS.get_or_init(ExportCoordinator::default)
+}
 
 fn output_dir(app: &AppHandle) -> PathBuf {
     crate::desktop::output_dir(app)
@@ -22,14 +125,26 @@ pub async fn export_highlight_clip(
     label: String,
 ) -> Result<ClipResult> {
     let output_path = default_clip_path(&source_video, &output_dir(&app), &label, start_sec);
+    let key = ExportKey::Clip {
+        source: source_video.clone(),
+        start_s: start_sec.to_bits(),
+        end_s: end_sec.to_bits(),
+        label,
+    };
     tauri::async_runtime::spawn_blocking(move || {
-        clip(ClipRequest {
-            source_video,
-            start_sec,
-            end_sec,
-            output_path,
-        })
-        .map_err(|error| format!("{error:#}"))
+        match exports().run(key, || {
+            clip(ClipRequest {
+                source_video,
+                start_sec,
+                end_sec,
+                output_path,
+            })
+            .map(ExportValue::Clip)
+            .map_err(|error| format!("{error:#}"))
+        })? {
+            ExportValue::Clip(result) => Ok(result),
+            ExportValue::Reel(_) => Err("导出任务类型不匹配".into()),
+        }
     })
     .await
     .map_err(|error| error.to_string())?
@@ -89,8 +204,35 @@ pub async fn export_highlight_reel(
             clip.duration_s > 0.
         });
     }
+    let key = ExportKey::Reel {
+        source: request.source_video.clone(),
+        clips: request
+            .clips
+            .iter()
+            .map(|clip| ExportClipKey {
+                start_s: clip.start_s.to_bits(),
+                end_s: clip.end_s.to_bits(),
+                events: clip
+                    .events
+                    .iter()
+                    .map(|event| ExportEventKey {
+                        ts_s: event.ts_s.to_bits(),
+                        kind: event.kind.clone(),
+                        label: event.label.clone(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    };
     tauri::async_runtime::spawn_blocking(move || {
-        export_reel(request).map_err(|error| format!("{error:#}"))
+        match exports().run(key, || {
+            export_reel(request)
+                .map(ExportValue::Reel)
+                .map_err(|error| format!("{error:#}"))
+        })? {
+            ExportValue::Reel(result) => Ok(result),
+            ExportValue::Clip(_) => Err("导出任务类型不匹配".into()),
+        }
     })
     .await
     .map_err(|error| error.to_string())?
@@ -234,6 +376,97 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    fn export_key(id: &str) -> ExportKey {
+        ExportKey::Clip {
+            source: PathBuf::from(format!("{id}.mp4")),
+            start_s: 1.0f64.to_bits(),
+            end_s: 2.0f64.to_bits(),
+            label: id.into(),
+        }
+    }
+
+    fn export_value(id: &str) -> ExportValue {
+        ExportValue::Clip(ClipResult {
+            output_path: PathBuf::from(format!("{id}.mp4")),
+            duration_sec: 1.0,
+            bytes_written: 100,
+        })
+    }
+
+    #[test]
+    fn identical_exports_share_one_running_task() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let coordinator = Arc::new(ExportCoordinator::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let first = {
+            let coordinator = coordinator.clone();
+            let calls = calls.clone();
+            std::thread::spawn(move || {
+                coordinator.run(export_key("same"), || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(export_value("same"))
+                })
+            })
+        };
+        started_rx.recv().unwrap();
+        let second = {
+            let coordinator = coordinator.clone();
+            let calls = calls.clone();
+            std::thread::spawn(move || {
+                coordinator.run(export_key("same"), || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(export_value("duplicate"))
+                })
+            })
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        release_tx.send(()).unwrap();
+        for result in [first.join().unwrap(), second.join().unwrap()] {
+            match result.unwrap() {
+                ExportValue::Clip(result) => {
+                    assert_eq!(result.output_path, PathBuf::from("same.mp4"))
+                }
+                ExportValue::Reel(_) => panic!("wrong task type"),
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn different_exports_are_limited_to_two_concurrent_tasks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let coordinator = Arc::new(ExportCoordinator::default());
+        let active = Arc::new(AtomicUsize::new(0));
+        let maximum = Arc::new(AtomicUsize::new(0));
+        let mut workers = Vec::new();
+        for id in ["a", "b", "c", "d"] {
+            let coordinator = coordinator.clone();
+            let active = active.clone();
+            let maximum = maximum.clone();
+            workers.push(std::thread::spawn(move || {
+                coordinator.run(export_key(id), || {
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    maximum.fetch_max(current, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(50));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(export_value(id))
+                })
+            }));
+        }
+        for worker in workers {
+            worker.join().unwrap().unwrap();
+        }
+        assert_eq!(maximum.load(Ordering::SeqCst), 2);
     }
 
     #[test]

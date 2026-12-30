@@ -5,6 +5,8 @@ import {
   Overview,
   RecordingStatusCard,
   Replay,
+  replayMatchTime,
+  replayMediaTime,
   TacticalViewSwitcher,
   pages,
   tacticalViewReducer,
@@ -139,6 +141,14 @@ test("overview exposes the live lobby rank as an account RP anchor", () => {
   expect(markup).toContain("大厅实时总 RP 锚点");
 });
 
+test("second match playback maps logical time to the original absolute media range", () => {
+  expect(replayMediaTime(0, 1_200_000)).toBe(1_200_000);
+  expect(replayMediaTime(50_000, 1_200_000)).toBe(1_250_000);
+  expect(replayMatchTime(1_250_000, 600_000, 1_200_000)).toBe(50_000);
+  expect(replayMatchTime(1_800_000, 600_000, 1_200_000)).toBe(600_000);
+  expect(replayMatchTime(1_250_000, 2_100_000, null)).toBe(1_250_000);
+});
+
 test("replay renders detected R1-R6 controls and timeline analysis", () => {
   const review = structuredClone(sample[0]) as Review;
   review.ring_zones = Array.from({ length: 6 }, (_, index) => ({
@@ -198,7 +208,12 @@ test("overview labels modes and replay conditionally renders squad cards", () =>
 
   const pubs = structuredClone(sample[0]) as Row;
   pubs.game.mode = "pubs";
-  pubs.stats = { ...pubs.stats!, rank_tier: null, rank_points: null, rp_delta: 0 };
+  pubs.stats = {
+    ...pubs.stats!,
+    rank_tier: null,
+    rank_points: null,
+    rp_delta: 0,
+  };
   const rankedRow = structuredClone(sample[0]) as Row;
   const overview = renderToStaticMarkup(
     <Overview rows={[rankedRow, pubs]} open={() => {}} edit={() => {}} />,

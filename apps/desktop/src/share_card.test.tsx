@@ -116,6 +116,25 @@ test("highlight windows use event lead-in and follow-through with zero clamping"
   });
 });
 
+test("second match event clips use the original media clock", () => {
+  expect(
+    highlightClipWindow(
+      1_250_000,
+      10_000,
+      5_000,
+      600_000,
+      1_200_000,
+      1_800_000,
+    ),
+  ).toEqual({ startSec: 1240, endSec: 1255 });
+});
+
+test("unknown offset clips retain the full original media timeline", () => {
+  expect(
+    highlightClipWindow(1_250_000, 10_000, 5_000, 600_000, null, 2_100_000),
+  ).toEqual({ startSec: 1240, endSec: 1255 });
+});
+
 test("highlight windows respect source duration and the three-minute cap", () => {
   expect(highlightClipWindow(119_000, 20_000, 10_000, 120_000)).toEqual({
     startSec: 99,

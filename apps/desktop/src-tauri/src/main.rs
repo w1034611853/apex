@@ -5,7 +5,9 @@ mod desktop;
 mod hwapex_sync;
 mod media;
 mod window_focus;
-use apex_store::{AccountSummary, Filter, HeatPoint, Match, MatchDetails, Review, Stats, Store};
+use apex_store::{
+    AccountSummary, Filter, HeatPoint, Match, MatchDetailsPatch, MatchListRow, Review, Store,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 use tauri::{AppHandle, Emitter, Manager};
@@ -41,49 +43,34 @@ struct Query {
     legend: Option<String>,
     mode: Option<String>,
 }
-#[derive(Serialize)]
-struct Row {
-    game: Match,
-    stats: Option<Stats>,
-    deaths: usize,
-}
 #[tauri::command]
-fn list_matches(
+async fn list_matches(
     app: AppHandle,
     filter: Option<Query>,
     account_name: Option<String>,
-) -> Result<Vec<Row>> {
-    let q = filter.unwrap_or_default();
-    run(&app, |db, _| {
-        db.list_for_account(
-            Filter {
-                map_name: q.map_name.as_deref(),
-                legend: q.legend.as_deref(),
-                mode: q.mode.as_deref(),
-            },
-            account_name.as_deref(),
-        )?
-        .into_iter()
-        .map(|game| {
-            let deaths = db
-                .review(&game.id)?
-                .unwrap_or_default()
-                .combat_events
-                .iter()
-                .filter(|e| e.counted && e.kind == "death")
-                .count();
-            Ok(Row {
-                stats: db.stats(&game.id)?,
-                game,
-                deaths,
-            })
+) -> Result<Vec<MatchListRow>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let q = filter.unwrap_or_default();
+        run(&app, |db, _| {
+            Ok(db.list_summaries_for_account(
+                Filter {
+                    map_name: q.map_name.as_deref(),
+                    legend: q.legend.as_deref(),
+                    mode: q.mode.as_deref(),
+                },
+                account_name.as_deref(),
+            )?)
         })
-        .collect()
     })
+    .await
+    .map_err(|error| error.to_string())?
 }
 #[tauri::command]
-fn get_stats_overview(app: AppHandle, account_name: Option<String>) -> Result<serde_json::Value> {
-    let rows = list_matches(app, None, account_name)?;
+async fn get_stats_overview(
+    app: AppHandle,
+    account_name: Option<String>,
+) -> Result<serde_json::Value> {
+    let rows = list_matches(app, None, account_name).await?;
     let (mut legends, mut maps) = (BTreeMap::new(), BTreeMap::new());
     let (mut kills, mut deaths, mut wins, mut damage, mut rp, mut n, mut ranked) =
         (0, 0, 0, 0, 0, 0, 0);
@@ -115,16 +102,20 @@ fn get_stats_overview(app: AppHandle, account_name: Option<String>) -> Result<se
     )
 }
 #[tauri::command]
-fn get_match_review(app: AppHandle, match_id: String) -> Result<Review> {
-    run(&app, |db, _| {
-        let r = db
-            .review(&match_id)?
-            .ok_or_else(|| anyhow::anyhow!("未找到对局"))?;
-        if let Some(path) = &r.game.video_path {
-            app.asset_protocol_scope().allow_file(path)?;
-        }
-        Ok(r)
+async fn get_match_review(app: AppHandle, match_id: String) -> Result<Review> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run(&app, |db, _| {
+            let r = db
+                .review(&match_id)?
+                .ok_or_else(|| anyhow::anyhow!("未找到对局"))?;
+            if let Some(path) = &r.game.video_path {
+                app.asset_protocol_scope().allow_file(path)?;
+            }
+            Ok(r)
+        })
     })
+    .await
+    .map_err(|error| error.to_string())?
 }
 fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -162,9 +153,13 @@ fn map_image_data_url_uses_standard_base64() {
     );
 }
 #[tauri::command]
-fn update_match_details(app: AppHandle, match_id: String, details: MatchDetails) -> Result<bool> {
+fn update_match_details(
+    app: AppHandle,
+    match_id: String,
+    details: MatchDetailsPatch,
+) -> Result<bool> {
     run(&app, |db, _| {
-        Ok(db.replace_match_details(&match_id, &details)?)
+        Ok(db.patch_match_details(&match_id, &details)?)
     })
 }
 
@@ -219,7 +214,17 @@ fn delete_account(app: AppHandle, account_name: String) -> Result<u64> {
     run(&app, |db, _| Ok(db.delete_account(&account_name)?))
 }
 #[tauri::command]
-fn rename_account(app: AppHandle, old_name: String, new_name: String) -> Result<u64> {
+fn rename_account(
+    app: AppHandle,
+    recorder: Recorder<'_>,
+    old_name: String,
+    new_name: String,
+) -> Result<u64> {
+    let status = recorder.status_snapshot();
+    let saving = status.queue_status.active_video.is_some() || status.queue_status.queued_count > 0;
+    if status.state != "idle" || saving {
+        return Err("请先停止游戏监控并等待保存队列清空，再修改账号名称".into());
+    }
     run(&app, |db, _| Ok(db.rename_account(&old_name, &new_name)?))
 }
 #[tauri::command]

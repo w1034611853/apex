@@ -47,6 +47,23 @@ fn sample(id: &str, map: &str) -> Review {
         squad_members: Vec::new(),
     }
 }
+fn details(review: &Review) -> MatchDetails {
+    let stats = review.stats.clone().unwrap_or_default();
+    MatchDetails {
+        map_name: review.game.map_name.clone(),
+        legend: review.game.legend.clone(),
+        placement: stats.placement,
+        kills: stats.kills,
+        assists: stats.assists,
+        knocks: stats.knocks,
+        damage: stats.damage,
+        rank_tier: stats.rank_tier,
+        rank_points: stats.rank_points,
+        rp_delta: stats.rp_delta,
+        account_name: review.game.account_name.clone(),
+    }
+}
+
 #[test]
 fn reopen_replace_rollback_delete() -> rusqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
@@ -261,6 +278,29 @@ fn filters_and_counts() -> rusqlite::Result<()> {
 }
 
 #[test]
+fn lightweight_list_summaries_agree_with_full_match_details() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let mut review = sample("summary", "Olympus");
+    review.combat_events.push(CombatEvent {
+        id: "uncounted-death".into(),
+        timestamp_ms: 30,
+        kind: "death".into(),
+        counted: false,
+        ..Default::default()
+    });
+    db.save(&review)?;
+    let rows = db.list_summaries_for_account(Filter::default(), None)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].deaths, 1);
+    let detail = db.review("summary")?.unwrap();
+    assert_eq!(rows[0].game, detail.game);
+    assert_eq!(rows[0].stats, detail.stats);
+    assert_eq!(detail.track_points, review.track_points);
+    assert_eq!(detail.ring_zones, review.ring_zones);
+    Ok(())
+}
+
+#[test]
 fn heatmap_excludes_low_confidence_and_extreme_edge_points() -> rusqlite::Result<()> {
     let mut db = Store::open(":memory:")?;
     let mut review = sample("noise", "Olympus");
@@ -334,7 +374,7 @@ fn account_migration_is_safe_for_fresh_and_v3_databases() -> rusqlite::Result<()
     let raw = rusqlite::Connection::open(&fresh)?;
     assert_eq!(
         raw.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
-        12
+        13
     );
     assert_eq!(
         raw.query_row(
@@ -1013,7 +1053,11 @@ fn rename_and_delete_revoke_pending_jobs() -> rusqlite::Result<()> {
     db.save(&r)?;
     db.rename_account("A", "B")?;
     assert_eq!(db.hwapex_outbox_summary(origin, "7")?.pending_count, 0);
-    assert!(db.review("local")?.unwrap().game.edited);
+    assert!(!db.review("local")?.unwrap().game.edited);
+    assert_eq!(
+        db.review("local")?.unwrap().game.manual_locks,
+        "account_name"
+    );
     Ok(())
 }
 
@@ -1498,6 +1542,95 @@ fn full_rank_form_round_trip() -> rusqlite::Result<()> {
 }
 
 #[test]
+fn dirty_legend_patch_preserves_late_rank_and_detects_dirty_field_conflicts() -> rusqlite::Result<()>
+{
+    let mut db = Store::open(":memory:")?;
+    let mut review = sample("dirty", "Olympus");
+    review.stats = Some(Stats {
+        placement: Some(3),
+        kills: Some(3),
+        ..Default::default()
+    });
+    db.save(&review)?;
+    let stale = db.review("dirty")?.unwrap();
+    let base = details(&stale);
+    assert!(db.update_match_ranked_stats("dirty", Some("Platinum II"), Some(10_000), Some(80),)?);
+
+    db.patch_match_details(
+        "dirty",
+        &MatchDetailsPatch {
+            base: base.clone(),
+            legend: Some("Loba".into()),
+            ..Default::default()
+        },
+    )?;
+    let saved = db.review("dirty")?.unwrap();
+    assert_eq!(saved.game.legend, "Loba");
+    assert_eq!(saved.game.manual_locks, "legend");
+    assert_eq!(saved.game.rp_source, "verified_ranked_page");
+    let stats = saved.stats.unwrap();
+    assert_eq!(stats.rank_tier.as_deref(), Some("Platinum II"));
+    assert_eq!(
+        (stats.rank_points, stats.rp_delta),
+        (Some(10_000), Some(80))
+    );
+
+    assert!(
+        db.patch_match_details(
+            "dirty",
+            &MatchDetailsPatch {
+                base: base.clone(),
+                rank_points: Some(Some(9_000)),
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
+    assert_eq!(db.stats("dirty")?.unwrap().rank_points, Some(10_000));
+    assert!(db.update_match_ranked_stats("dirty", Some("Platinum II"), Some(10_050), Some(80),)?);
+    assert_eq!(db.stats("dirty")?.unwrap().rank_points, Some(10_050));
+
+    let current = details(&db.review("dirty")?.unwrap());
+    db.patch_match_details(
+        "dirty",
+        &MatchDetailsPatch {
+            base: current,
+            rank_tier: Some(None),
+            rank_points: Some(None),
+            ..Default::default()
+        },
+    )?;
+    let cleared = db.stats("dirty")?.unwrap();
+    assert_eq!((cleared.rank_tier, cleared.rank_points), (None, None));
+    Ok(())
+}
+
+#[test]
+fn account_rename_locks_only_identity_and_keeps_rank_backfill_enabled() -> rusqlite::Result<()> {
+    let mut db = Store::open(":memory:")?;
+    let mut review = sample("rename-rank", "Olympus");
+    review.game.account_name = "Old".into();
+    review.stats = Some(Stats::default());
+    db.save(&review)?;
+    assert_eq!(db.rename_account("Old", "New")?, 1);
+    let saved = db.review("rename-rank")?.unwrap();
+    assert!(!saved.game.edited);
+    assert_eq!(saved.game.manual_locks, "account_name");
+    assert!(db.update_match_ranked_stats(
+        "rename-rank",
+        Some("Platinum II"),
+        Some(10_000),
+        Some(80),
+    )?);
+    assert_eq!(
+        db.backfill_session_account(&["rename-rank".into()], "Other")?,
+        0
+    );
+    assert_eq!(db.review("rename-rank")?.unwrap().game.account_name, "New");
+    Ok(())
+}
+
+#[test]
 fn squad_members_round_trip_and_empty_legacy_reviews() -> rusqlite::Result<()> {
     let mut db = Store::open(":memory:")?;
     let mut review = sample("squad", "Olympus");
@@ -1588,6 +1721,70 @@ fn explicit_non_ranked_matches_never_write_or_sync_rp() -> rusqlite::Result<()> 
     for mode in ["pubs", "mixtape", "ltm"] {
         assert_eq!(db.stats(mode)?.unwrap().rp_delta, None);
     }
+    Ok(())
+}
+
+#[test]
+fn bookmarks_persist_with_labels_and_legacy_sidecars_merge_without_writes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let database = dir.path().join("review.sqlite");
+    let video = dir.path().join("match.mp4");
+    std::fs::write(&video, b"video")?;
+    std::fs::write(
+        video.with_extension("bookmarks.json"),
+        serde_json::to_vec(&vec![
+            (12_000u64, "残局".to_owned()),
+            (22_000u64, "残局".to_owned()),
+            (12_000u64, "残局".to_owned()),
+        ])?,
+    )?;
+    let mut review = sample("bookmarked", "Olympus");
+    review.game.video_path = Some(video.to_string_lossy().into_owned());
+    review.combat_events.clear();
+    review.stats = Some(Stats {
+        kills: Some(0),
+        ..Default::default()
+    });
+    let mut db = Store::open(&database)?;
+    db.save(&review)?;
+    let saved = db.review("bookmarked")?.unwrap();
+    let bookmarks: Vec<_> = saved
+        .combat_events
+        .iter()
+        .filter(|event| event.kind == "bookmark")
+        .collect();
+    assert_eq!(bookmarks.len(), 2);
+    assert_eq!(bookmarks[0].label.as_deref(), Some("残局"));
+    assert!(bookmarks.iter().all(|event| !event.counted));
+    assert_ne!(bookmarks[0].id, bookmarks[1].id);
+    let stable_ids: Vec<_> = bookmarks.iter().map(|event| event.id.clone()).collect();
+
+    drop(db);
+    let raw = rusqlite::Connection::open(&database)?;
+    raw.execute("DELETE FROM combat_events WHERE kind='bookmark'", [])?;
+    drop(raw);
+    let mut legacy = Store::open(&database)?;
+    let merged = legacy.review("bookmarked")?.unwrap();
+    assert_eq!(merged.combat_events.len(), 2);
+    assert_eq!(
+        merged
+            .combat_events
+            .iter()
+            .map(|event| event.id.clone())
+            .collect::<Vec<_>>(),
+        stable_ids
+    );
+    drop(legacy);
+    assert_eq!(
+        rusqlite::Connection::open(&database)?.query_row(
+            "SELECT COUNT(*) FROM combat_events WHERE kind='bookmark'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?,
+        0,
+        "legacy review merge must be read-only"
+    );
     Ok(())
 }
 

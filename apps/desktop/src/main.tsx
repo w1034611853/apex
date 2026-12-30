@@ -85,7 +85,10 @@ import UpdateModal from "./UpdateModal";
 import CommunityActivationModal from "./CommunityActivationModal";
 import ShareCardModal from "./ShareCardModal";
 import HighlightClipper, { EventClipButton } from "./HighlightClipper";
-import HighlightReelModal from "./HighlightReelModal";
+import HighlightReelModal, {
+  createHighlightReelDraft,
+  type HighlightReelDraft,
+} from "./HighlightReelModal";
 import InteractiveMapViewport from "./InteractiveMapViewport";
 import {
   analyzeRound,
@@ -208,7 +211,10 @@ export function Overview({
             ? a.kd.toFixed(2)
             : "—",
           排位分净变化:
-            !multiple && rows.some((r) => gameMode(r) === "ranked" && r.stats?.rp_delta != null)
+            !multiple &&
+            rows.some(
+              (r) => gameMode(r) === "ranked" && r.stats?.rp_delta != null,
+            )
               ? signed(a.rp)
               : "—",
         }).map(([title, value]) => (
@@ -535,7 +541,30 @@ export function SquadStats({ members }: { members: SquadMember[] }) {
   );
 }
 
-export function Replay({ r }: { r: Review }) {
+export function replayMediaTime(matchMs: number, offsetMs?: number | null) {
+  return Math.max(0, matchMs + (offsetMs === null ? 0 : (offsetMs ?? 0)));
+}
+
+export function replayMatchTime(
+  mediaMs: number,
+  durationMs: number,
+  offsetMs?: number | null,
+) {
+  const relative = mediaMs - (offsetMs === null ? 0 : (offsetMs ?? 0));
+  return Math.max(0, Math.min(durationMs, relative));
+}
+
+export function Replay({
+  r,
+  reelDraft,
+  onReelDraftChange,
+}: {
+  r: Review;
+  reelDraft?: HighlightReelDraft;
+  onReelDraftChange?: (
+    change: (current: HighlightReelDraft) => HighlightReelDraft,
+  ) => void;
+}) {
   const [t, time] = useState(0),
     [playing, play] = useState(false),
     [speed, rate] = useState(1),
@@ -553,10 +582,17 @@ export function Replay({ r }: { r: Review }) {
   const [media, setMedia] = useState<{ path: string; ms: number }>();
   const mapDataUrl = useMapImage(r.game.map_name);
   const path = r.game.video_path;
-  const duration = Math.max(
+  const offsetMs = r.game.video_start_ms;
+  const matchDuration = Math.max(
     1,
     (r.game.ended_at ?? r.game.started_at) - r.game.started_at,
   );
+  const duration =
+    offsetMs === null && media && media.path === path
+      ? media.ms
+      : matchDuration;
+  const eventTime = (event: Hit) =>
+    event.timestamp_ms - (offsetMs === null ? 0 : (offsetMs ?? 0));
   const orderedRings = normalizeRingZones(r.ring_zones);
   useEffect(() => {
     toggle(orderedRings.map((zone) => zone.round));
@@ -585,11 +621,13 @@ export function Replay({ r }: { r: Review }) {
     if (t >= duration) play(false);
   }, [t, duration]);
   function jump(ms: number, id = "") {
+    const target = Math.max(0, Math.min(duration, ms));
     select(id);
-    time(ms);
-    if (video.current) video.current.currentTime = ms / 1000;
+    time(target);
+    if (video.current)
+      video.current.currentTime = replayMediaTime(target, offsetMs) / 1000;
   }
-  const hit = (e: Hit) => jump(seek(e.timestamp_ms), e.id);
+  const hit = (e: Hit) => jump(seek(eventTime(e)), e.id);
   const segments = filterTrackSegments(trackSegments(r.track_points), actors);
   const p = actors.includes("self")
     ? position(
@@ -628,290 +666,334 @@ export function Replay({ r }: { r: Review }) {
         <Card
           title={r.game.map_name}
           extra={
-          <Space direction="vertical" size={4}>
-            <Checkbox.Group
-              options={actorOptions}
-              value={actors}
-              onChange={(values) => toggleActors(values.map(String) as Actor[])}
-            />
-            <Space wrap size={4}>
-              <Segmented
-                size="small"
-                value={ringMode}
-                options={[
-                  { value: "timeline", label: "跟随时间轴" },
-                  { value: "all", label: "显示全部" },
-                ]}
-                onChange={(value) => setRingMode(value as "timeline" | "all")}
+            <Space direction="vertical" size={4}>
+              <Checkbox.Group
+                options={actorOptions}
+                value={actors}
+                onChange={(values) =>
+                  toggleActors(values.map(String) as Actor[])
+                }
               />
-              {orderedRings.map((zone) => (
-                <Tag.CheckableTag
-                  key={zone.round}
-                  checked={rings.includes(zone.round)}
-                  onChange={(checked) => {
-                    toggle((current) =>
-                      checked
-                        ? [...new Set([...current, zone.round])]
-                        : current.filter((round) => round !== zone.round),
-                    );
-                    jump(zone.timestamp_ms, `ring-${zone.round}`);
-                  }}
-                >
-                  R{zone.round}
-                </Tag.CheckableTag>
-              ))}
-            </Space>
-          </Space>
-        }
-      >
-        <InteractiveMapViewport resetKey={r.game.id}>
-          <Grid name={r.game.map_name} mapDataUrl={mapDataUrl}>
-            <svg viewBox="0 0 1000 1000" style={{ overflow: "hidden" }}>
-              {visibleRings.map((z) => {
-                const current = z.round === activeRings.current?.round;
-                const selected = active === `ring-${z.round}`;
-                return (
-                  <Tooltip
-                    key={z.round}
-                    title={`R${z.round} · ${z.source === "full_map" ? "大地图精确标定" : z.source === "minimap_arc" ? "小地图多帧弧线拟合" : "旧记录"}`}
-                  >
-                    <circle
-                      cx={z.center_x}
-                      cy={z.center_y}
-                      r={z.radius}
-                      stroke={
-                        selected ? "#ffffff" : current ? "#f2b84b" : "#78acf5"
-                      }
-                      fill={current ? "#f2b84b0b" : "#569bff09"}
-                      strokeWidth={selected || current ? 4 : 3}
-                      strokeDasharray={current ? undefined : "11 6"}
-                      onClick={() => jump(z.timestamp_ms, `ring-${z.round}`)}
-                    />
-                  </Tooltip>
-                );
-              })}
-              {segments.map(({ actor, segment_id, points }, i) => (
-                <polyline
-                  key={`${actor}:${segment_id}:${i}`}
-                  points={points.map((q) => q.map_x + "," + q.map_y).join(" ")}
-                  stroke={actorStyles[actor].color}
-                  strokeDasharray={actorStyles[actor].dash}
-                  strokeWidth="5"
-                  strokeLinejoin="round"
-                  fill="none"
+              <Space wrap size={4}>
+                <Segmented
+                  size="small"
+                  value={ringMode}
+                  options={[
+                    { value: "timeline", label: "跟随时间轴" },
+                    { value: "all", label: "显示全部" },
+                  ]}
+                  onChange={(value) => setRingMode(value as "timeline" | "all")}
                 />
-              ))}
-              {r.combat_events.map(
-                (e) =>
-                  e.map_x != null &&
-                  e.map_y != null && (
+                {orderedRings.map((zone) => (
+                  <Tag.CheckableTag
+                    key={zone.round}
+                    checked={rings.includes(zone.round)}
+                    onChange={(checked) => {
+                      toggle((current) =>
+                        checked
+                          ? [...new Set([...current, zone.round])]
+                          : current.filter((round) => round !== zone.round),
+                      );
+                      jump(zone.timestamp_ms, `ring-${zone.round}`);
+                    }}
+                  >
+                    R{zone.round}
+                  </Tag.CheckableTag>
+                ))}
+              </Space>
+            </Space>
+          }
+        >
+          <InteractiveMapViewport resetKey={r.game.id}>
+            <Grid name={r.game.map_name} mapDataUrl={mapDataUrl}>
+              <svg viewBox="0 0 1000 1000" style={{ overflow: "hidden" }}>
+                {visibleRings.map((z) => {
+                  const current = z.round === activeRings.current?.round;
+                  const selected = active === `ring-${z.round}`;
+                  return (
                     <Tooltip
-                      key={e.id}
-                      title={
-                        clock(e.timestamp_ms) +
-                        " · " +
-                        (label[e.kind] ?? e.kind)
-                      }
+                      key={z.round}
+                      title={`R${z.round} · ${z.source === "full_map" ? "大地图精确标定" : z.source === "minimap_arc" ? "小地图多帧弧线拟合" : "旧记录"}`}
                     >
                       <circle
-                        className="marker"
-                        cx={e.map_x}
-                        cy={e.map_y}
-                        r={active === e.id ? 23 : 15}
-                        fill={colors[e.kind] ?? "#59ddc3"}
-                        stroke={active === e.id ? "white" : "#151821"}
-                        strokeWidth="5"
-                        onClick={() => hit(e)}
+                        cx={z.center_x}
+                        cy={z.center_y}
+                        r={z.radius}
+                        stroke={
+                          selected ? "#ffffff" : current ? "#f2b84b" : "#78acf5"
+                        }
+                        fill={current ? "#f2b84b0b" : "#569bff09"}
+                        strokeWidth={selected || current ? 4 : 3}
+                        strokeDasharray={current ? undefined : "11 6"}
+                        onClick={() => jump(z.timestamp_ms, `ring-${z.round}`)}
                       />
                     </Tooltip>
-                  ),
+                  );
+                })}
+                {segments.map(({ actor, segment_id, points }, i) => (
+                  <polyline
+                    key={`${actor}:${segment_id}:${i}`}
+                    points={points
+                      .map((q) => q.map_x + "," + q.map_y)
+                      .join(" ")}
+                    stroke={actorStyles[actor].color}
+                    strokeDasharray={actorStyles[actor].dash}
+                    strokeWidth="5"
+                    strokeLinejoin="round"
+                    fill="none"
+                  />
+                ))}
+                {r.combat_events.map(
+                  (e) =>
+                    e.map_x != null &&
+                    e.map_y != null && (
+                      <Tooltip
+                        key={e.id}
+                        title={
+                          clock(eventTime(e)) +
+                          " · " +
+                          (label[e.kind] ?? e.kind)
+                        }
+                      >
+                        <circle
+                          className="marker"
+                          cx={e.map_x}
+                          cy={e.map_y}
+                          r={active === e.id ? 23 : 15}
+                          fill={colors[e.kind] ?? "#59ddc3"}
+                          stroke={active === e.id ? "white" : "#151821"}
+                          strokeWidth="5"
+                          onClick={() => hit(e)}
+                        />
+                      </Tooltip>
+                    ),
+                )}
+                {p && (
+                  <circle
+                    className="pulse"
+                    cx={p.map_x}
+                    cy={p.map_y}
+                    r="13"
+                    fill="white"
+                    stroke="#16bfee"
+                    strokeWidth="6"
+                    pointerEvents="none"
+                  />
+                )}
+              </svg>
+            </Grid>
+          </InteractiveMapViewport>
+          <div className="ring-analysis" aria-label="毒圈轮次分析">
+            <Space wrap size={8}>
+              <Tag color="blue">
+                本局存活至 R
+                {survivedRound(
+                  orderedRings,
+                  (r.stats?.survival_secs ?? duration / 1000) * 1000,
+                )}
+              </Tag>
+              {activeRings.current && (
+                <Tag>当前 R{activeRings.current.round}</Tag>
               )}
-              {p && (
-                <circle
-                  className="pulse"
-                  cx={p.map_x}
-                  cy={p.map_y}
-                  r="13"
-                  fill="white"
-                  stroke="#16bfee"
-                  strokeWidth="6"
-                  pointerEvents="none"
-                />
+              {activeRings.next && (
+                <Tag color="cyan">下一轮 R{activeRings.next.round}</Tag>
               )}
-            </svg>
-          </Grid>
-        </InteractiveMapViewport>
-        <div className="ring-analysis" aria-label="毒圈轮次分析">
-          <Space wrap size={8}>
-            <Tag color="blue">
-              本局存活至 R
-              {survivedRound(
-                orderedRings,
-                (r.stats?.survival_secs ?? duration / 1000) * 1000,
-              )}
-            </Tag>
-            {activeRings.current && (
-              <Tag>当前 R{activeRings.current.round}</Tag>
-            )}
-            {activeRings.next && (
-              <Tag color="cyan">下一轮 R{activeRings.next.round}</Tag>
-            )}
-            <Tag
-              color={
-                ringState === "inside"
-                  ? "green"
+              <Tag
+                color={
+                  ringState === "inside"
+                    ? "green"
+                    : ringState === "outside"
+                      ? "orange"
+                      : "default"
+                }
+              >
+                {ringState === "inside"
+                  ? "圈内"
                   : ringState === "outside"
-                    ? "orange"
-                    : "default"
+                    ? "跑毒中（圈外）"
+                    : "玩家位置未知"}
+              </Tag>
+            </Space>
+            <div className="ring-analysis-rounds">
+              {orderedRings.map((zone, index) => {
+                const analysis = analyzeRound(
+                  zone,
+                  orderedRings[index + 1],
+                  r.track_points,
+                  duration,
+                );
+                return (
+                  <Button
+                    key={zone.round}
+                    size="small"
+                    type={active === `ring-${zone.round}` ? "primary" : "text"}
+                    onClick={() =>
+                      jump(zone.timestamp_ms, `ring-${zone.round}`)
+                    }
+                  >
+                    R{zone.round} ·{" "}
+                    {zone.source === "full_map"
+                      ? "M 精确"
+                      : zone.source === "minimap_arc"
+                        ? "弧线拟合"
+                        : "旧记录"}
+                    {analysis.insideRatio != null &&
+                      ` · 圈内 ${Math.round(analysis.insideRatio * 100)}%`}
+                    {analysis.entryDistance != null &&
+                      analysis.entryDistance > 0 &&
+                      ` · 进圈 ${Math.round(analysis.entryDistance)}`}
+                  </Button>
+                );
+              })}
+            </div>
+          </div>
+        </Card>
+        <Card
+          title="回放时间轴"
+          extra={<Tag>{path && !broken ? "本地视频" : "轨迹模拟"}</Tag>}
+        >
+          {path && !broken && (
+            <video
+              ref={video}
+              src={
+                "__TAURI_INTERNALS__" in window
+                  ? convertFileSrc(path, "apexmedia")
+                  : path
+              }
+              onLoadedMetadata={(e) => {
+                const seconds = e.currentTarget.duration;
+                if (Number.isFinite(seconds) && seconds > 0) {
+                  setMedia({ path, ms: seconds * 1000 });
+                  if (offsetMs !== null && offsetMs !== undefined)
+                    e.currentTarget.currentTime = offsetMs / 1000;
+                  time(
+                    replayMatchTime(
+                      e.currentTarget.currentTime * 1000,
+                      seconds * 1000,
+                      offsetMs,
+                    ),
+                  );
+                }
+              }}
+              onTimeUpdate={(e) => {
+                const mediaMs = e.currentTarget.currentTime * 1000;
+                const endMs = replayMediaTime(matchDuration, offsetMs);
+                if (offsetMs !== null && mediaMs >= endMs) {
+                  e.currentTarget.pause();
+                  e.currentTarget.currentTime = endMs / 1000;
+                  time(matchDuration);
+                  play(false);
+                } else {
+                  time(replayMatchTime(mediaMs, duration, offsetMs));
+                }
+              }}
+              onEnded={() => {
+                time(duration);
+                play(false);
+              }}
+              onError={() => {
+                error(true);
+                message.warning("视频无法播放，已切换到模拟回放");
+              }}
+            />
+          )}
+          <Slider
+            value={t}
+            max={duration}
+            onChange={(v) => jump(v)}
+            tooltip={{ formatter: (v) => clock(v ?? 0) }}
+          />
+          <Space wrap>
+            <Button
+              type="primary"
+              aria-label={playing ? "暂停" : "播放"}
+              icon={playing ? <Pause size={16} /> : <Play size={16} />}
+              onClick={() => {
+                if (t >= duration) jump(0);
+                play(!playing);
+              }}
+            />
+            {clock(t)} / {clock(duration)}
+            <Segmented
+              options={[1, 2, 4].map((value) => ({
+                value,
+                label: value + "×",
+              }))}
+              value={speed}
+              onChange={rate}
+            />
+          </Space>
+          <HighlightClipper
+            videoPath={path}
+            currentMs={t}
+            durationMs={matchDuration}
+            offsetMs={offsetMs}
+            mediaDurationMs={
+              media && media.path === path ? media.ms : undefined
+            }
+          />
+          <div className="events-heading">
+            <h3>战斗事件</h3>
+            <Tooltip
+              title={
+                path
+                  ? "勾选自动打点或添加自定义时间点，合并导出高光视频"
+                  : "此对局没有本地录像"
               }
             >
-              {ringState === "inside"
-                ? "圈内"
-                : ringState === "outside"
-                  ? "跑毒中（圈外）"
-                  : "玩家位置未知"}
-            </Tag>
-          </Space>
-          <div className="ring-analysis-rounds">
-            {orderedRings.map((zone, index) => {
-              const analysis = analyzeRound(
-                zone,
-                orderedRings[index + 1],
-                r.track_points,
-                duration,
-              );
-              return (
-                <Button
-                  key={zone.round}
-                  size="small"
-                  type={active === `ring-${zone.round}` ? "primary" : "text"}
-                  onClick={() => jump(zone.timestamp_ms, `ring-${zone.round}`)}
-                >
-                  R{zone.round} ·{" "}
-                  {zone.source === "full_map"
-                    ? "M 精确"
-                    : zone.source === "minimap_arc"
-                      ? "弧线拟合"
-                      : "旧记录"}
-                  {analysis.insideRatio != null &&
-                    ` · 圈内 ${Math.round(analysis.insideRatio * 100)}%`}
-                  {analysis.entryDistance != null &&
-                    analysis.entryDistance > 0 &&
-                    ` · 进圈 ${Math.round(analysis.entryDistance)}`}
-                </Button>
-              );
-            })}
-          </div>
-        </div>
-      </Card>
-      <Card
-        title="回放时间轴"
-        extra={<Tag>{path && !broken ? "本地视频" : "轨迹模拟"}</Tag>}
-      >
-        {path && !broken && (
-          <video
-            ref={video}
-            src={
-              "__TAURI_INTERNALS__" in window
-                ? convertFileSrc(path, "apexmedia")
-                : path
-            }
-            onDurationChange={(e) => {
-              const seconds = e.currentTarget.duration;
-              if (Number.isFinite(seconds) && seconds > 0)
-                setMedia({ path, ms: seconds * 1000 });
-            }}
-            onTimeUpdate={(e) => time(e.currentTarget.currentTime * 1000)}
-            onEnded={() => play(false)}
-            onError={() => {
-              error(true);
-              message.warning("视频无法播放，已切换到模拟回放");
-            }}
-          />
-        )}
-        <Slider
-          value={t}
-          max={duration}
-          onChange={(v) => jump(v)}
-          tooltip={{ formatter: (v) => clock(v ?? 0) }}
-        />
-        <Space wrap>
-          <Button
-            type="primary"
-            aria-label={playing ? "暂停" : "播放"}
-            icon={playing ? <Pause size={16} /> : <Play size={16} />}
-            onClick={() => {
-              if (t >= duration) jump(0);
-              play(!playing);
-            }}
-          />
-          {clock(t)} / {clock(duration)}
-          <Segmented
-            options={[1, 2, 4].map((value) => ({ value, label: value + "×" }))}
-            value={speed}
-            onChange={rate}
-          />
-        </Space>
-        <HighlightClipper
-          videoPath={path}
-          currentMs={t}
-          durationMs={duration}
-        />
-        <div className="events-heading">
-          <h3>战斗事件</h3>
-          <Tooltip
-            title={
-              path
-                ? "勾选自动打点或添加自定义时间点，合并导出高光视频"
-                : "此对局没有本地录像"
-            }
-          >
-            <Button
-              className="highlight-reel-entry"
-              size="small"
-              icon={<Clapperboard size={15} />}
-              disabled={!path}
-              onClick={() => setReelOpen(true)}
-            >
-              高光一键成片
-            </Button>
-          </Tooltip>
-        </div>
-        <div className="events">
-          {!r.combat_events.length && <Empty />}
-          {r.combat_events.map((e) => (
-            <div className="event-row" key={e.id}>
               <Button
-                block
-                className="event-seek"
-                type={active === e.id ? "primary" : "text"}
-                onClick={() => hit(e)}
+                className="highlight-reel-entry"
+                size="small"
+                icon={<Clapperboard size={15} />}
+                disabled={!path}
+                onClick={() => setReelOpen(true)}
               >
-                {clock(e.timestamp_ms)}{" "}
-                <Tag color={colors[e.kind] ?? "cyan"}>
-                  {label[e.kind] ?? e.kind}
-                </Tag>
-                {e.map_x == null ? "未定位" : "↗"}
+                高光一键成片
               </Button>
-              <EventClipButton
-                videoPath={path}
-                timestampMs={e.timestamp_ms}
-                durationMs={duration}
-                label={label[e.kind] ?? e.kind}
-              />
-            </div>
-          ))}
-        </div>
-      </Card>
-      <HighlightReelModal
-        open={reelOpen}
-        videoPath={path}
-        durationMs={duration}
-        mediaDurationMs={media && media.path === path ? media.ms : undefined}
-        offsetMs={r.game.video_start_ms}
-        events={r.combat_events}
-        onClose={() => setReelOpen(false)}
-      />
+            </Tooltip>
+          </div>
+          <div className="events">
+            {!r.combat_events.length && <Empty />}
+            {r.combat_events.map((e) => (
+              <div className="event-row" key={e.id}>
+                <Button
+                  block
+                  className="event-seek"
+                  type={active === e.id ? "primary" : "text"}
+                  onClick={() => hit(e)}
+                >
+                  {clock(eventTime(e))}{" "}
+                  <Tag color={colors[e.kind] ?? "cyan"}>
+                    {label[e.kind] ?? e.kind}
+                  </Tag>
+                  {e.kind === "bookmark" && e.label && <span>{e.label}</span>}
+                  {e.map_x == null ? "未定位" : "↗"}
+                </Button>
+                <EventClipButton
+                  videoPath={path}
+                  timestampMs={e.timestamp_ms}
+                  durationMs={matchDuration}
+                  offsetMs={offsetMs}
+                  mediaDurationMs={
+                    media && media.path === path ? media.ms : undefined
+                  }
+                  label={label[e.kind] ?? e.kind}
+                />
+              </div>
+            ))}
+          </div>
+        </Card>
+        <HighlightReelModal
+          open={reelOpen}
+          videoPath={path}
+          durationMs={matchDuration}
+          mediaDurationMs={media && media.path === path ? media.ms : undefined}
+          offsetMs={r.game.video_start_ms}
+          events={r.combat_events}
+          onClose={() => setReelOpen(false)}
+          draft={reelDraft}
+          onDraftChange={onReelDraftChange}
+        />
       </div>
     </>
   );
@@ -1803,8 +1885,10 @@ export function App() {
     [settings, configure] = useState<Preferences>(DEFAULT_PREFERENCES),
     [preferencesLoaded, markPreferencesLoaded] = useState(!desktop),
     [history, setHistory] = useState<HistoryState>("loading"),
-    [overviewError, setOverviewError] = useState(""),
     [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [reelDrafts, setReelDrafts] = useState<
+    Record<string, HighlightReelDraft>
+  >({});
   const totalMatches = accounts.reduce(
     (sum, item) => sum + item.match_count,
     0,
@@ -1947,7 +2031,6 @@ export function App() {
   ) {
     const current = nextRequest.current();
     setHistory("loading");
-    setOverviewError("");
     try {
       const accountList = await listAccounts();
       if (!current()) return;
@@ -1969,19 +2052,9 @@ export function App() {
         localStorage.setItem(ACCOUNT_PREFERENCE, nextAccount);
         setAccount(nextAccount);
       }
-      setTotals(undefined);
+      setTotals(data.length ? aggregate(data) : undefined);
       set(data);
       setHistory("ready");
-      // Overview can fall back to aggregate(rows) without blocking the history.
-      if (desktop && data.length) {
-        void invoke<Totals>("get_stats_overview", { accountName: name })
-          .then((summary) => {
-            if (current()) setTotals(summary);
-          })
-          .catch((error) => {
-            if (current()) setOverviewError(String(error));
-          });
-      }
       setRevision((value) => value + 1);
       if (
         ready &&
@@ -2032,11 +2105,14 @@ export function App() {
   }, [account]);
   useEffect(() => {
     let live = true;
-    show(undefined);
-    if (page === "1" && id)
+    if (page === "1" && id) {
+      show((current) => (current?.game.id === id ? current : undefined));
       review(id)
         .then((data) => live && show(data))
         .catch(fail);
+    } else {
+      show(undefined);
+    }
     return () => {
       live = false;
     };
@@ -2245,13 +2321,6 @@ export function App() {
           </Empty>
         ) : page === "0" ? (
           <>
-            {overviewError && (
-              <Alert
-                type="warning"
-                showIcon
-                message={`概览统计异常，已按对局列表计算：${overviewError}`}
-              />
-            )}
             <Overview
               rows={rows}
               open={open}
@@ -2325,7 +2394,21 @@ export function App() {
                     </Tag>
                   )}
                 </div>
-                {r && <Replay key={r.game.id} r={r} />}
+                {r && (
+                  <Replay
+                    key={r.game.id}
+                    r={r}
+                    reelDraft={reelDrafts[r.game.id]}
+                    onReelDraftChange={(change) =>
+                      setReelDrafts((current) => ({
+                        ...current,
+                        [r.game.id]: change(
+                          current[r.game.id] ?? createHighlightReelDraft(),
+                        ),
+                      }))
+                    }
+                  />
+                )}
               </>
             )}
           </>
