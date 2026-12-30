@@ -1838,7 +1838,7 @@ fn persist_recording(
     end: i64,
     marker_count: usize,
     confirmed_hud: bool,
-    outcome: RecordingEnd,
+    mut outcome: RecordingEnd,
     owner: Option<(Option<u32>, Option<u64>)>,
 ) -> Option<String> {
     let (session_account_name, session_account_quality, session_match_ids) = {
@@ -1858,6 +1858,9 @@ fn persist_recording(
         .and_then(|engine| engine.finalize_with_snapshot(path, end, None))
         .and_then(|mut snapshot| {
             ensure!(outcome != RecordingEnd::NoSamples, "no video samples");
+            if snapshot.incomplete && outcome == RecordingEnd::Normal {
+                outcome = RecordingEnd::Pending;
+            }
 
             if outcome != RecordingEnd::Normal {
                 snapshot.review.game.status = match outcome {
@@ -1985,6 +1988,8 @@ fn persist_recording(
             }
             guard.session_match_ids.push(review.game.id.clone());
             status.saved_matches_count += 1;
+            status.last_saved_match_id = Some(review.game.id.clone());
+            status.last_saved_account_name = Some(account_name.clone());
             // The sink path is the recording generation, independent of the DB id.
             if stale
                 || guard.lobby_rp.generation != generation
@@ -1995,8 +2000,6 @@ fn persist_recording(
             {
                 return Some(review.game.id);
             }
-            status.last_saved_match_id = Some(review.game.id.clone());
-            status.last_saved_account_name = Some(account_name.clone());
             guard.lobby_rp.saved(
                 review.game.id.clone(),
                 account_name,
@@ -4955,5 +4958,123 @@ fn protected_balance_survives_first_lobby_reading() -> Result<()> {
     assert!(prior.game.needs_review);
     assert!(shared.lock().unwrap().lobby_rp.quarantined);
     assert_ne!(next.stats.unwrap().rank_points, Some(11470));
+    Ok(())
+}
+
+#[test]
+fn manual_timeout_preserves_known_identity_without_ready_notification() -> Result<()> {
+    use crate::live_analyzer::LiveMatchAnalyzer as E;
+    let dir = tempfile::tempdir()?;
+    let cfg = RecorderConfig {
+        db_path: dir.path().join("manual.db"),
+        mode: RecordingMode::FullSession,
+        ..Default::default()
+    };
+    let s = Shared::default();
+    bind_session_pid(&s, 7);
+    let p = dir.path().join("apex-10000.mp4");
+    fs::write(&p, b"fixture")?;
+    begin(&s, p.clone(), Instant::now());
+    let mut e = E::spawn_summary_named(10000, "KnownName");
+    let (release, wait) = std::sync::mpsc::channel();
+    let (ready, started) = std::sync::mpsc::channel();
+    assert!(e.submit_tail(
+        0,
+        Box::new(move || {
+            ready.send(()).unwrap();
+            wait.recv().unwrap();
+            Ok(image::GrayImage::new(1, 1))
+        })
+    ));
+    started.recv_timeout(Duration::from_secs(2))?;
+    e.seal();
+    markers(&s, &p, 60000)?;
+    let join = thread::spawn(move || {
+        thread::sleep(Duration::from_secs(13));
+        release.send(()).unwrap();
+    });
+
+    let result = persist_recording(
+        Some(e),
+        &cfg,
+        &s,
+        &p,
+        70000,
+        0,
+        false,
+        RecordingEnd::Normal,
+        None,
+    );
+    let row = apex_store::Store::open(&cfg.db_path)?
+        .review("apex-10000")?
+        .unwrap();
+    let g = s.lock().unwrap();
+    assert!(result.is_none());
+    assert_eq!(row.game.account_name, "KnownName");
+    assert_eq!(row.game.status, "pending_analysis");
+    assert!(row.game.needs_review);
+    assert_eq!(g.status.saved_matches_count, 0);
+    assert!(!g.status.live_summary_captured);
+    assert_eq!(g.status.analysis, "录像待核对");
+    drop(g);
+    join.join().unwrap();
+    Ok(())
+}
+#[test]
+fn first_rollover_publishes_history_without_touching_live_match() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cfg = RecorderConfig {
+        db_path: dir.path().join("rollover.db"),
+        mode: RecordingMode::PerMatch,
+        ..Default::default()
+    };
+    let s = Shared::default();
+    bind_session_pid(&s, 7);
+    let (q, worker) = start_save_worker(&cfg, &s);
+    let p = dir.path().join("apex-10000.mp4");
+    fs::write(&p, b"fixture")?;
+    begin(&s, p.clone(), Instant::now());
+    let e = crate::live_analyzer::LiveMatchAnalyzer::spawn_summary_named(10000, "KnownName");
+    let (release, wait) = std::sync::mpsc::channel();
+    assert!(e.submit_tail(
+        0,
+        Box::new(move || {
+            wait.recv().unwrap();
+            Ok(image::GrayImage::new(1, 1))
+        })
+    ));
+    markers(&s, &p, 60000)?;
+    let owner = s.lock().unwrap().lobby_rp.generation;
+    let (saved, rx) = std::sync::mpsc::sync_channel(1);
+    q.send(SaveJob {
+        outcome: RecordingEnd::Normal,
+        tails: TailBatch {
+            owner_generation: Some(owner),
+            ..Default::default()
+        },
+        marker_count: 0,
+        confirmed_hud: true,
+        engine: Some(e),
+        path: p,
+        end: 70000,
+        saved,
+    })?;
+    begin(&s, dir.path().join("apex-70000.mp4"), Instant::now());
+    release.send(())?;
+    assert!(rx.recv_timeout(Duration::from_secs(4))?);
+    drop(q);
+    worker.join().unwrap();
+    let g = s.lock().unwrap();
+    assert_eq!(g.status.saved_matches_count, 1);
+    assert_eq!(g.status.last_saved_match_id.as_deref(), Some("apex-10000"));
+    assert_eq!(
+        g.status.last_saved_account_name.as_deref(),
+        Some("KnownName")
+    );
+    assert_eq!(g.lobby_rp.active.as_deref(), Some("apex-70000"));
+    assert!(g.lobby_rp.pending_match.is_none());
+    assert!(g.status.live_player_name.is_none());
+    assert!(!g.status.live_summary_captured);
+    assert_eq!(g.status.analysis, "实时识别中");
     Ok(())
 }

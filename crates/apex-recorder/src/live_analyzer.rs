@@ -2125,6 +2125,7 @@ pub(crate) fn spawn_flash_capture(
 }
 
 pub(crate) struct ReplaySnapshot {
+    pub incomplete: bool,
     pub review: Review,
     pub player_name: Option<String>,
     pub player_name_source: Option<AccountNameSource>,
@@ -2391,7 +2392,12 @@ impl LiveMatchAnalyzer {
             return true;
         }
         // Never wait for a state lock still held by a timed-out worker.
-        self.state = Default::default();
+        let snapshot = match self.state.try_lock() {
+            Ok(mut state) => std::mem::take(&mut *state),
+            Err(std::sync::TryLockError::Poisoned(err)) => std::mem::take(&mut *err.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => Snapshot::default(),
+        };
+        self.state = Arc::new(Mutex::new(snapshot));
         false
     }
     pub(crate) fn drain(mut self, start: i64, end: i64, path: &Path) -> Result<ReplaySnapshot> {
@@ -2410,7 +2416,7 @@ impl LiveMatchAnalyzer {
         if let Some(stats) = self.tail_result {
             s.summary.merge_from(&stats);
         }
-        let summary_captured = incomplete || s.has_summary_card();
+        let summary_captured = s.has_summary_card();
         let player_name_source = if s.summary_player_name.is_some() {
             Some(AccountNameSource::Summary)
         } else if s.player_name.is_some() {
@@ -2437,6 +2443,7 @@ impl LiveMatchAnalyzer {
         let review_image = s.review_snapshot.take();
         let lines = std::mem::take(&mut s.lines);
         Ok(ReplaySnapshot {
+            incomplete,
             lines,
             player_name,
             player_name_source,
