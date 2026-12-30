@@ -19,6 +19,54 @@ fn corroborated_select(scene: &SceneFrame, cards: usize) -> bool {
     cards >= 2 && chevron
 }
 
+// Ranked drop-point selection puts the squad at the far left, outside
+// the central username detector. Require the yellow turn timer as well.
+fn ranked_turn_timer(rgb: &image::RgbImage) -> bool {
+    (792..803).any(|y| {
+        (1..32)
+            .filter(|x| {
+                let [r, g, b] = rgb
+                    .get_pixel(x * rgb.width() / 32, y * rgb.height() / 810)
+                    .0;
+                r > 210 && g > 210 && b < 75
+            })
+            .count()
+            >= 10
+    })
+}
+
+// Sample in 1440x810 coordinates. The ship layout shifts the entire
+// squad up and the compass down. Require three bounded bright bars and
+// heading digits on the dark compass plate, even against bright sky.
+fn squad_hud(rgb: &image::RgbImage) -> bool {
+    if rgb.width() * 9 != rgb.height() * 16 {
+        return false;
+    }
+    let light = |x: u32, y: u32| {
+        *rgb.get_pixel(x * rgb.width() / 1440, y * rgb.height() / 810)
+            .0
+            .iter()
+            .min()
+            .unwrap()
+    };
+    let bar = |left: u32, right: u32, y: u32| {
+        (y..y + 7).any(|v| {
+            light(left - 7, v) < 160
+                && light(right + 7, v) < 160
+                && (left + 4..right - 4).step_by(6).all(|x| light(x, v) > 175)
+        })
+    };
+    [0, 36].into_iter().any(|offset| {
+        bar(133, 310, 756 - offset)
+            && bar(105, 223, 630 - offset)
+            && bar(105, 223, 674 - offset)
+            && (69 + offset..83 + offset).any(|y| {
+                let white = (697..743).filter(|&x| light(x, y) > 185).count();
+                (4..32).contains(&white) && (697..743).filter(|&x| light(x, y) < 155).count() >= 8
+            })
+    })
+}
+
 pub(crate) fn check_select(
     scene: &mut SceneFrame,
     rgb: &image::RgbImage,
@@ -28,9 +76,21 @@ pub(crate) fn check_select(
     if !matches!(scene.kind, "other" | "pre_match") || scene.blank || scene.match_context {
         return;
     }
+    if scene.kind == "other" && squad_hud(rgb) {
+        scene.kind = "in_match_hud";
+        scene.scores.insert("squad_hud".into(), 1.);
+        return;
+    }
     let geometry = FrameGeometry::new(rgb.width(), rgb.height(), mode);
     let cards = legend::local_squad_card_count(rgb, geometry).unwrap_or(0);
-    if corroborated_select(scene, cards) {
+    if corroborated_select(scene, cards)
+        || (scene
+            .scores
+            .get("ranked_chevron")
+            .is_some_and(|&v| v >= 0.60)
+            && ranked_turn_timer(rgb)
+            && legend::select_rows(rgb, geometry).len() == 3)
+    {
         *scene = SceneFrame::legend_select();
     }
 }
@@ -652,4 +712,39 @@ fn loading_single_hud_never_records() -> Result<()> {
     }
     assert_eq!(s.state(), State::Idle);
     Ok(())
+}
+
+#[test]
+fn squad_hud_requires_team_bars_and_heading_in_both_layouts() {
+    for offset in [0, 36] {
+        let mut img = image::RgbImage::new(1440, 810);
+        for (left, right, y) in [(133, 310, 756), (105, 223, 630), (105, 223, 674)] {
+            for x in left..right {
+                img.put_pixel(x, y - offset, image::Rgb([230; 3]));
+            }
+        }
+        assert!(!squad_hud(&img));
+        for x in 710..723 {
+            img.put_pixel(x, 72 + offset, image::Rgb([230; 3]));
+        }
+        assert!(squad_hud(&img));
+        for x in 105..223 {
+            img.put_pixel(x, 630 - offset, image::Rgb([0; 3]));
+        }
+        assert!(!squad_hud(&img));
+    }
+}
+
+#[test]
+fn ranked_timer_alone_does_not_confirm_selection() {
+    let mut img = image::RgbImage::new(1440, 810);
+    assert!(!ranked_turn_timer(&img));
+    for x in 0..1440 {
+        img.put_pixel(x, 796, image::Rgb([255, 255, 0]));
+    }
+    assert!(ranked_turn_timer(&img));
+    let mut scene = SceneFrame::new("other");
+    scene.scores.insert("ranked_chevron".into(), 0.67);
+    check_select(&mut scene, &img, apex_vision::geometry::AspectMode::Auto);
+    assert_eq!(scene.kind, "other");
 }

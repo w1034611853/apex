@@ -9,7 +9,7 @@ import { DEFAULT_PREFERENCES } from "./settings";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
-vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.7.1" }));
+vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.7.2" }));
 vi.mock("@tauri-apps/plugin-updater", () => ({ check: async () => null }));
 vi.mock("./data", async (original) => {
   vi.stubGlobal("__TAURI_INTERNALS__", {});
@@ -88,7 +88,7 @@ test.each(["list_accounts", "list_matches"])(
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
       "database is locked",
     );
-    expect(content()).toContain("Apex Replay v0.7.1");
+    expect(content()).toContain("Apex Replay v0.7.2");
     expect(content()).toContain(path);
     expect(content()).not.toMatch(/暂无对局|自动引导/);
     if (command === "list_matches")
