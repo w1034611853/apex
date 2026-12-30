@@ -120,7 +120,12 @@ fn decode(
             .arg(path)
             .args([
                 "-vf",
-                &format!("fps={fps}"),
+                &format!(
+                    "select='isnan(prev_selected_t)+gte(t-prev_selected_t,{})'",
+                    1.0 / fps
+                ),
+                "-fps_mode",
+                "vfr",
                 "-f",
                 "image2pipe",
                 "-vcodec",
@@ -162,6 +167,7 @@ fn decode(
 
 struct Segment {
     start: i64,
+    confirmed: bool,
     engine: LiveMatchAnalyzer,
 }
 impl Segment {
@@ -254,13 +260,12 @@ fn simulate(req: SimulateRequest, packs: Vec<PathBuf>) -> Result<SimulationRepor
     let mut tracker = MatchTracker::new(1.)?.confirm_next_opening();
     let matcher = crate::session::bundled_matcher()?;
     let mut active: Option<Segment> = None;
-    let mut confirmed = false;
     let mut lobby_at = None;
     let mut scene = "";
     let mut state = "Idle";
     let mut next = 0;
     let mut finish = |segment: Segment, end, report: &mut SimulationReport| -> Result<()> {
-        if !report.matches.is_empty() && end - segment.start < 15000 {
+        if !segment.confirmed || !report.matches.is_empty() && end - segment.start < 15000 {
             return Ok(());
         }
         let id = now.as_micros() as i64 + report.matches.len() as i64;
@@ -303,8 +308,7 @@ fn simulate(req: SimulateRequest, packs: Vec<PathBuf>) -> Result<SimulationRepor
                         if let Some(segment) = active.take() {
                             finish(segment, (event.t * 1000.).round() as i64, &mut report)?
                         }
-                        state = "Idle";
-                        confirmed = false
+                        state = "Idle"
                     }
                     "match_pending" => {
                         if let Some(segment) = active.take()
@@ -319,15 +323,17 @@ fn simulate(req: SimulateRequest, packs: Vec<PathBuf>) -> Result<SimulationRepor
                         state = "Idle"
                     }
                     "match_start" => {
-                        confirmed = true;
+                        if let Some(segment) = &mut active {
+                            segment.confirmed = true;
+                        }
                         state = "InMatch"
                     }
                     _ => (),
                 }
             }
             // A short HUD or summary can end before the tracker confirms its start.
-            if !confirmed
-                && scene == "lobby"
+            if scene == "lobby"
+                && active.as_ref().is_some_and(|segment| !segment.confirmed)
                 && let Some(segment) = active.take()
             {
                 if state != "Idle" {
@@ -337,13 +343,14 @@ fn simulate(req: SimulateRequest, packs: Vec<PathBuf>) -> Result<SimulationRepor
             }
             // Begin inference before HUD debounce confirms a start so short clips retain early banners.
             if active.is_none()
-                && (matches!(
+                && matches!(
                     scene,
                     "in_match_hud" | "spectating" | "summary" | "pre_match"
-                ) || (scene == "other" && report.matches.is_empty() && t == 0))
+                )
             {
                 active = Some(Segment {
                     start: t,
+                    confirmed: matches!(scene, "in_match_hud" | "spectating" | "summary"),
                     engine: LiveMatchAnalyzer::replay(
                         req.local_player_hint.clone(),
                         packs.clone(),
@@ -351,12 +358,15 @@ fn simulate(req: SimulateRequest, packs: Vec<PathBuf>) -> Result<SimulationRepor
                     ),
                 });
             }
-            if active.is_some() {
+            if let Some(segment) = &mut active {
                 if scene == "in_match_hud" {
+                    segment.confirmed = true;
                     state = "InMatch"
                 } else if scene == "spectating" {
+                    segment.confirmed = true;
                     state = "Spectating"
                 } else if scene == "summary" || scene == "lobby" {
+                    segment.confirmed |= scene == "summary";
                     state = "TentativeEnd"
                 }
             }
@@ -391,10 +401,7 @@ fn simulate(req: SimulateRequest, packs: Vec<PathBuf>) -> Result<SimulationRepor
         })
         .unwrap_or(end);
     if let Some(segment) = active {
-        // A final pre-match frame can open a new segment after a match end.
-        if confirmed || report.matches.is_empty() || boundary - segment.start >= 1000 {
-            finish(segment, boundary, &mut report)?;
-        }
+        finish(segment, boundary, &mut report)?;
         report.transitions.push(SimTransition {
             timestamp_ms: end,
             scene_kind: "eof".into(),
@@ -426,6 +433,24 @@ fn cancellation_stops_decoding_without_saving() -> Result<()> {
             .list(apex_store::Filter::default())?
             .is_empty()
     );
+    Ok(())
+}
+
+#[test]
+fn unconfirmed_other_frames_never_save_at_any_sampling_rate() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let frames = tmp.path().join("frames");
+    std::fs::create_dir(&frames)?;
+    RgbImage::new(640, 360).save(frames.join("000.png"))?;
+    for sample_fps in [1., 4.] {
+        let report = simulate_live_video(SimulateRequest {
+            input_path: frames.clone(),
+            sample_fps,
+            persist_to_db: false,
+            ..Default::default()
+        })?;
+        assert!(report.matches.is_empty(), "{sample_fps} fps: {report:?}");
+    }
     Ok(())
 }
 

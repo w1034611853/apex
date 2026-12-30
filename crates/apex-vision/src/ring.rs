@@ -397,10 +397,43 @@ fn parse_hud_round(text: &str) -> Option<u32> {
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
         .to_lowercase();
-    (1..=6).find(|round| {
+    if let Some(round) = (1..=6).find(|round| {
         normalized.contains(&format!("第{round}回合"))
             || normalized.contains(&format!("round{round}"))
-    })
+    }) {
+        return Some(round);
+    }
+    let round = normalized.chars().find_map(|c| match c {
+        '①' => Some(1),
+        '②' => Some(2),
+        '③' => Some(3),
+        '④' => Some(4),
+        '⑤' => Some(5),
+        '⑥' => Some(6),
+        _ => None,
+    })?;
+    normalized
+        .match_indices(':')
+        .any(|(colon, _)| {
+            let before = &normalized[..colon];
+            let after = &normalized[colon + 1..];
+            let minute_start = before
+                .char_indices()
+                .rev()
+                .take_while(|(_, c)| c.is_ascii_digit())
+                .last()
+                .map(|(index, _)| index)
+                .unwrap_or(before.len());
+            let minutes = &before[minute_start..];
+            let seconds = after.chars().take(2).collect::<String>();
+            !minutes.is_empty()
+                && minutes.len() <= 2
+                && seconds.len() == 2
+                && seconds.bytes().all(|b| b.is_ascii_digit())
+                && minutes.parse::<u32>().is_ok_and(|value| value < 60)
+                && seconds.parse::<u32>().is_ok_and(|value| value < 60)
+        })
+        .then_some(round)
 }
 
 pub fn hud_round(img: &RgbImage, geometry: FrameGeometry, ocr: &dyn OcrBackend) -> Option<u32> {
@@ -412,15 +445,52 @@ pub fn hud_round(img: &RgbImage, geometry: FrameGeometry, ocr: &dyn OcrBackend) 
         geometry.horizontal_stretch_factor,
     );
     let crop = RgbImage::from_raw(width, height, pixels)?;
-    parse_hud_round(&ocr.recognize_text(&crop).ok()?)
+    parse_hud_round(&ocr.read(&imageops::grayscale(&crop)).ok()?)
 }
 
 #[test]
 fn hud_round_parser_requires_a_round_label() {
     assert_eq!(parse_hud_round("第 1 回合 - 即将结束 1:23"), Some(1));
     assert_eq!(parse_hud_round("ROUND 6 closing"), Some(6));
+    assert_eq!(parse_hud_round("②1:25"), Some(2));
+    assert_eq!(parse_hud_round("⑥ 09:59"), Some(6));
+    assert_eq!(parse_hud_round("②99:99"), None);
+    assert_eq!(parse_hud_round("②即将结束"), None);
     assert_eq!(parse_hud_round("剩余小队 3 · 01:23"), None);
     assert_eq!(parse_hud_round("1:23"), None);
+}
+
+#[test]
+fn hud_round_uses_single_line_recognition_for_the_small_roi() {
+    struct LineOnly;
+    impl OcrBackend for LineOnly {
+        fn read(&self, _: &image::GrayImage) -> std::io::Result<String> {
+            Ok("②1:25".into())
+        }
+        fn recognize_text(&self, _: &RgbImage) -> std::io::Result<String> {
+            panic!("the HUD strip must not use full-screen detection")
+        }
+    }
+    let img = RgbImage::new(1920, 1080);
+    let geometry = FrameGeometry::new(1920, 1080, crate::geometry::AspectMode::Native);
+    assert_eq!(hud_round(&img, geometry, &LineOnly), Some(2));
+}
+
+#[test]
+#[ignore = "requires APEX_HUD_ROUND_JPEG"]
+fn real_2026_circled_round_uses_fast_single_line_ocr() {
+    let img = image::open(std::env::var("APEX_HUD_ROUND_JPEG").unwrap())
+        .unwrap()
+        .to_rgb8();
+    let geometry = FrameGeometry::new(
+        img.width(),
+        img.height(),
+        crate::geometry::AspectMode::Native,
+    );
+    let ocr = crate::summary_ocr::default_ocr_backend();
+    let started = std::time::Instant::now();
+    assert_eq!(hud_round(&img, geometry, &ocr), Some(2));
+    eprintln!("HUD round single-line OCR: {:?}", started.elapsed());
 }
 
 /// Require a square viewport with a sustained contrast step on both sides.

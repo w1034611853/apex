@@ -203,6 +203,78 @@ pub fn available() -> bool {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PpOcrBackend;
 
+struct ScoredBox {
+    inner: OcrBox,
+    confidence: f32,
+}
+
+trait ReadingOutput: Sized {
+    fn push_reading(&mut self, inner: OcrBox, confidence: f32);
+    fn split_off_readings(&mut self, at: usize) -> Self;
+    fn append_readings(&mut self, readings: &mut Self);
+    fn len_readings(&self) -> usize;
+}
+
+impl ReadingOutput for Vec<OcrBox> {
+    fn push_reading(&mut self, inner: OcrBox, _: f32) {
+        self.push(inner);
+    }
+    fn split_off_readings(&mut self, at: usize) -> Self {
+        self.split_off(at)
+    }
+    fn append_readings(&mut self, readings: &mut Self) {
+        self.append(readings);
+    }
+    fn len_readings(&self) -> usize {
+        self.len()
+    }
+}
+
+impl ReadingOutput for Vec<ScoredBox> {
+    fn push_reading(&mut self, inner: OcrBox, confidence: f32) {
+        self.push(ScoredBox { inner, confidence });
+    }
+    fn split_off_readings(&mut self, at: usize) -> Self {
+        self.split_off(at)
+    }
+    fn append_readings(&mut self, readings: &mut Self) {
+        self.append(readings);
+    }
+    fn len_readings(&self) -> usize {
+        self.len()
+    }
+}
+
+fn deduplicate_readings(readings: Vec<ScoredBox>) -> Vec<OcrBox> {
+    let normalized = |text: &str| text.split_whitespace().collect::<String>().to_uppercase();
+    let overlap = |a: &OcrBox, b: &OcrBox| {
+        let width = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+        let height = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+        if width <= 0.0 || height <= 0.0 {
+            return false;
+        }
+        let intersection = width * height;
+        intersection / (a.w * a.h).min(b.w * b.h) >= 0.65
+            || ((a.x + a.w / 2.0) - (b.x + b.w / 2.0)).abs() < 0.015
+                && ((a.y + a.h / 2.0) - (b.y + b.h / 2.0)).abs() < 0.010
+    };
+    let mut kept: Vec<ScoredBox> = Vec::new();
+    for reading in readings {
+        if let Some(old) = kept.iter_mut().find(|old| {
+            overlap(&old.inner, &reading.inner)
+                && (normalized(&old.inner.text) == normalized(&reading.inner.text)
+                    || reading.confidence > 0.0 && old.confidence > 0.0)
+        }) {
+            if reading.confidence > old.confidence {
+                *old = reading;
+            }
+        } else {
+            kept.push(reading);
+        }
+    }
+    kept.into_iter().map(|reading| reading.inner).collect()
+}
+
 fn reference_rect(img: &RgbImage, roi: [f32; 4]) -> Option<(u32, u32, u32, u32)> {
     let scale = img.height() as f32 / 1080.0;
     let center = img.width() as f32 / 2.0;
@@ -286,7 +358,7 @@ impl PpOcrBackend {
                 rect(0.68, 0.565, 0.30, 0.065),
             ],
         };
-        let mut boxes = Vec::new();
+        let mut readings = Vec::new();
         for (x, y, width, height) in regions {
             if x >= w || y >= h {
                 continue;
@@ -298,15 +370,16 @@ impl PpOcrBackend {
             }
             let region = imageops::crop_imm(img, x, y, width, height).to_image();
             if y >= h / 2 {
-                boxes.retain(|old: &crate::summary_ocr::OcrBox| {
-                    let cx = (old.x + old.w / 2.0) * w as f32;
-                    let cy = (old.y + old.h / 2.0) * h as f32;
+                readings.retain(|old: &ScoredBox| {
+                    let cx = (old.inner.x + old.inner.w / 2.0) * w as f32;
+                    let cy = (old.inner.y + old.inner.h / 2.0) * h as f32;
                     !(x..x + width).contains(&(cx as u32))
                         || !(y..y + height).contains(&(cy as u32))
                 });
             }
-            self.recognize_region(&region, (x, y), img.dimensions(), &mut boxes)?;
+            self.recognize_region_scored(&region, (x, y), img.dimensions(), &mut readings)?;
         }
+        let mut boxes = deduplicate_readings(readings);
         if layout == OcrLayout::Screen {
             for (roi, signed) in [
                 ([842.0, 210.0, 108.0, 34.0], true),
@@ -575,6 +648,7 @@ impl PpOcrBackend {
         Ok(None)
     }
 
+    #[cfg(test)]
     fn recognize_region(
         &self,
         img: &RgbImage,
@@ -582,7 +656,27 @@ impl PpOcrBackend {
         frame: (u32, u32),
         output: &mut Vec<OcrBox>,
     ) -> io::Result<()> {
-        let start = output.len();
+        self.recognize_region_inner(img, origin, frame, output)
+    }
+
+    fn recognize_region_scored(
+        &self,
+        img: &RgbImage,
+        origin: (u32, u32),
+        frame: (u32, u32),
+        output: &mut Vec<ScoredBox>,
+    ) -> io::Result<()> {
+        self.recognize_region_inner(img, origin, frame, output)
+    }
+
+    fn recognize_region_inner<T: ReadingOutput>(
+        &self,
+        img: &RgbImage,
+        origin: (u32, u32),
+        frame: (u32, u32),
+        output: &mut T,
+    ) -> io::Result<()> {
+        let start = output.len_readings();
         let mut needs_detection = false;
         let rows = projection_runs(img, true);
         for (top, bottom) in rows {
@@ -631,30 +725,35 @@ impl PpOcrBackend {
                     (right - x) as f32,
                     (bottom - y) as f32,
                 ];
-                output.push(OcrBox::normalized(text, absolute, frame));
+                output.push_reading(OcrBox::normalized(text, absolute, frame), mean);
             }
         }
-        let primary = output.split_off(start);
-        if primary.is_empty() || needs_detection {
+        let mut primary = output.split_off_readings(start);
+        if primary.len_readings() == 0 || needs_detection {
             let detected = self.read_detected(img).unwrap_or_default();
-            if !detected.is_empty() && (primary.is_empty() || detected.len() >= primary.len()) {
-                for (item, text, _, _) in detected {
-                    output.push(OcrBox::normalized(
-                        text,
-                        [
-                            (origin.0 + item.x) as f32,
-                            (origin.1 + item.y) as f32,
-                            item.width as f32,
-                            item.height as f32,
-                        ],
-                        frame,
-                    ));
+            if !detected.is_empty()
+                && (primary.len_readings() == 0 || detected.len() >= primary.len_readings())
+            {
+                for (item, text, mean, _) in detected {
+                    output.push_reading(
+                        OcrBox::normalized(
+                            text,
+                            [
+                                (origin.0 + item.x) as f32,
+                                (origin.1 + item.y) as f32,
+                                item.width as f32,
+                                item.height as f32,
+                            ],
+                            frame,
+                        ),
+                        mean,
+                    );
                 }
             } else {
-                output.extend(primary);
+                output.append_readings(&mut primary);
             }
         } else {
-            output.extend(primary);
+            output.append_readings(&mut primary);
         }
         Ok(())
     }
@@ -882,6 +981,47 @@ mod tests {
         let proto_len = u32::from_le_bytes(index[..4].try_into().unwrap()) as usize;
         index[proto_len + 8..proto_len + 12].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(unpack(&index, PACKED_TENSORS).is_err());
+    }
+
+    #[test]
+    fn overlapping_regions_keep_only_the_highest_confidence_reading() {
+        let reading = |text: &str, y, confidence| ScoredBox {
+            inner: OcrBox {
+                text: text.into(),
+                x: 0.10,
+                y,
+                w: 0.18,
+                h: 0.025,
+            },
+            confidence,
+        };
+        let boxes = deduplicate_readings(vec![
+            reading("MisakaMikoto008", 0.30093, 0.72),
+            reading("misaka mikoto008", 0.30278, 0.91),
+            reading("SpIkEN9Zzz", 0.30, 0.88),
+        ]);
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0].text, "misaka mikoto008");
+
+        let boxes = deduplicate_readings(vec![
+            reading("xgboost", 0.30, 0.90),
+            reading("xgboostcYowl", 0.301, 0.70),
+        ]);
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0].text, "xgboost");
+    }
+
+    #[test]
+    #[ignore = "requires APEX_ELIMINATION_JPEG"]
+    fn real_elimination_banner_survives_layout_deduplication() {
+        let img = image::open(std::env::var("APEX_ELIMINATION_JPEG").unwrap())
+            .unwrap()
+            .to_rgb8();
+        let boxes = PpOcrBackend
+            .recognize_layout(&img, OcrLayout::Screen)
+            .unwrap();
+        eprintln!("{boxes:#?}");
+        assert!(boxes.iter().any(|b| b.text.contains("排名第")));
     }
 
     #[test]

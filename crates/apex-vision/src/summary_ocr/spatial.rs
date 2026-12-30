@@ -248,6 +248,7 @@ pub(super) fn line(out: &mut Vec<OcrBox>, words: Vec<OcrBox>) {
     for word in words {
         if out.len() > start
             && let Some(last) = out.last_mut()
+            && word.x > last.x + last.w
             && word.x - last.x - last.w < 0.018
         {
             last.w = (last.x + last.w).max(word.x + word.w) - last.x;
@@ -280,6 +281,29 @@ fn rejoin_split_words(boxes: &[OcrBox]) -> Vec<OcrBox> {
     }
     out
 }
+
+#[test]
+fn line_never_concatenates_overlapping_alternative_readings() {
+    let word = |text: &str, x| OcrBox {
+        text: text.into(),
+        x,
+        y: 0.30,
+        w: 0.12,
+        h: 0.02,
+    };
+    let mut joined = Vec::new();
+    line(
+        &mut joined,
+        vec![
+            word("MisakaMikoto008", 0.10),
+            word("MisakaMikoto008", 0.101),
+        ],
+    );
+    assert_eq!(joined.len(), 2);
+    line(&mut joined, vec![word("hello", 0.5), word("world", 0.63)]);
+    assert!(joined.iter().any(|b| b.text == "hello world"));
+}
+
 #[cfg(any(test, feature = "tesseract"))]
 pub(super) fn tsv(raw: &str, size: (u32, u32)) -> Vec<OcrBox> {
     let mut rows = std::collections::BTreeMap::new();
@@ -826,6 +850,7 @@ fn parse_summary_column(boxes: &[OcrBox], columns: &[f32], chosen: usize) -> Sum
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct SummarySquadMember {
     pub player_name: String,
+    pub column: Option<u8>,
     pub legend: Option<String>,
     pub is_local: bool,
     pub kills: Option<i64>,
@@ -891,6 +916,7 @@ pub fn parse_spatial_squad(
             }
             Some(SummarySquadMember {
                 player_name,
+                column: Some(index as u8),
                 legend: stats.legend,
                 is_local: Some(index) == local,
                 kills: stats.kills,

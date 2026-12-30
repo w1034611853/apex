@@ -37,6 +37,15 @@ impl GameMode {
     }
 }
 
+pub fn parse_summary_game_mode(text: &str) -> GameMode {
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact == "排位" {
+        GameMode::Ranked
+    } else {
+        parse_game_mode(text)
+    }
+}
+
 pub fn parse_game_mode(text: &str) -> GameMode {
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     let english: String = text
@@ -94,6 +103,17 @@ mod tests {
         ] {
             assert_eq!(parse_game_mode(text), expected, "{text}");
         }
+    }
+
+    #[test]
+    fn summary_header_accepts_the_real_2026_ranked_label_only_in_context() {
+        assert_eq!(parse_summary_game_mode("排位"), GameMode::Ranked);
+        assert_eq!(
+            parse_summary_game_mode("正在匹配排位赛联盟"),
+            GameMode::Ranked
+        );
+        assert_eq!(parse_summary_game_mode("普通匹配"), GameMode::Pubs);
+        assert_eq!(parse_game_mode("排位"), GameMode::Unknown);
     }
 
     #[test]
