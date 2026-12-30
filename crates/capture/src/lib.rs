@@ -289,17 +289,18 @@ pub fn grab_frame(backend: &mut dyn CaptureBackend, timeout: Duration) -> anyhow
 /// for every frame. The *epoch* is the wall clock's, because that is the clock the audio is on, and
 /// because the pool's first stamp is not a safe anchor: a capture that starts while the pipeline is
 /// still warming up gets a first frame the pool has been holding for seconds, and anchoring on it
-/// puts a hole of that size at the head of the recording. So the intervals are checked against the
-/// wall clock and a stamp that disagrees with it by more than a factor of two is refused.
+/// puts a hole of that size at the head of the recording. A continuous segment keeps its original anchor
+/// through short jitter. A regression or excessive drift starts a new segment.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CaptureClock {
-    /// The last frame's place on both clocks.
+    /// Anchor of the current continuous segment.
     last: Option<FrameStamp>,
     /// How many frames the pool's stamp and the wall clock disagreed about.
     ///
     /// Counted rather than logged one by one: a wrong unit disagrees on *every* frame, and a log
     /// line per frame would bury the recording it was meant to explain.
     disagreements: u64,
+    floor: Duration,
 }
 
 /// One frame's place on the pipeline's clock and on the pool's.
@@ -318,6 +319,7 @@ impl CaptureClock {
     pub fn new() -> Self {
         Self {
             last: None,
+            floor: Duration::ZERO,
             disagreements: 0,
         }
     }
@@ -329,44 +331,34 @@ impl CaptureClock {
     /// The pool's continuity ends with it — the next stamped frame anchors itself again, rather
     /// than measuring an interval across a frame whose own time is a guess.
     pub fn at(&mut self, stamp: Option<Duration>, now: Duration) -> Duration {
+        let wall = now.max(self.floor);
         let Some(stamp) = stamp else {
             self.last = None;
-            return now;
+            self.floor = wall;
+            return wall;
         };
-        let Some(last) = self.last else {
-            // The first frame anchors the epoch on the wall clock: the pipeline's clock is the
-            // audio's clock, and the pool's stamp for this frame may be seconds old.
-            self.last = Some(FrameStamp {
-                at: now,
-                stamp,
-                now,
-            });
-            return now;
-        };
-        // The two clocks say how long the frame before this one was on the screen. The pool's
-        // answer is the exact one; the wall clock's is the pipeline's own jitter on top of it.
-        let pool = stamp.saturating_sub(last.stamp);
-        let wall = now.saturating_sub(last.now);
-        let interval = if agree(pool, wall) {
-            pool
-        } else {
-            self.disagreements = self.disagreements.saturating_add(1);
-            // The first few are logged outright, because they are the ones that say what went
-            // wrong; after that only every thousandth, so a stamp that is wrong on every frame
-            // cannot bury the recording.
-            if self.disagreements <= 3 || self.disagreements.is_multiple_of(1000) {
-                tracing::warn!(
-                    pool_ms = pool.as_secs_f64() * 1000.0,
-                    wall_ms = wall.as_secs_f64() * 1000.0,
-                    disagreements = self.disagreements,
-                    "the capture pool's presentation stamp and the wall clock disagree about how \
-                     long the frame before this one was on the screen, by more than a factor of \
-                     two; the wall clock is used for this frame instead"
-                );
+        let at = if let Some(last) = self.last {
+            let pool = stamp.saturating_sub(last.stamp);
+            let mapped = last.at.saturating_add(pool);
+            let drift = mapped.abs_diff(now);
+            if stamp >= last.stamp
+                && mapped >= self.floor
+                && drift <= Duration::from_millis(50)
+                && (drift <= Duration::from_millis(20) || agree(pool, now.saturating_sub(last.now)))
+            {
+                self.floor = mapped;
+                return mapped;
+            } else {
+                self.disagreements += 1;
+                if self.disagreements <= 3 || self.disagreements.is_multiple_of(1000) {
+                    tracing::warn!(drift_ms=?drift.as_millis(),reanchors=self.disagreements,"capture clock reanchored");
+                }
+                wall
             }
+        } else {
             wall
         };
-        let at = last.at.saturating_add(interval);
+        self.floor = at;
         self.last = Some(FrameStamp { at, stamp, now });
         at
     }

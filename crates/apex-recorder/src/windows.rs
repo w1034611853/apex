@@ -37,6 +37,7 @@ struct AnalysisSlot {
     next_tail: i64,
     next_probe: i64,
     post: bool,
+    post_until: u64,
 }
 #[derive(Clone, Default)]
 pub struct NativeSink {
@@ -47,14 +48,22 @@ pub struct NativeSink {
     analysis: Rc<RefCell<AnalysisSlot>>,
     lobby: Rc<RefCell<Option<LobbyTail>>>,
     active: Rc<RefCell<Option<(PathBuf, Recording)>>>,
+    finalize_error: Rc<RefCell<Option<anyhow::Error>>>,
 }
 impl NativeSink {
-    pub(crate) fn post_match(&self, post: bool) {
+    pub(crate) fn post_match(&self, t: u64, evidence: bool, tentative: bool) {
         let mut analysis = self.analysis.borrow_mut();
+        if evidence {
+            analysis.post_until = t + 30000;
+        }
+        let post = tentative && t < analysis.post_until;
         if analysis.post != post {
             analysis.post = post;
             analysis.next = 0;
         }
+    }
+    pub(crate) fn check_finalize(&self) -> Result<()> {
+        self.finalize_error.borrow_mut().take().map_or(Ok(()), Err)
     }
     pub(crate) fn completed(&self) -> Option<LiveMatchAnalyzer> {
         self.analysis.borrow_mut().completed.take()
@@ -68,6 +77,9 @@ impl NativeSink {
     }
     pub(crate) fn stop_ranked(&self) {
         self.analysis.borrow_mut().ranked = None;
+    }
+    pub(crate) fn stop_lobby(&self) {
+        self.lobby.borrow_mut().take();
     }
     pub(crate) fn watch_lobby(&self, frames: SyncSender<(i64, ReadFrame)>) {
         *self.lobby.borrow_mut() = Some(LobbyTail {
@@ -120,7 +132,7 @@ impl RecordingSink for NativeSink {
                 active: Some(LiveMatchAnalyzer::new(
                     self.epoch + t as i64,
                     self.aspect_mode,
-                    self.geometry.clone(),
+                    self.geometry.next_generation(),
                 )),
                 ..Default::default()
             };
@@ -140,9 +152,17 @@ impl RecordingSink for NativeSink {
     }
     fn finish(&mut self, _: u64) -> Result<PathBuf> {
         let (path, w) = self.active.borrow_mut().take().context("no recording")?;
-        w.finish()?;
+        // Let the caller enqueue evidence even if the muxer failed. Report
+        // the failure after delivery so it cannot bypass the save worker.
+        if let Err(error) = w.finish() {
+            eprintln!("MP4 finalize failed {}: {error:#}", path.display());
+            *self.finalize_error.borrow_mut() = Some(error);
+        }
         let mut a = self.analysis.borrow_mut();
         a.completed = a.active.take();
+        if let Some(e) = &mut a.completed {
+            e.seal();
+        }
         Ok(path)
     }
 }
@@ -156,7 +176,17 @@ pub fn supported() -> bool {
         .into_iter()
         .any(|v| mft::can_encode_with_textures(v, VideoCodec::H264, (1920, 1080), 16000, 60))
 }
+#[derive(Debug)]
+pub(crate) struct CaptureChanged;
+impl std::fmt::Display for CaptureChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WGC device or size changed")
+    }
+}
+impl std::error::Error for CaptureChanged {}
 pub struct LiveCapture {
+    pid: Option<u32>,
+    retries: u32,
     video: WgcCapture,
     audio: Option<Box<dyn AudioBackend>>,
     mic: Option<Box<dyn AudioBackend>>,
@@ -214,6 +244,8 @@ impl LiveCapture {
         let (samples, rx) = mpsc::sync_channel(1);
         Ok((
             Self {
+                pid,
+                retries: 0,
                 video,
                 audio,
                 mic,
@@ -262,7 +294,47 @@ impl LiveCapture {
                 .is_some_and(|tail| tail.active && t >= tail.next);
             sample_due || ranked_due || lobby_due
         })?;
+        if self
+            .video
+            .stalled_for()
+            .is_some_and(|d| d >= Duration::from_secs(8))
+        {
+            // Hidden windows can stop producing frames indefinitely. Leave
+            // exit confirmation to the process poller.
+            if let Some(pid) = self.pid
+                && !matches!(replayed_capture::wgc::apex_presence(Some(pid)),Ok((Some(window),true)) if window.pid==pid)
+            {
+                std::thread::sleep(Duration::from_millis(500));
+                return Ok(());
+            }
+            anyhow::ensure!(self.retries < 4, "WGC stalled after four restarts");
+            std::thread::sleep(Duration::from_millis(100 << self.retries));
+            self.retries += 1;
+            self.video.stop()?;
+            self.video.start()?;
+            if self
+                .sink
+                .active
+                .borrow()
+                .as_ref()
+                .is_some_and(|(_, w)| w.started())
+            {
+                return Err(CaptureChanged.into());
+            }
+            return Ok(());
+        }
+        if self.video.take_size_change().is_some()
+            && self
+                .sink
+                .active
+                .borrow()
+                .as_ref()
+                .is_some_and(|(_, w)| w.started())
+        {
+            return Err(CaptureChanged.into());
+        }
         if let Some(frame) = frame {
+            self.retries = 0;
             // WGC and WASAPI use a process clock. The muxer starts a new
             // run-relative timeline each time capture is opened.
             let elapsed = frame
@@ -282,6 +354,27 @@ impl LiveCapture {
                 let index =
                     ((elapsed + self.interval / 2).as_nanos() / self.interval.as_nanos()) as u64;
                 self.slot = Duration::from_nanos((index + 1) * self.interval.as_nanos() as u64);
+                let pixels = std::sync::Arc::new(std::sync::OnceLock::<
+                    Result<image::RgbImage, String>,
+                >::new());
+                let full = |gpu: GpuTexture| -> ReadFrame {
+                    let pixels = pixels.clone();
+                    let (w, h) = (frame.width, frame.height);
+                    Box::new(move || {
+                        let read = || {
+                            crate::mf_writer::readback(&gpu, (w, h))
+                                .and_then(|bgra| crate::live_analyzer::from_bgra(w, h, &bgra))
+                                .map_err(|e| e.to_string())
+                        };
+                        // Each consumer owns its image. Move the cached pixels into
+                        // the last consumer instead of cloning on the common path.
+                        match std::sync::Arc::try_unwrap(pixels) {
+                            Ok(cell) => cell.into_inner().unwrap_or_else(read),
+                            Err(shared) => shared.get_or_init(read).clone(),
+                        }
+                        .map_err(anyhow::Error::msg)
+                    })
+                };
                 if let Some((path, writer)) = self.sink.active.borrow_mut().as_mut() {
                     writer.video(
                         path,
@@ -316,9 +409,30 @@ impl LiveCapture {
                             }),
                         );
                     }
+                    if a.post && elapsed.as_millis() >= a.post_until as u128 {
+                        a.post = false;
+                        a.next = 0;
+                    }
+                    let mut submitted = false;
+                    if ms >= a.next
+                        && let Some(gpu) = frame.texture.clone()
+                    {
+                        let interval = if a.post {
+                            SETTLEMENT_SAMPLE_INTERVAL_MS
+                        } else {
+                            250
+                        };
+                        let t = ms / interval * interval;
+                        if let Some(engine) = &a.active {
+                            if engine.submit(t, full(gpu), a.post) {
+                                submitted = true;
+                                a.next = t + interval;
+                            }
+                        }
+                    }
                     // Copy a single tab scanline off the capture thread. Only hits need a full frame.
                     let post = a.post;
-                    let normal_due = ms >= a.next;
+                    let normal_due = submitted;
                     if crate::live_analyzer::settlement_probe_due(
                         ms,
                         &mut a.next_probe,
@@ -338,33 +452,8 @@ impl LiveCapture {
                                     (0, crate::live_analyzer::settlement_row(geometry), w, 1),
                                 )
                             },
-                            Box::new(move || {
-                                let bgra = crate::mf_writer::readback(&gpu, (w, h))?;
-                                crate::live_analyzer::from_bgra(w, h, &bgra)
-                            }),
+                            full(gpu),
                         );
-                    }
-                    if ms >= a.next
-                        && let Some(gpu) = frame.texture.clone()
-                    {
-                        let interval = if a.post {
-                            SETTLEMENT_SAMPLE_INTERVAL_MS
-                        } else {
-                            250
-                        };
-                        let t = ms / interval * interval;
-                        if let Some(engine) = &a.active {
-                            if engine.submit(
-                                t,
-                                Box::new(move || {
-                                    let bgra = crate::mf_writer::readback(&gpu, (w, h))?;
-                                    crate::live_analyzer::from_bgra(w, h, &bgra)
-                                }),
-                                a.post,
-                            ) {
-                                a.next = t + interval;
-                            }
-                        }
                     }
                 }
                 let t = elapsed.as_millis() as u64;
@@ -376,14 +465,7 @@ impl LiveCapture {
                         && let Some(gpu) = frame.texture.clone()
                     {
                         tail.next = t + SETTLEMENT_SAMPLE_INTERVAL_MS as u64;
-                        let (w, h) = (frame.width, frame.height);
-                        let _ = tail.frames.try_send((
-                            t as i64,
-                            Box::new(move || {
-                                let bgra = crate::mf_writer::readback(&gpu, (w, h))?;
-                                crate::live_analyzer::from_bgra(w, h, &bgra)
-                            }),
-                        ));
+                        let _ = tail.frames.try_send((t as i64, full(gpu)));
                     }
                 }
                 let mut lobby = self.sink.lobby.borrow_mut();

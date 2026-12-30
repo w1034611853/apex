@@ -974,7 +974,7 @@ fn manual_review_is_authoritative_and_preserves_other_notes() -> rusqlite::Resul
         db.next_hwapex_outbox_job("http://localhost:18080", "7", 0)?
             .is_none()
     );
-    assert!(!db.apply_lobby_differential("manual", "白金 I", 11480, 30)?);
+    assert!(db.apply_lobby_differential("manual", "白金 I", 11480, 30)?);
     assert!(!db.update_match_ranked_stats("manual", None, None, Some(32))?);
     db.backfill_session_account(&["manual".into()], "C")?;
     let saved = db.review("manual")?.unwrap();
@@ -1141,7 +1141,7 @@ fn verified_delta_survives_unverified_updates_and_conflicts_stay_reviewed() -> r
     db.apply_lobby_differential("verified-priority", "钻石 IV", 12060, 70)?;
     assert_eq!(db.stats("verified-priority")?.unwrap().rp_delta, Some(80));
 
-    assert!(db.update_match_ranked_stats_with_source_for_account(
+    assert!(!db.update_match_ranked_stats_with_source_for_account(
         "verified-priority",
         Some("钻石 IV"),
         Some(12060),
@@ -1174,9 +1174,9 @@ fn verified_ranked_page_never_lets_lobby_diff_replace_its_delta() -> rusqlite::R
     let saved = db.review("verified")?.unwrap();
     assert_eq!(saved.game.rp_source, "verified_ranked_page");
     assert_eq!(saved.stats.as_ref().unwrap().rp_delta, Some(128));
-    assert_eq!(saved.stats.as_ref().unwrap().rank_points, Some(11760));
-    assert_eq!(saved.stats.unwrap().rank_tier.as_deref(), Some("钻石 IV"));
-    assert!(!saved.game.needs_review);
+    assert_eq!(saved.stats.as_ref().unwrap().rank_points, Some(11740));
+    assert_eq!(saved.stats.unwrap().rank_tier.as_deref(), Some("白金 I"));
+    assert!(saved.game.needs_review);
     Ok(())
 }
 
@@ -1440,7 +1440,7 @@ fn late_ranked_read_and_manual_edit_recompute_review_and_lock_fields() -> rusqli
             .any(|field| field == "rp_delta")
     );
     assert!(!saved.game.needs_review);
-    assert!(!db.apply_lobby_differential("late", "Platinum II", 10050, -5)?);
+    assert!(db.apply_lobby_differential("late", "Platinum II", 10050, -5)?);
     assert_eq!(saved.stats.unwrap().rp_delta, Some(55));
     Ok(())
 }
@@ -1715,5 +1715,41 @@ fn verified_delta_revokes_estimated_promotion() -> rusqlite::Result<()> {
         db.next_hwapex_outbox_job("http://localhost:18080", "7", 0)?
             .is_none()
     );
+    Ok(())
+}
+
+#[test]
+fn uncertain_predecessor_blocks_older_lobby_anchor() -> rusqlite::Result<()> {
+    for end in [None, Some(900001), Some(900000)] {
+        let mut db = Store::open(":memory:")?;
+        db.record_session_lobby_rank("A", "钻石 IV", 12040, 1000, None)?;
+        let mut prev = sample("prev", "map");
+        prev.game.account_name = "A".into();
+        prev.game.started_at = 2000;
+        prev.game.ended_at = end;
+        prev.game.rp_source = "verified_ranked_page".into();
+        prev.stats = Some(Stats {
+            rank_points: Some(12060),
+            rp_delta: Some(20),
+            rank_tier: Some("钻石 IV".into()),
+            ..Default::default()
+        });
+        db.save(&prev)?;
+        let mut next = sample("next", "map");
+        next.game.account_name = "A".into();
+        next.game.started_at = 900000;
+        next.game.ended_at = Some(1800000);
+        next.game.session_start_ms = Some(100);
+        next.game.rp_source = "ranked_breakdown".into();
+        next.stats = Some(Stats {
+            rp_delta: Some(20),
+            ..Default::default()
+        });
+        db.save(&next)?;
+        assert_eq!(
+            db.stats("next")?.unwrap().rank_points,
+            (end == Some(900000)).then_some(12080)
+        );
+    }
     Ok(())
 }

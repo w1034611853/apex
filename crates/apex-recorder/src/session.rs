@@ -99,6 +99,7 @@ pub struct Session<S> {
     start: u64,
     markers: Vec<u64>,
     summary: Option<PathBuf>,
+    post_evidence: Option<u64>,
     alive_hud_since: Option<u64>,
     pending_select: Option<(u64, SceneFrame)>,
     confirmed_hud: bool,
@@ -129,6 +130,7 @@ impl<S: RecordingSink> Session<S> {
             start: 0,
             markers: vec![],
             summary: None,
+            post_evidence: None,
             alive_hud_since: None,
             pending_select: None,
             confirmed_hud: false,
@@ -236,10 +238,16 @@ impl<S: RecordingSink> Session<S> {
             self.state,
             State::InMatch | State::Spectating | State::TentativeEnd
         ) {
-            if scene.match_context {
+            if scene.match_context || scene.kind == "lobby" && self.state != State::Spectating {
+                self.post_evidence = Some(t);
                 self.state = State::TentativeEnd
-            } else if scene.kind == "lobby" && self.state != State::Spectating {
-                self.state = State::TentativeEnd
+            } else if self.state == State::TentativeEnd
+                && scene.kind == "other"
+                && self
+                    .post_evidence
+                    .is_some_and(|last| t.saturating_sub(last) >= 30000)
+            {
+                self.state = State::InMatch
             } else if scene.kind == "in_match_hud" {
                 if self.state == State::Spectating {
                     let first = *self.alive_hud_since.get_or_insert(t);
@@ -259,7 +267,9 @@ impl<S: RecordingSink> Session<S> {
     pub fn finish(&mut self, t: u64) -> Result<Option<CompletedRecording>> {
         self.pending_select = None;
 
-        let events = self.tracker.finish(t as f64 / 1000.)?;
+        let events = self
+            .tracker
+            .finish(t.max(self.last.unwrap_or_default()) as f64 / 1000.)?;
         self.apply(events)
     }
     fn apply(&mut self, events: Vec<MatchEvent>) -> Result<Option<CompletedRecording>> {

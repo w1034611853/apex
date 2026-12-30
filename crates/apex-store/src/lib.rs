@@ -257,6 +257,16 @@ fn recent_rank_anchor(
     let earliest = started_at
         .saturating_sub(2 * 60 * 60 * 1000)
         .max(session_start);
+    // A closer, incomplete game must not be skipped by the ended_at filter.
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM matches WHERE capture='live' AND started_at<?2
+         AND (ended_at>?2 OR (ended_at IS NULL AND started_at>=?3))
+         AND TRIM(COALESCE(account_name,'')) IN ('',?1))",
+        params![account_name, started_at, session_start],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
     let lobby = db
         .query_row(
             "SELECT observed_at,rank_points FROM lobby_rp_history
@@ -1151,33 +1161,40 @@ impl Store {
         if non_ranked_mode(&mode) {
             return Ok(false);
         }
-        if (diff == 0
+        if diff == 0
             && current.rank_tier.is_none()
             && current.rank_points.is_none()
-            && current.rp_delta.is_none())
-            || source == "manual"
+            && current.rp_delta.is_none()
         {
             return Ok(false);
         }
         let tier = rank_tier.trim();
         let trusted = valid_lobby_rank(tier, rank_points);
-        let protected =
-            edited || source == "verified_ranked_page" || field_locked(&locks, "rp_delta");
-        let mismatch = !protected
-            && current
-                .rp_delta
-                .is_some_and(|ocr_delta| (ocr_delta - diff).abs() > 5);
-        let delta = if protected {
-            current.rp_delta
-        } else if mismatch {
+        let protected = edited
+            || matches!(source.as_str(), "manual" | "verified_ranked_page")
+            || ["rank_tier", "rank_points", "rp_delta", "rp_source"]
+                .iter()
+                .any(|key| field_locked(&locks, key));
+        if protected {
+            let conflict = !trusted
+                || current.rank_tier.as_deref().is_some_and(|v| v != tier)
+                || current.rank_points.is_some_and(|v| v != rank_points)
+                || current.rp_delta.is_some_and(|v| v != diff);
+            let changed = conflict && update_rp_review_note(&tx, id, false, true)?;
+            tx.commit()?;
+            return Ok(changed);
+        }
+        let mismatch = current
+            .rp_delta
+            .is_some_and(|ocr_delta| (ocr_delta - diff).abs() > 5);
+        let delta = if mismatch {
             Some(diff)
         } else {
             Some(current.rp_delta.unwrap_or(diff))
         };
-        let next_source = if !protected
-            && (current.rp_delta.is_none()
-                || mismatch
-                || (trusted && source == "estimated_from_anchor"))
+        let next_source = if current.rp_delta.is_none()
+            || mismatch
+            || (trusted && source == "estimated_from_anchor")
         {
             "lobby_diff"
         } else {
@@ -1314,10 +1331,14 @@ impl Store {
         let mut changed = 0;
         let mut enqueued = false;
         for id in ids {
-            changed += tx.execute(
-                "UPDATE matches SET account_name=?2 WHERE id=?1 AND edited=0 AND account_name IS NOT ?2",
+            let updated = tx.execute(
+                "UPDATE matches SET account_name=?2 WHERE id=?1 AND edited=0 AND TRIM(COALESCE(account_name,''))='' AND ?2<>''",
                 params![id, account_name.trim()],
             )?;
+            if updated == 0 {
+                continue;
+            }
+            changed += updated;
             enqueued |= hwapex::enqueue_for_match(&tx, id)?;
         }
         tx.commit()?;

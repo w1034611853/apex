@@ -18,6 +18,7 @@ pub struct MatchTracker {
     last: Option<f64>,
     active: Option<f64>,
     pending: Option<f64>,
+    seen_hud: bool,
     selecting: bool,
     pre_last: Option<f64>,
     confirm_next_opening: bool,
@@ -32,7 +33,7 @@ pub struct MatchTracker {
     backdate_openings: bool,
     opening_hint: Option<f64>,
     spectating: bool,
-    spectate_select: Option<f64>,
+    select_first: Option<f64>,
     finished: bool,
     pub matches: Vec<Match>,
     pub events: Vec<MatchEvent>,
@@ -48,6 +49,7 @@ impl MatchTracker {
             last: None,
             active: None,
             pending: None,
+            seen_hud: false,
             selecting: false,
             pre_last: None,
             confirm_next_opening: false,
@@ -62,7 +64,7 @@ impl MatchTracker {
             backdate_openings: false,
             opening_hint: None,
             spectating: false,
-            spectate_select: None,
+            select_first: None,
             finished: false,
             matches: vec![],
             events: vec![],
@@ -95,12 +97,16 @@ impl MatchTracker {
     }
     fn start(&mut self, t: f64, reason: &str) {
         self.active = Some(t);
+        self.seen_hud = matches!(
+            reason,
+            "hud_resume" | "initial_match" | "opening_confirmed" | "opening_screen"
+        );
         self.recover_initial = false;
         self.hud_first = None;
         self.opening_hint = None;
         self.post_match = false;
         self.spectating = false;
-        self.spectate_select = None;
+        self.select_first = None;
         self.event("match_start", t, reason);
     }
     fn end(&mut self, t: f64, reason: &str) {
@@ -146,7 +152,7 @@ impl MatchTracker {
         let full_select =
             scene.kind == "pre_match" && scene.scores.get("legend_select") == Some(&1.);
         if gap || !full_select {
-            self.spectate_select = None;
+            self.select_first = None;
         }
         if self.backdate_openings
             && self.active.is_none()
@@ -175,17 +181,19 @@ impl MatchTracker {
             }
             "pre_match" => {
                 let select = full_select;
-                if select && self.active.is_some() && self.spectating {
+                if select
+                    && self.active.is_some()
+                    && (self.spectating || (self.seen_hud && !self.post_match && !self.selecting))
+                {
                     self.pre_last = Some(t);
                     self.recover_initial = false;
                     self.opening_hint = None;
                     self.end_pending = None;
-                    let first = *self.spectate_select.get_or_insert(t);
+                    let first = *self.select_first.get_or_insert(t);
                     if t > first && t - first <= self.max_gap {
-                        self.end(t, "next_match");
-                        let start = self.pending.take().unwrap_or(first);
-
-                        self.start(start, "legend_select");
+                        self.pending = None;
+                        self.end(first, "next_match");
+                        self.start(first, "legend_select");
                         self.selecting = true;
                     }
                 } else if select && self.active.is_some() && (self.selecting || !self.post_match) {
@@ -240,6 +248,7 @@ impl MatchTracker {
                 self.post_match = true;
             }
             "in_match_hud" => {
+                self.seen_hud = true;
                 self.selecting = false;
                 if self.spectating {
                     let first = *self.hud_first.get_or_insert(t);
@@ -295,6 +304,11 @@ impl MatchTracker {
         Ok(self.events[n..].to_vec())
     }
     pub fn finish(&mut self, end: f64) -> Result<Vec<MatchEvent>> {
+        let end = if self.live && end.is_finite() {
+            end.max(self.last.unwrap_or_default())
+        } else {
+            end
+        };
         if !end.is_finite() || end < self.last.unwrap_or(0.) {
             bail!("End time cannot precede the last frame");
         }
@@ -503,7 +517,7 @@ fn long_spectating_never_splits_and_respawn_stays_in_the_same_match() {
         tracker.matches,
         [Match {
             start: 0.,
-            end: 85.
+            end: 84.
         }]
     );
     assert_eq!(

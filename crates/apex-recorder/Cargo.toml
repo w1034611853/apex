@@ -25,3 +25,6 @@ replayed-encoder = {path="../encoder"}
 [target.'cfg(windows)'.dependencies.windows]
 version="0.62"
 features=["Win32_Media_MediaFoundation","Win32_System_Com_StructuredStorage","Win32_System_Variant","Win32_Graphics_Direct3D11"]
+
+[dev-dependencies]
+replayed-capture = {path="../capture"}

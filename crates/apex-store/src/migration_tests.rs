@@ -184,7 +184,7 @@ fn v9_upgrade_preserves_legacy_rank_values_and_manual_protection() -> Result<()>
     assert_eq!(stats.rank_tier.as_deref(), Some("Diamond IV"));
     assert_eq!(stats.rank_points, Some(11310));
     assert_eq!(upgraded.review("manual")?.unwrap().game.rp_source, "manual");
-    assert!(!upgraded.apply_lobby_differential("manual", "Diamond III", 13170, 70)?);
+    assert!(upgraded.apply_lobby_differential("manual", "Diamond III", 13170, 70)?);
     let stats = upgraded.stats("manual")?.unwrap();
     assert_eq!(stats.rank_points, Some(13120));
     assert_eq!(stats.rp_delta, Some(80));

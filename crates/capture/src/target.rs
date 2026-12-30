@@ -314,8 +314,15 @@ impl ApexWindow {
 /// Select only a window owned by an Apex executable, preferring the largest valid client area.
 #[cfg(any(windows, test))]
 pub(crate) fn apex_pid<'a>(list: &str, windows: &'a [ApexWindow]) -> Option<&'a ApexWindow> {
-    let owners = list
-        .lines()
+    let owners = apex_owners(list);
+    windows
+        .iter()
+        .filter(|window| owners.contains(&window.pid) && window.is_capturable())
+        .max_by_key(|window| u64::from(window.width) * u64::from(window.height))
+}
+#[cfg(any(windows, test))]
+pub(crate) fn apex_owners(list: &str) -> Vec<u32> {
+    list.lines()
         .filter_map(|line| {
             let mut fields = line.split(',').map(|s| s.trim_matches('"'));
             let name = fields.next()?;
@@ -327,11 +334,7 @@ pub(crate) fn apex_pid<'a>(list: &str, windows: &'a [ApexWindow]) -> Option<&'a 
             }
             fields.next()?.parse::<u32>().ok()
         })
-        .collect::<Vec<_>>();
-    windows
-        .iter()
-        .filter(|window| owners.contains(&window.pid) && window.is_capturable())
-        .max_by_key(|window| u64::from(window.width) * u64::from(window.height))
+        .collect()
 }
 
 /// Require three unchanged polls before automatic capture starts.
@@ -481,4 +484,44 @@ mod apex_tests {
         }
         assert_eq!(scene_sample_size(7680, 4320), Some((1440, 810)));
     }
+}
+
+/// A successful process enumeration can confirm exit even when no window is
+/// capturable. Failed enumerations reset the streak at the call site.
+#[derive(Default)]
+pub struct ExitDebounce {
+    pid: Option<u32>,
+    missed: u8,
+}
+impl ExitDebounce {
+    pub fn observe(&mut self, pid: Option<u32>, present: bool) -> bool {
+        if self.pid != pid || present {
+            self.missed = 0;
+            self.pid = pid;
+        }
+        if pid.is_none() {
+            return true;
+        }
+        if present {
+            return false;
+        }
+        self.missed += 1;
+        if self.missed < 3 {
+            return false;
+        }
+        self.missed = 0;
+        true
+    }
+}
+#[test]
+fn minimized_process_and_transient_absence_do_not_confirm_exit() {
+    let mut gate = ExitDebounce::default();
+    let list = "\"r5apex.exe\",\"77\"";
+    assert!(apex_pid(list, &[]).is_none());
+    let pid = Some(77);
+    assert!(!gate.observe(pid, false));
+    assert!(!gate.observe(pid, apex_owners(list).contains(&77)));
+    assert!(!gate.observe(pid, false));
+    assert!(!gate.observe(pid, false));
+    assert!(gate.observe(pid, false));
 }

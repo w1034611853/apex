@@ -1878,10 +1878,15 @@ fn hud_stretch(matcher: &apex_events::SceneMatcher, img: &RgbImage) -> Option<f3
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct SessionGeometry(Arc<Mutex<Option<FrameGeometry>>>);
+pub(crate) struct SessionGeometry(Arc<Mutex<(u64, Option<FrameGeometry>)>>, u64);
 impl SessionGeometry {
+    pub(crate) fn next_generation(&self) -> Self {
+        let mut state = self.0.lock().unwrap();
+        state.0 += 1;
+        Self(self.0.clone(), state.0)
+    }
     pub(crate) fn get(&self, w: u32, h: u32, mode: AspectMode) -> FrameGeometry {
-        if let Some(g) = *self.0.lock().unwrap()
+        if let Some(g) = self.0.lock().unwrap().1
             && (g.frame_width, g.frame_height) == (w, h)
             && (mode == AspectMode::Auto || g.aspect_mode == mode)
         {
@@ -1890,7 +1895,11 @@ impl SessionGeometry {
         FrameGeometry::new(w, h, mode)
     }
     fn confirm(&self, w: u32, h: u32, factor: f32) {
-        let mut shared = self.0.lock().unwrap();
+        let mut slot = self.0.lock().unwrap();
+        if slot.0 != self.1 {
+            return;
+        }
+        let shared = &mut slot.1;
         let bars = shared
             .filter(|g| (g.frame_width, g.frame_height) == (w, h))
             .map_or_else(
@@ -1909,7 +1918,11 @@ impl SessionGeometry {
         mode: AspectMode,
         bars: apex_vision::geometry::BlackBars,
     ) {
-        let mut shared = self.0.lock().unwrap();
+        let mut slot = self.0.lock().unwrap();
+        if slot.0 != self.1 {
+            return;
+        }
+        let shared = &mut slot.1;
         let mut geometry = shared
             .filter(|g| (g.frame_width, g.frame_height) == (w, h) && g.aspect_mode == mode)
             .unwrap_or_else(|| FrameGeometry::new(w, h, mode));
@@ -2124,10 +2137,11 @@ pub(crate) struct ReplaySnapshot {
     pub review_image: Option<RgbImage>,
 }
 pub(crate) struct LiveMatchAnalyzer {
+    pub(crate) tail_result: Option<summary_ocr::SummaryStats>,
     workers: Vec<thread::JoinHandle<()>>,
-    tx: SyncSender<(i64, ReadFrame, bool)>,
-    flash_tx: SyncSender<(i64, ReadFrame)>,
-    tail_tx: SyncSender<(i64, ReadTail)>,
+    tx: Option<SyncSender<(i64, ReadFrame, bool)>>,
+    flash_tx: Option<SyncSender<(i64, ReadFrame)>>,
+    tail_tx: Option<SyncSender<(i64, ReadTail)>>,
     state: Shared,
     start: i64,
 }
@@ -2193,6 +2207,27 @@ pub(crate) fn should_discard_short_empty_recording(
         || !review.combat_events.is_empty()
         || !review.track_points.is_empty()
         || !review.ring_zones.is_empty())
+}
+
+pub(crate) fn finish_workers(
+    workers: Vec<thread::JoinHandle<()>>,
+    deadline: std::time::Instant,
+) -> bool {
+    let mut complete = true;
+    for worker in workers {
+        while !worker.is_finished() && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if !worker.is_finished() {
+            eprintln!("live analyzer drain timeout");
+            return false;
+        }
+        if worker.join().is_err() {
+            eprintln!("live analyzer panicked");
+            complete = false;
+        }
+    }
+    complete
 }
 
 impl LiveMatchAnalyzer {
@@ -2276,20 +2311,46 @@ impl LiveMatchAnalyzer {
     }
     pub(crate) fn push(&self, t: i64, img: RgbImage, post: bool) -> Result<()> {
         self.tx
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("analyzer sealed"))?
             .send((t, Box::new(move || Ok(img)), post))
             .map_err(|_| anyhow::anyhow!("live analyzer stopped"))
+    }
+    // Under sustained SQLite backpressure retain the observed stats, not the
+    // raw review frame or worker handles. Inputs have already been closed.
+    pub(crate) fn take_workers(&mut self) -> Vec<thread::JoinHandle<()>> {
+        std::mem::take(&mut self.workers)
+    }
+    pub(crate) fn compact(&mut self) {
+        let frozen = self
+            .state
+            .try_lock()
+            .ok()
+            .map(|mut state| std::mem::take(&mut *state));
+        if let Some(mut state) = frozen {
+            state.review_snapshot = None;
+            state.lines.clear();
+            self.state = Arc::new(Mutex::new(state));
+        }
+    }
+    pub(crate) fn seal(&mut self) {
+        self.tx = None;
+        self.flash_tx = None;
+        self.tail_tx = None;
     }
     pub(crate) fn drain(self, start: i64, end: i64, path: &Path) -> Result<ReplaySnapshot> {
         drop(self.tx);
         drop(self.flash_tx);
         drop(self.tail_tx);
-        for worker in self.workers {
-            worker
-                .join()
-                .map_err(|_| anyhow::anyhow!("live analyzer panicked"))?;
-        }
+        let incomplete = !finish_workers(
+            self.workers,
+            std::time::Instant::now() + std::time::Duration::from_secs(12),
+        );
         let mut s = std::mem::take(&mut *self.state.lock().unwrap());
-        let summary_captured = s.has_summary_card();
+        if let Some(stats) = self.tail_result {
+            s.summary.merge_from(&stats);
+        }
+        let summary_captured = incomplete || s.has_summary_card();
         let player_name_source = if s.summary_player_name.is_some() {
             Some(AccountNameSource::Summary)
         } else if s.player_name.is_some() {
@@ -2818,16 +2879,19 @@ impl LiveMatchAnalyzer {
             }
         });
         Self {
-            tx,
-            flash_tx,
-            tail_tx,
+            tx: Some(tx),
+            flash_tx: Some(flash_tx),
+            tail_tx: Some(tail_tx),
             state,
             start,
+            tail_result: None,
             workers: vec![event_worker, maps_worker, flash_worker, ocr_worker],
         }
     }
     pub fn submit_tail(&self, t: i64, read: ReadTail) -> bool {
-        self.tail_tx.try_send((t, read)).is_ok()
+        self.tail_tx
+            .as_ref()
+            .is_some_and(|tx| tx.try_send((t, read)).is_ok())
     }
     pub(crate) fn probe(
         &self,
@@ -2836,24 +2900,30 @@ impl LiveMatchAnalyzer {
         strip: impl FnOnce() -> Result<Vec<u8>> + Send + 'static,
         read: ReadFrame,
     ) -> bool {
-        self.flash_tx
-            .try_send((
-                t,
-                Box::new(move || {
-                    if settlement_strip(&strip()?, g) {
-                        read()
-                    } else {
-                        Ok(RgbImage::new(0, 0))
-                    }
-                }),
-            ))
-            .is_ok()
+        let Some(tx) = self.flash_tx.as_ref() else {
+            return false;
+        };
+        tx.try_send((
+            t,
+            Box::new(move || {
+                if settlement_strip(&strip()?, g) {
+                    read()
+                } else {
+                    Ok(RgbImage::new(0, 0))
+                }
+            }),
+        ))
+        .is_ok()
     }
     pub fn submit(&self, t: i64, read: ReadFrame, post: bool) -> bool {
         if post {
-            self.flash_tx.try_send((t, read)).is_ok()
+            self.flash_tx
+                .as_ref()
+                .is_some_and(|tx| tx.try_send((t, read)).is_ok())
         } else {
-            self.tx.try_send((t, read, false)).is_ok()
+            self.tx
+                .as_ref()
+                .is_some_and(|tx| tx.try_send((t, read, false)).is_ok())
         }
     }
     pub fn counts(&self) -> Option<Counts> {
@@ -3481,6 +3551,8 @@ fn finish_waits_for_submitted_frames_before_saving() -> Result<()> {
     let state = engine.state.clone();
     engine
         .tx
+        .as_ref()
+        .unwrap()
         .send((
             0,
             Box::new(move || {
@@ -3538,6 +3610,8 @@ fn bgra_live_banners() -> Result<()> {
             let bgra = img.clone();
             engine
                 .tx
+                .as_ref()
+                .unwrap()
                 .send((t, Box::new(move || from_bgra(1920, 1080, &bgra)), false))
                 .unwrap();
         }
@@ -3545,6 +3619,8 @@ fn bgra_live_banners() -> Result<()> {
     let (tx, rx) = sync_channel(1);
     engine
         .tx
+        .as_ref()
+        .unwrap()
         .send((
             3000,
             Box::new(move || {
@@ -4000,6 +4076,8 @@ fn ranked_observer_waits_for_pixel_stability_then_verifies_one_frame() {
         let img = settled.clone();
         engine
             .flash_tx
+            .as_ref()
+            .unwrap()
             .send((t, Box::new(move || Ok(img))))
             .unwrap();
     }
@@ -4199,7 +4277,7 @@ fn four_cell_verified_observation_is_protected_from_lobby_overwrite() -> anyhow:
 
     let mut store = Store::open(":memory:")?;
     store.save(&review)?;
-    assert!(!store.apply_lobby_differential(&review.game.id, "钻石 IV", 12060, 20)?);
+    assert!(store.apply_lobby_differential(&review.game.id, "钻石 IV", 12060, 20)?);
     let saved = store.review(&review.game.id)?.unwrap();
     assert_eq!(saved.game.rp_source, "verified_ranked_page");
     assert_eq!(saved.stats.unwrap().rp_delta, Some(-55));
@@ -4803,4 +4881,31 @@ fn corrected_local_card_revokes_previous_identity() {
             .collect::<Vec<_>>(),
         ["Bravo"]
     );
+}
+
+#[test]
+fn late_geometry_cannot_overwrite_new_generation() {
+    let cache = SessionGeometry::default();
+    let old = cache.next_generation();
+    let current = cache.next_generation();
+    current.confirm(1920, 1080, 1.25);
+    old.confirm(1920, 1080, 1.5);
+    assert_eq!(
+        cache
+            .get(1920, 1080, AspectMode::Auto)
+            .horizontal_stretch_factor,
+        1.25
+    );
+}
+
+#[test]
+fn sealed_analyzer_exits_before_save_consumer_runs() {
+    let mut engine = LiveMatchAnalyzer::spawn_empty(100);
+    engine.seal();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while engine.workers.iter().any(|worker| !worker.is_finished()) {
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!engine.submit(0, Box::new(|| Ok(RgbImage::new(1, 1))), false));
 }

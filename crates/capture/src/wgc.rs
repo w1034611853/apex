@@ -315,7 +315,10 @@ impl Handover {
             }
         }
         if self.full_since.get_or_insert_with(Instant::now).elapsed() >= Self::STUCK {
-            bail!("the hardware encoder has held every capture texture for {:?} without releasing one", Self::STUCK);
+            bail!(
+                "the hardware encoder has held every capture texture for {:?} without releasing one",
+                Self::STUCK
+            );
         }
         Ok(None)
     }
@@ -695,6 +698,7 @@ impl WgcCapture {
                 match self.build_session() {
                     Ok(()) => {
                         tracing::info!(attempt, "the graphics device is back; capture resumed");
+                        self.pending_size = Some(self.size);
                         self.recovery = None;
                     }
                     Err(e) => tracing::debug!(attempt, "rebuilding the capture failed: {e:#}"),
@@ -996,7 +1000,7 @@ impl Session {
             // HRESULT in the chain to tell a lost device from an ordinary failure.
             Err(e) => {
                 return Err(anyhow::Error::new(e)
-                    .context("Direct3D11CaptureFramePool::TryGetNextFrame failed"))
+                    .context("Direct3D11CaptureFramePool::TryGetNextFrame failed"));
             }
         };
 
@@ -1085,7 +1089,7 @@ impl Session {
                 Err(e) => {
                     return Err(anyhow::Error::new(e).context(
                         "Direct3D11CaptureFramePool::TryGetNextFrame failed while draining",
-                    ))
+                    ));
                 }
             };
             // SAFETY: `frame` is a live `Direct3D11CaptureFrame` from this session's own frame pool, owned
@@ -1858,6 +1862,9 @@ fn window_pid(hwnd: HWND) -> u32 {
 
 /// Query process metadata only. Return an eligible window owned by a whitelisted Apex process.
 pub fn apex_window() -> Result<Option<ApexWindow>> {
+    Ok(apex_presence(None)?.0)
+}
+pub fn apex_presence(pid: Option<u32>) -> Result<(Option<ApexWindow>, bool)> {
     use std::os::windows::process::CommandExt;
     let list = std::env::var_os("SystemRoot")
         .map(std::path::PathBuf::from)
@@ -1870,9 +1877,14 @@ pub fn apex_window() -> Result<Option<ApexWindow>> {
         })
         .filter(|output| output.status.success())
         .map(|output| output.stdout)
-        .unwrap_or_default();
+        .filter(|bytes| !bytes.is_empty())
+        .context("tasklist unavailable")?;
     let windows = apex_windows();
-    Ok(crate::target::apex_pid(&String::from_utf8_lossy(&list), &windows).copied())
+    let list = String::from_utf8_lossy(&list);
+    Ok((
+        crate::target::apex_pid(&list, &windows).copied(),
+        pid.is_some_and(|p| crate::target::apex_owners(&list).contains(&p)),
+    ))
 }
 
 /// Sample a WGC BGRA surface on the scene consumer. Never map the encoder input itself.
