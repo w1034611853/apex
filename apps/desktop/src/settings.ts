@@ -5,6 +5,7 @@ export type AspectMode =
   "auto" | "native" | "stretch4x3" | "stretch16x10" | "native21x9";
 
 export type Preferences = {
+  system_fallback?: boolean;
   microphone?: boolean;
   minimize_to_tray?: boolean;
   output_dir: string;
@@ -32,6 +33,7 @@ export async function saveRecordingPreferences(next: Preferences) {
     outputDir: next.output_dir,
     autoAnalyze: next.auto_analyze,
     microphone: next.microphone ?? false,
+    ...(next.system_fallback === undefined ? {} : { systemFallback: next.system_fallback }),
     aspectMode: next.aspect_mode,
   });
 }

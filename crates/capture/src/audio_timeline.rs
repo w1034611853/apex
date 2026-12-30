@@ -79,6 +79,7 @@ pub(crate) struct AudioTimeline {
     pending: Vec<u8>,
     /// Padded frame ranges not yet fully emitted, oldest first.
     fills: VecDeque<(u64, u64)>,
+    pub(crate) received: bool,
     scratch: Vec<u8>,
     /// Packets whose timestamp the recording could not account for, and the stretches dropped for
     /// the same reason. Counted so the anomaly can be reported once instead of per packet.
@@ -95,6 +96,7 @@ impl AudioTimeline {
             emitted: 0,
             pending: Vec::new(),
             fills: VecDeque::new(),
+            received: false,
             scratch: Vec::new(),
             unusable_timestamps: 0,
             dropped_stretches: 0,
@@ -149,6 +151,7 @@ impl AudioTimeline {
                     return other.map(|_| true);
                 }
             };
+            self.received |= !scratch.is_empty();
             self.place(info, &scratch);
             self.scratch = scratch;
         }

@@ -53,6 +53,9 @@ function renderLatest() {
   }
   if (!latestPayload) return;
   const [status, toast] = latestPayload;
+  const audio = (status as OverlayStatus & { audio_status?: string }).audio_status;
+  const [game, mic] = audio?.split(" · ") ?? [];
+  const signal = (source: string) => source.includes("已收到音频包") ? "已收到音频包" : "未收到音频包";
   const now = Date.now();
   const view = deriveOverlayView(tracker, status, now, toast);
   if (view.nextExpiryMs && view.nextExpiryMs > now) {
@@ -161,6 +164,12 @@ function renderLatest() {
             </>
           )}
         </div>
+        {game && (
+          <div className="hud-line2">
+            {game.split(/[（ ：]/)[0]} · {signal(game)}
+            {mic && ` · 麦克风${signal(mic)}`}
+          </div>
+        )}
         {view.countersLine && (
           <div className="hud-line2">{view.countersLine}</div>
         )}

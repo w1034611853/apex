@@ -22,7 +22,9 @@ pub async fn export_highlight_clip(
     label: String,
 ) -> Result<ClipResult> {
     let output_path = default_clip_path(&source_video, &output_dir(&app), &label, start_sec);
+    let guard = crate::output_guard(&app, &output_path)?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
         clip(ClipRequest {
             source_video,
             start_sec,
@@ -89,7 +91,9 @@ pub async fn export_highlight_reel(
             clip.duration_s > 0.
         });
     }
+    let guard = crate::output_guard(&app, &request.output_path)?;
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
         export_reel(request).map_err(|error| format!("{error:#}"))
     })
     .await

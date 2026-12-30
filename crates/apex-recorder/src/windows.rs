@@ -198,6 +198,10 @@ pub struct LiveCapture {
     pid: Option<u32>,
     retries: u32,
     video: WgcCapture,
+    fallback_allowed: bool,
+    mode: String,
+    space_check: std::time::Instant,
+    db: PathBuf,
     audio: Option<Box<dyn AudioBackend>>,
     mic: Option<Box<dyn AudioBackend>>,
     pending: [std::collections::VecDeque<replayed_capture::AudioBuffer>; 2],
@@ -231,21 +235,35 @@ impl LiveCapture {
         sink: NativeSink,
     ) -> Result<(Self, Samples<F>)> {
         let mut video = WgcCapture::for_pid(&target, pid)?;
-        let start = |mut backend: Box<dyn AudioBackend>| {
-            backend.start().ok()?;
-            Some(backend)
+        let start = |mut backend: Box<dyn AudioBackend>| -> Result<_> {
+            backend.start()?;
+            Ok(backend)
         };
-        let audio = if pid.is_some() {
-            platform::isolated_audio_backend(Box::new(move || pid))
-        } else {
-            platform::default_audio_backend(Default::default())
-        }
-        .ok()
-        .and_then(start);
+        let mut mode = "进程音频".to_string();
+        let isolated = pid
+            .context("未检测到游戏进程")
+            .and_then(|_| platform::isolated_audio_backend(Box::new(move || pid)))
+            .and_then(start);
+        let isolated_started = isolated.is_ok();
+        let audio = match isolated {
+            Ok(a) => Some(a),
+            Err(e) if c.system_fallback => {
+                mode = format!("系统混音（含其他应用声音，{e:#}）");
+                platform::default_audio_backend(Default::default())
+                    .and_then(start)
+                    .map_err(|err| mode = format!("无游戏声音：{err:#}"))
+                    .ok()
+            }
+            Err(e) => {
+                mode = format!("无游戏声音：{e:#}");
+                None
+            }
+        };
         let mic = if c.microphone {
             replayed_capture::wasapi_mic::microphone_backend("")
-                .ok()
                 .and_then(start)
+                .map_err(|e| mode.push_str(&format!(" 麦克风启动失败：{e:#}")))
+                .ok()
         } else {
             None
         };
@@ -257,6 +275,10 @@ impl LiveCapture {
                 pid,
                 retries: 0,
                 video,
+                fallback_allowed: c.system_fallback && isolated_started,
+                mode,
+                space_check: std::time::Instant::now(),
+                db: c.db_path.clone(),
                 audio,
                 mic,
                 pending: Default::default(),
@@ -314,8 +336,8 @@ impl LiveCapture {
             if let Some(pid) = self.pid
                 && !matches!(replayed_capture::wgc::apex_presence(Some(pid)),Ok((Some(window),true)) if window.pid==pid)
             {
-                std::thread::sleep(Duration::from_millis(500));
-                return Ok(());
+                std::thread::sleep(Duration::from_millis(20));
+                return self.drain_audio();
             }
             anyhow::ensure!(self.retries < 4, "WGC stalled after four restarts");
             std::thread::sleep(Duration::from_millis(100 << self.retries));
@@ -512,9 +534,45 @@ impl LiveCapture {
                 }
             }
         }
+        self.drain_audio()
+    }
+    pub fn audio_status(&self) -> String {
+        let mut result = self.mode.clone();
+        if let Some(a) = &self.audio {
+            result.push_str(&format!(" {}", a.health()))
+        }
+        if let Some(m) = &self.mic {
+            result.push_str(&format!(" · 麦克风 {}", m.health()))
+        }
+        result
+    }
+    fn drain_audio(&mut self) -> Result<()> {
+        if self.space_check.elapsed() >= Duration::from_secs(2) {
+            crate::check_space(&self.sink.dir, &self.db)?;
+            self.space_check = std::time::Instant::now();
+        }
         if let Some(source) = self.audio.as_mut() {
             while let Some(audio) = source.next_buffer(Duration::ZERO)? {
                 self.pending[0].push_back(audio);
+            }
+        }
+        if self.fallback_allowed
+            && let Some(error) = self
+                .audio
+                .as_ref()
+                .and_then(|a| a.activation_failure())
+                .map(str::to_owned)
+        {
+            self.fallback_allowed = false;
+            match platform::default_audio_backend(Default::default()).and_then(|mut source| {
+                source.start()?;
+                Ok(source)
+            }) {
+                Ok(system) => {
+                    self.mode = format!("系统混音（含其他应用声音，进程激活失败：{error}）");
+                    self.audio = Some(system);
+                }
+                Err(e) => self.mode = format!("进程音频（系统混音启动失败：{e:#}）"),
             }
         }
         if let Some(mic) = self.mic.as_mut() {

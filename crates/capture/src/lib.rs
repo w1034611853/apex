@@ -20,6 +20,8 @@ pub mod target;
 // and this crate's own tests use it.
 #[cfg(any(windows, test))]
 mod watch;
+#[cfg(windows)]
+pub use watch::is_device_lost_code;
 
 pub mod audio_devices;
 
@@ -784,6 +786,12 @@ pub trait CaptureBackend: Send {
 }
 
 pub trait AudioBackend: Send {
+    fn activation_failure(&self) -> Option<&str> {
+        None
+    }
+    fn health(&self) -> String {
+        String::new()
+    }
     fn start(&mut self) -> anyhow::Result<()>;
     fn next_buffer(&mut self, timeout: Duration) -> anyhow::Result<Option<AudioBuffer>>;
     fn stop(&mut self) -> anyhow::Result<()>;

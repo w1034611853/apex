@@ -1,3 +1,6 @@
+import { invoke } from "@tauri-apps/api/core";
+import { installDownloaded } from "./updater";
+vi.mock("@tauri-apps/api/core",()=>({invoke:vi.fn()}));
 import { afterEach, expect, test, vi } from "vitest";
 import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -37,7 +40,7 @@ function fakeUpdate(version = "0.7.2") {
     version,
     date: "2026-12-27T08:00:00Z",
     body: "改进录制稳定性",
-    downloadAndInstall: vi.fn(),
+    download: vi.fn(), install: vi.fn(),
   } as unknown as Update;
 }
 
@@ -67,7 +70,7 @@ test("version uses Tauri and falls back when app metadata is unavailable", async
 
 test("download events accumulate bytes and calculate a bounded percentage", async () => {
   const update = fakeUpdate();
-  vi.mocked(update.downloadAndInstall).mockImplementation(async (onEvent) => {
+  vi.mocked(update.download).mockImplementation(async (onEvent) => {
     onEvent?.({ event: "Started", data: { contentLength: 2048 } });
     onEvent?.({ event: "Progress", data: { chunkLength: 1024 } });
     onEvent?.({ event: "Progress", data: { chunkLength: 1024 } });
@@ -90,7 +93,7 @@ test("active recording blocks installation before any updater call", async () =>
   await expect(downloadUpdate(update, vi.fn(), true)).rejects.toThrow(
     RECORDING_WARNING,
   );
-  expect(update.downloadAndInstall).not.toHaveBeenCalled();
+  expect(update.download).not.toHaveBeenCalled();
 });
 
 test("modal exposes release details and a manual-download error fallback", () => {
@@ -124,4 +127,13 @@ test("modal exposes release details and a manual-download error fallback", () =>
   );
   expect(failed).toContain("网络不可用");
   expect(failed).toContain(`href="${RELEASES_URL}"`);
+});
+
+test("a match starting during download must drain before install", async ()=>{
+ const update=fakeUpdate();
+ await downloadUpdate(update,vi.fn(),false);
+ vi.mocked(invoke).mockRejectedValueOnce(new Error("pending.mp4"));
+ await expect(installDownloaded(update)).rejects.toThrow("pending.mp4");
+ expect(invoke).toHaveBeenCalledWith("prepare_install");
+ expect(update.install).not.toHaveBeenCalled();
 });

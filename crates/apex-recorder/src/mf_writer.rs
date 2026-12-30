@@ -27,7 +27,7 @@ fn first_sample<T>(
     attempt: impl Fn(bool) -> Result<T>,
 ) -> Result<T> {
     match attempt(*direct) {
-        Err(err) if *direct => {
+        Err(err) if *direct && !crate::controller::recoverable(&err) => {
             *direct = false;
             let _ = std::fs::remove_file(path);
             attempt(false)
@@ -69,10 +69,6 @@ impl Recording {
                 .with_context(diagnostic)?;
         }
         self.written += 1;
-        if let Some(w) = &mut self.writer {
-            w.fill_silence(ticks(frame.pts.saturating_sub(w.origin)))
-                .with_context(diagnostic)?;
-        }
         Ok(())
     }
     pub fn audio(&mut self, block: AudioBuffer) -> Result<()> {
@@ -119,20 +115,7 @@ fn submit(w: &MfMp4Writer, frame: &Frame, size: (u32, u32), direct: bool) -> Res
     w.video(None, &pixels, frame.pts)
 }
 
-// Crop right/bottom edges and pad smaller windows with black.
-fn fit(data: &[u8], pitch: usize, (sw, sh): (u32, u32), (w, h): (u32, u32)) -> Result<Vec<u8>> {
-    let stride = w as usize * 4;
-    let bytes = sw.min(w) as usize * 4;
-    ensure!(
-        pitch >= bytes && data.len() >= pitch * sh as usize,
-        "invalid BGRA stride or buffer"
-    );
-    let mut out = vec![0; stride * h as usize];
-    for y in 0..sh.min(h) as usize {
-        out[y * stride..y * stride + bytes].copy_from_slice(&data[y * pitch..y * pitch + bytes]);
-    }
-    Ok(out)
-}
+use crate::controller::fit;
 
 pub(crate) fn readback(frame: &GpuTexture, size: (u32, u32)) -> Result<Vec<u8>> {
     readback_rect(frame, size, None)
@@ -351,7 +334,7 @@ impl MfMp4Writer {
         let Some(stream) = self.audio else {
             return Ok(());
         };
-        if a.pts < self.origin || a.frames == 0 {
+        if a.frames == 0 {
             return Ok(());
         }
         // Capture normalizes both endpoints to stereo PCM16. Treat malformed
@@ -360,27 +343,26 @@ impl MfMp4Writer {
             return Ok(());
         }
 
-        let duration = a.frames as i64 * 10_000_000 / 48000;
-        let time = ticks(a.pts - self.origin).max(self.next_audio);
-        self.write(stream, &memory(&a.data)?, time, duration)?;
+        let pts = if a.pts < self.origin {
+            -ticks(self.origin - a.pts)
+        } else {
+            ticks(a.pts - self.origin)
+        };
+        let skip = crate::controller::covered_frames(pts, self.next_audio);
+        if skip >= a.frames {
+            return Ok(());
+        }
+        let duration = (a.frames - skip) as i64 * 10_000_000 / 48000;
+        let time = pts + skip as i64 * 10_000_000 / 48000;
+        self.write(stream, &memory(&a.data[skip * 4..])?, time, duration)?;
         self.next_audio = time + duration;
         Ok(())
     }
-    // Leave 100 ms for late WASAPI packets. Keep AAC moving on silent endpoints.
-    fn fill_silence(&mut self, video_time: i64) -> Result<()> {
-        if let Some(stream) = self.audio {
-            while video_time - self.next_audio >= 1_000_000 {
-                let time = (video_time - 2_000_000).max(self.next_audio);
-                self.write(stream, &memory(&[0; 1920])?, time, 100_000)
-                    .context("silent PCM16")?;
-                self.next_audio = time + 100_000;
-            }
-        }
-        Ok(())
-    }
-    pub fn finalize(mut self) -> Result<()> {
+    pub fn finalize(self) -> Result<()> {
         if self.next_audio == 0 {
-            self.fill_silence(1_000_000)?;
+            if let Some(stream) = self.audio {
+                self.write(stream, &memory(&[0; 1920])?, 0, 100_000)?;
+            }
         }
         unsafe { self.writer.Finalize()? }
         drop(self);
@@ -457,13 +439,8 @@ fn empty_stop_and_first_error() {
 }
 
 #[test]
-fn crop_and_pad_pitched_bgra() -> Result<()> {
-    let data = [1; 32];
-    assert_eq!(fit(&data, 16, (3, 2), (2, 2))?, vec![1; 16]);
-    assert_eq!(
-        fit(&data, 16, (1, 1), (2, 2))?,
-        [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    );
+fn scale_pitched_bgra() -> Result<()> {
+    assert_eq!(fit(&[1; 32], 16, (1, 1), (2, 2))?, vec![1; 16]);
     Ok(())
 }
 

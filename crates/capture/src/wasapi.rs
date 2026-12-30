@@ -255,8 +255,9 @@ impl WasapiLoopback {
         find_game: Option<GameFinder>,
         output_device: &str,
     ) -> Result<Self> {
-        if mode == GameAudioSource::App && !process_loopback_supported() {
-            bail!("Isolated game and application audio require Windows build {PROCESS_LOOPBACK_MIN_BUILD} or later. To capture all desktop sound instead, disable separate application audio and explicitly choose System audio.");
+        let build = windows_build();
+        if mode == GameAudioSource::App && build < PROCESS_LOOPBACK_MIN_BUILD {
+            bail!("Windows build {build} 不支持进程音频（需要 {PROCESS_LOOPBACK_MIN_BUILD} 或更高版本）");
         }
         Ok(Self {
             mode,
@@ -326,6 +327,12 @@ impl WasapiLoopback {
 }
 
 impl AudioBackend for WasapiLoopback {
+    fn activation_failure(&self) -> Option<&str> {
+        self.source.as_ref()?.activation_failure()
+    }
+    fn health(&self) -> String {
+        self.source.as_ref().map(|s| s.health()).unwrap_or_default()
+    }
     fn start(&mut self) -> Result<()> {
         if self.source.is_some() {
             bail!("WASAPI loopback capture is already started");
@@ -507,7 +514,7 @@ impl EndpointFactory for WasapiFactory {
 
 /// Whether this Windows build has process loopback. `RtlGetVersion` because `GetVersionEx`
 /// reports whatever the application manifest claims.
-fn process_loopback_supported() -> bool {
+fn windows_build() -> u32 {
     let mut info = OSVERSIONINFOW {
         dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
         ..Default::default()
@@ -520,7 +527,11 @@ fn process_loopback_supported() -> bool {
         supported,
         "process loopback availability"
     );
-    supported
+    if status.is_ok() {
+        info.dwBuildNumber
+    } else {
+        0
+    }
 }
 
 /// Signals the waiting thread when process-loopback activation finishes. Agile, because the audio

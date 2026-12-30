@@ -1066,6 +1066,10 @@ type LiveStatus = {
   ranked_revision?: number;
   last_saved_match_id?: string;
   last_saved_account_name?: string | null;
+  audio_status?: string;
+  can_cancel_shutdown?: boolean;
+  shutdown_error?: string;
+  save_failures?: Record<string,string>;
   last_live_error?: string;
   dropped_frames?: number;
   templates_loaded?: boolean;
@@ -1251,9 +1255,16 @@ function RecorderPanel({
       lock(false);
     }
   }
+  const notices = <>
+    {s.can_cancel_shutdown && <Button onClick={()=>invoke("cancel_shutdown").catch(fail)}>正在保存，取消退出或安装</Button>}
+    {s.shutdown_error && <Alert type="warning" message={s.shutdown_error} />}
+    {active && s.audio_status && <Alert type={s.audio_status.includes("无游戏声音") ? "warning" : "info"} message={s.audio_status} />}
+    {Object.entries(s.save_failures ?? {}).map(([path,error])=><Alert key={path} type="error" message={`保存失败 · ${path} · ${error}`} action={<Button onClick={()=>invoke("retry_save",{path}).catch(fail)}>重试保存</Button>} />)}
+  </>;
   if (!visible)
     return (
       <>
+        {notices}
         {s.last_live_error && (
           <Alert type="error" message={s.last_live_error} />
         )}
@@ -1460,6 +1471,11 @@ function RecorderPanel({
               </Button>
             </>
           )}
+          {s.native_media_foundation && <Space>
+            <Switch disabled={!loaded || active} checked={settings.system_fallback ?? false}
+              onChange={(system_fallback)=>save({...settings,system_fallback})}/>
+            不支持进程音频时改用系统混音（会录入通话及其他应用声音）
+          </Space>}
           {s.native_media_foundation && (
             <Space>
               <Switch
@@ -1509,6 +1525,7 @@ function RecorderPanel({
           s.queue_status.last_analysis_error !== s.last_error && (
             <Alert type="error" message={s.queue_status.last_analysis_error} />
           )}
+        {notices}
         {s.last_live_error && (
           <Alert showIcon type="error" message={s.last_live_error} />
         )}
@@ -1861,6 +1878,7 @@ export function App() {
         output_dir: next.output_dir,
         auto_analyze: next.auto_analyze,
         microphone: next.microphone,
+        system_fallback: next.system_fallback,
         aspect_mode: next.aspect_mode,
       }));
     } catch (error) {

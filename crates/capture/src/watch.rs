@@ -244,7 +244,7 @@ const DXGI_ERROR_DRIVER_INTERNAL_ERROR: i32 = 0x887A_0020_u32 as i32;
 /// The codes a D3D11 call returns once the device has been removed or reset. Every one of them is
 /// permanent for the device that returned it and recoverable by building another, which is the
 /// difference from an error that no rebuild would change.
-pub(crate) fn is_device_lost_code(hresult: i32) -> bool {
+pub fn is_device_lost_code(hresult: i32) -> bool {
     matches!(
         hresult,
         DXGI_ERROR_DEVICE_REMOVED

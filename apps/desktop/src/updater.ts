@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useReducer, useRef } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { relaunch } from "@tauri-apps/plugin-process";
@@ -115,7 +116,7 @@ export async function downloadUpdate(
   assertUpdateAllowed(recording);
   let downloaded = 0;
   let total = 0;
-  await update.downloadAndInstall((event) => {
+  await update.download((event) => {
     if (event.event === "Started") {
       total = event.data.contentLength ?? 0;
       downloaded = 0;
@@ -124,6 +125,17 @@ export async function downloadUpdate(
     }
     onProgress({ downloaded, total });
   });
+}
+
+export async function installDownloaded(update: Update) {
+  await invoke("prepare_install");
+  try {
+    await update.install();
+    await relaunch();
+  } catch (error) {
+    await invoke("cancel_install");
+    throw error;
+  }
 }
 
 export function useUpdater(recording: boolean) {
@@ -165,8 +177,8 @@ export function useUpdater(recording: boolean) {
         (progress) => dispatch({ type: "downloading", progress }),
         recordingRef.current,
       );
+      await installDownloaded(update);
       dispatch({ type: "ready" });
-      if (!recordingRef.current) await relaunch();
     } catch (error) {
       dispatch({ type: "error", error: String(error) });
     }
@@ -175,7 +187,8 @@ export function useUpdater(recording: boolean) {
   const restart = useCallback(async () => {
     try {
       assertUpdateAllowed(recordingRef.current);
-      await relaunch();
+      await invoke("prepare_install");
+      await relaunch().catch(async error => { await invoke("cancel_install"); throw error; });
     } catch (error) {
       dispatch({ type: "error", error: String(error) });
     }

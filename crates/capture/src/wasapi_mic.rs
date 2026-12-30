@@ -514,6 +514,9 @@ mod wasapi_impl {
     }
 
     impl AudioBackend for WasapiMicrophone {
+        fn health(&self) -> String {
+            self.source.as_ref().map(|s| s.health()).unwrap_or_default()
+        }
         fn start(&mut self) -> Result<()> {
             if self.source.is_some() {
                 bail!("WASAPI microphone capture is already started");
@@ -547,20 +550,13 @@ mod wasapi_impl {
                 device: self.device.clone(),
                 last_key: String::new(),
             };
-            // Failing to open the first stream is fatal, unlike every later loss: a recording
-            // that asked for a microphone and never had one should say so at start.
-            match RecoveringSource::start(opener, AudioTimeline::new(TARGET, now), now) {
-                Ok(source) => {
-                    self.source = Some(source);
-                    self.watched_generation = 0;
-                    Ok(())
-                }
-                Err(e) => {
-                    // Nothing was captured, so hand the apartment back rather than leave the thread in one nobody owns.
-                    self.release_com();
-                    Err(e)
-                }
-            }
+            self.source = Some(RecoveringSource::waiting(
+                opener,
+                AudioTimeline::new(TARGET, now),
+                now,
+            ));
+            self.watched_generation = 0;
+            Ok(())
         }
 
         /// Returns the next whole 10ms block, or `Ok(None)` when nothing is due within `timeout`. A zero
@@ -699,7 +695,14 @@ mod wasapi_impl {
         }
 
         fn wanted(&mut self) -> Result<String> {
-            Ok(self.last_key.clone())
+            if !self.device.is_empty() {
+                return Ok(self.device.clone());
+            }
+            // SAFETY: polled on the COM apartment that owns this backend.
+            let enumerator: IMMDeviceEnumerator =
+                unsafe { CoCreateInstance(&MMDeviceEnumerator, None::<&IUnknown>, CLSCTX_ALL) }?;
+            let device = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications) }?;
+            crate::wasapi::device_id(&device)
         }
     }
 

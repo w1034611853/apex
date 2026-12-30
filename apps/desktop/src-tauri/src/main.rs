@@ -406,7 +406,7 @@ fn setup_tray(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::erro
                 restore_main_window(app);
                 let _ = app.emit_to("main", "tray-check-updates", ());
             }
-            "quit" => app.exit(0),
+            "quit" => safe_quit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| match event {
@@ -428,6 +428,109 @@ fn setup_tray(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::erro
     Ok(())
 }
 
+fn output_guard(app: &AppHandle, path: &std::path::Path) -> Result<apex_recorder::OutputGuard> {
+    let guard = app
+        .state::<RecorderController>()
+        .reserve_output(path.to_owned())
+        .map_err(|e| e.to_string())?;
+    let db = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("review.sqlite");
+    apex_recorder::check_space(path.parent().unwrap_or(path), &db).map_err(|e| format!("{e:#}"))?;
+    Ok(guard)
+}
+#[tauri::command]
+async fn retry_save(recorder: Recorder<'_>, path: PathBuf) -> Result<()> {
+    let c = recorder.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || c.retry_save(path).map_err(|e| format!("{e:#}")))
+        .await
+        .map_err(|e| e.to_string())?
+}
+fn drain(c: &RecorderController) -> Result<()> {
+    c.begin_shutdown()
+        .and_then(|_| c.wait_shutdown(std::time::Duration::from_secs(45)))
+        .map_err(|e| e.to_string())
+}
+fn safe_quit(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if drain(&app.state::<RecorderController>()).is_ok() {
+            app.exit(0)
+        } else {
+            restore_main_window(&app)
+        }
+    });
+}
+#[tauri::command]
+async fn prepare_install(recorder: Recorder<'_>) -> Result<()> {
+    let c = recorder.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || drain(&c))
+        .await
+        .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+fn cancel_shutdown(recorder: Recorder<'_>) {
+    recorder.cancel_shutdown()
+}
+#[tauri::command]
+fn cancel_install(recorder: Recorder<'_>) {
+    recorder.release_shutdown()
+}
+
+#[cfg(any(windows, test))]
+fn instance_lock(dir: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("instance.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            std::fs::write(dir.join("restore.request"), [])?;
+            Ok(None)
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+#[test]
+fn second_launch_signals_only_its_data_directory() -> std::io::Result<()> {
+    let a = tempfile::tempdir()?;
+    let b = tempfile::tempdir()?;
+    let first = instance_lock(a.path())?.unwrap();
+    assert!(instance_lock(a.path())?.is_none());
+    assert!(a.path().join("restore.request").exists());
+    assert!(instance_lock(b.path())?.is_some());
+    drop(first);
+    assert!(instance_lock(a.path())?.is_some());
+    Ok(())
+}
+#[cfg(windows)]
+fn single_instance(app: &tauri::App) -> std::io::Result<()> {
+    let dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(std::io::Error::other)?;
+    std::fs::create_dir_all(&dir)?;
+    let Some(lock) = instance_lock(&dir)? else {
+        std::process::exit(0)
+    };
+    app.manage(lock);
+    let signal = dir.join("restore.request");
+    let handle = app.handle().clone();
+    std::thread::spawn(move || {
+        loop {
+            if std::fs::remove_file(&signal).is_ok() {
+                restore_main_window(&handle)
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
+    Ok(())
+}
 fn main() {
     let builder = tauri::Builder::default().plugin(tauri_plugin_process::init());
     #[cfg(desktop)]
@@ -444,9 +547,11 @@ fn main() {
                 responder.respond(media::serve(request, |path| scope.is_allowed(path)))
             });
         })
-        .manage(RecorderController::default())
         .manage(apex_recorder::batch_import::BatchImportController::default())
         .setup(|app| {
+            #[cfg(windows)]
+            single_instance(app)?;
+            app.manage(RecorderController::default());
             desktop::setup(app)?;
             app.manage(hwapex_sync::setup(app.handle())?);
             setup_tray(app)
@@ -462,11 +567,18 @@ fn main() {
                     api.prevent_close();
                     let _ = w.hide();
                 }
-                tauri::WindowEvent::Destroyed => w.app_handle().exit(0),
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    safe_quit(w.app_handle())
+                }
                 _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
+            prepare_install,
+            cancel_shutdown,
+            cancel_install,
+            retry_save,
             simulate_live_video,
             desktop::get_preferences,
             desktop::save_recording_preferences,

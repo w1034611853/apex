@@ -57,6 +57,7 @@ pub(crate) struct RecoveringSource<O: SourceOpener> {
     /// Opens so far, so the owner can tell a fresh stream from the one it last looked at.
     generation: u64,
     /// Failed reopens since the stream was lost; only the first is logged as a warning.
+    failure: String,
     failed_reopens: u32,
 }
 
@@ -87,10 +88,30 @@ impl<O: SourceOpener> RecoveringSource<O> {
             retry_at: now,
             next_switch_check: now + SWITCH_CHECK_INTERVAL,
             generation: 0,
+            failure: String::new(),
             failed_reopens: 0,
         }
     }
 
+    #[cfg(windows)]
+    pub fn activation_failure(&self) -> Option<&str> {
+        (self.generation == 0 && self.failed_reopens >= 3).then_some(self.failure.as_str())
+    }
+    #[cfg(windows)]
+    pub fn health(&self) -> String {
+        match &self.stream {
+            None => format!("未连接，正在重试 {}", self.failure),
+            Some((_, key)) => format!(
+                "{} {}",
+                key,
+                if self.timeline.received {
+                    "已收到音频包"
+                } else {
+                    "等待首个音频包"
+                }
+            ),
+        }
+    }
     pub fn stream(&self) -> Option<&O::Stream> {
         self.stream.as_ref().map(|(s, _)| s)
     }
@@ -159,6 +180,7 @@ impl<O: SourceOpener> RecoveringSource<O> {
             Ok((stream, key)) => {
                 tracing::info!(source = %key, failed_attempts = self.failed_reopens, "game audio source reopened");
                 self.stream = Some((stream, key));
+                self.timeline.received = false;
                 self.generation += 1;
                 self.failed_reopens = 0;
                 self.next_switch_check = now + SWITCH_CHECK_INTERVAL;
@@ -168,6 +190,7 @@ impl<O: SourceOpener> RecoveringSource<O> {
                 self.retry_at = now + RETRY_INTERVAL;
             }
             Err(e) => {
+                self.failure = format!("{e:#}");
                 if self.failed_reopens == 0 {
                     tracing::warn!(error = %e, "game audio source could not be reopened yet; retrying, recording silence");
                 } else {
@@ -355,6 +378,20 @@ mod tests {
         assert!(frames[100 * BLOCK..].iter().all(|&s| s == 2));
     }
 
+    #[test]
+    fn absent_microphone_does_not_turn_padding_into_a_real_packet() {
+        let opener = opener(
+            vec![None, Some((vec![Step::Packet(ms(510), 3)], "mic"))],
+            "mic",
+        );
+        let mut source =
+            RecoveringSource::waiting(opener, AudioTimeline::new(FORMAT, ms(0)), ms(0));
+        source.poll(ms(0)).unwrap();
+        source.poll(ms(500)).unwrap();
+        assert!(!source.timeline.received);
+        source.poll(ms(520)).unwrap();
+        assert!(source.timeline.received);
+    }
     #[test]
     fn retries_continue_until_a_device_appears() {
         let late = vec![Step::Packet(ms(5_000), 3)];

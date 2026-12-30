@@ -7,6 +7,8 @@ pub struct Preferences {
     output_dir: String,
     auto_analyze: bool,
     #[serde(default)]
+    system_fallback: bool,
+    #[serde(default)]
     microphone: bool,
     overlay_enabled: bool,
     #[serde(default)]
@@ -44,7 +46,12 @@ impl Settings {
         let mut current = self.load()?;
         let mut next = current.clone();
         change(&mut next);
-        let tmp = self.file.with_extension("tmp");
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = self.file.with_extension(format!(
+            "{}.{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         fs::write(&tmp, serde_json::to_vec(&next).unwrap())
             .and_then(|_| fs::rename(tmp, &self.file))
             .map_err(|e| e.to_string())?;
@@ -62,6 +69,7 @@ pub fn setup(app: &mut tauri::App) -> std::result::Result<(), Box<dyn std::error
         .unwrap_or(Preferences {
             output_dir: dir.join("recordings").to_string_lossy().into_owned(),
             auto_analyze: true,
+            system_fallback: false,
             microphone: false,
             overlay_enabled: true,
             aspect_mode: Default::default(),
@@ -189,6 +197,7 @@ pub fn save_recording_preferences(
     output_dir: String,
     auto_analyze: bool,
     microphone: bool,
+    system_fallback: Option<bool>,
     aspect_mode: apex_vision::geometry::AspectMode,
 ) -> Result<()> {
     // The tray may start monitoring between the last UI poll and this command.
@@ -199,6 +208,7 @@ pub fn save_recording_preferences(
         p.output_dir = output_dir;
         p.auto_analyze = auto_analyze;
         p.microphone = microphone;
+        p.system_fallback = system_fallback.unwrap_or(false);
         p.aspect_mode = aspect_mode;
     })
 }
@@ -242,6 +252,7 @@ fn legacy_preferences_leave_onboarding_incomplete() {
     .unwrap();
     assert!(!preferences.onboarding_completed);
     assert!(!preferences.microphone);
+    assert!(!preferences.system_fallback);
     let next = Preferences {
         microphone: true,
         ..preferences.clone()
@@ -271,6 +282,7 @@ pub fn toggle_auto_watch(app: &AppHandle) -> Result<()> {
             output_dir: preferences.output_dir.into(),
             auto_analyze: preferences.auto_analyze,
             microphone: preferences.microphone,
+            system_fallback: preferences.system_fallback,
             aspect_mode: preferences.aspect_mode,
             ..Default::default()
         };

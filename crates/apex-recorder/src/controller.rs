@@ -1,5 +1,4 @@
 use crate::*;
-#[cfg(any(windows, test))]
 use anyhow::Context;
 use anyhow::{Result, ensure};
 use serde::Serialize;
@@ -135,6 +134,11 @@ pub struct RecorderStatus {
     pub last_saved_match_id: Option<String>,
     #[serde(default)]
     pub last_saved_account_name: Option<String>,
+    pub audio_status: String,
+    pub save_failures: std::collections::BTreeMap<PathBuf, String>,
+    pub can_cancel_shutdown: bool,
+    pub draining: bool,
+    pub shutdown_error: Option<String>,
     pub last_live_error: Option<String>,
     pub queue_status: QueueStatus,
     pub scene_kind: String,
@@ -347,6 +351,10 @@ impl LobbyRpTracker {
 
 #[derive(Default)]
 struct Inner {
+    retries: std::collections::BTreeMap<PathBuf, (PathBuf, apex_store::Review)>,
+    cancel_requested: bool,
+    pending_saves: Vec<PathBuf>,
+    exports: Vec<PathBuf>,
     status: RecorderStatus,
     session_account_name: Option<String>,
     identity_confirmed: bool,
@@ -481,7 +489,11 @@ impl RecorderController {
     }
     fn start(&self, c: RecorderConfig) -> Result<()> {
         let mut i = self.0.lock().unwrap();
-        ensure!(i.status.state == "idle", "recorder busy");
+        ensure!(
+            !i.status.draining && i.status.state == "idle",
+            "recorder busy"
+        );
+        i.status.audio_status.clear();
         ensure!((1..=120).contains(&c.fps), "invalid FPS");
         i.identity_confirmed = false;
         i.identity_vote = None;
@@ -665,8 +677,11 @@ fn markers(s: &Shared, path: &std::path::Path, duration: u64) -> Result<Vec<u64>
     if i.stop.is_none() {
         i.status.state = "watching"
     }
-    i.status
-        .toast("match_ended", "录制结束", path.display().to_string());
+    i.status.toast(
+        "match_ended",
+        "录制结束，正在保存",
+        path.display().to_string(),
+    );
     let mut marks = std::mem::take(&mut i.marks);
     marks.retain(|m| m.0 < duration);
     i.status.bookmark_count = marks.len();
@@ -760,15 +775,24 @@ fn record(c: &RecorderConfig, s: &Shared) -> Result<()> {
 
 #[cfg(windows)]
 fn record(c: &RecorderConfig, s: &Shared) -> Result<()> {
+    let mut attempts = 0;
     loop {
         let result = record_target(c, s);
         if c.mode != RecordingMode::PerMatch || s.lock().unwrap().stop.is_some() {
             return result;
         }
         if let Err(e) = &result
-            && (e.is::<windows::CaptureChanged>() || e.is::<replayed_capture::CaptureLost>())
+            && recoverable(e)
         {
+            if attempts >= 4 {
+                return result;
+            }
+            attempts += 1;
+            thread::sleep(Duration::from_millis(100 << attempts));
             let mut i = s.lock().unwrap();
+            if i.stop.is_some() {
+                return result;
+            }
             i.start = None;
             i.session_start_ms = Some(epoch());
             i.lobby_rp.reset();
@@ -874,6 +898,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
     fs::create_dir_all(&c.output_dir)?;
     let _runtime = apex_pipeline::decode::Runtime::start()?;
     let ts = epoch();
+    check_space(&c.output_dir, &c.db_path)?;
     let mut sink = windows::NativeSink::new(c.output_dir.clone(), ts, c.aspect_mode);
     let (mut live, mut samples) = windows::LiveCapture::open(
         c,
@@ -988,6 +1013,9 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
             sink.stop_ranked();
             set_ranked_watching(s, false);
         }
+        if s.lock().unwrap().stop.is_some() {
+            return Ok(());
+        }
         if let Some(job) = session.feed_live(t, &scene, None)? {
             s.lock().unwrap().lobby_save_in_progress = true;
             let finalized = sink.check_finalize().and_then(|_| {
@@ -1098,7 +1126,7 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         .join()
         .map_err(|_| anyhow::anyhow!("scene consumer crashed"))
         .and_then(|r| r);
-    let mut outcome = result.and(joined);
+    let mut outcome = joined.and(result);
     for (t, scene) in rx {
         if let Err(e) = feed(t, scene, outcome.is_err() || stopped.is_err()) {
             outcome = Err(e);
@@ -1143,13 +1171,15 @@ fn record_target(c: &RecorderConfig, s: &Shared) -> Result<()> {
         Ok(())
     })();
     drop(save_tx);
-    ensure!(
-        crate::live_analyzer::finish_workers(
-            vec![save_worker, lobby_join],
-            Instant::now() + Duration::from_secs(20)
-        ),
-        "save or lobby worker failed to stop within deadline"
-    );
+    let saved = save_worker.join();
+    let lobby = lobby_join.join();
+    ensure!(saved.is_ok() && lobby.is_ok(), "保存线程异常结束");
+    if outcome.as_ref().is_err_and(recoverable) {
+        if let Err(e) = finish {
+            return outcome.context(format!("收尾失败: {e:#}"));
+        }
+        return outcome;
+    }
     finish.and(outcome).and(stopped)
 }
 
@@ -1687,6 +1717,7 @@ struct SaveJob {
 
 #[cfg(any(windows, test))]
 struct SaveQueue {
+    shared: Shared,
     tx: std::sync::mpsc::SyncSender<(Instant, SaveJob)>,
     depth: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -1705,6 +1736,11 @@ impl SaveQueue {
         if depth > 10 && job.outcome == RecordingEnd::Normal {
             job.outcome = RecordingEnd::Pending;
         }
+        self.shared
+            .lock()
+            .unwrap()
+            .pending_saves
+            .push(job.path.clone());
         self.tx
             .send((Instant::now(), job))
             .map_err(|_| anyhow::anyhow!("save worker stopped"))?;
@@ -1720,6 +1756,7 @@ fn start_save_worker(c: &RecorderConfig, s: &Shared) -> (SaveQueue, thread::Join
     let (tx, rx) = std::sync::mpsc::sync_channel(14);
     let depth = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let queue = SaveQueue {
+        shared: s.clone(),
         tx,
         depth: depth.clone(),
     };
@@ -1751,6 +1788,10 @@ fn start_save_worker(c: &RecorderConfig, s: &Shared) -> (SaveQueue, thread::Join
             }
             let saved = if job.outcome == RecordingEnd::NoSamples || !job.path.is_file() {
                 let mut guard = s.lock().unwrap();
+                guard
+                    .status
+                    .save_failures
+                    .insert(job.path.clone(), "无视频样本或文件".into());
                 if owner_pid == guard.session_account_pid
                     && owner_generation.is_none_or(|g| g == guard.lobby_rp.generation)
                 {
@@ -1776,6 +1817,7 @@ fn start_save_worker(c: &RecorderConfig, s: &Shared) -> (SaveQueue, thread::Join
                 .is_some()
                     && job.outcome == RecordingEnd::Normal
             };
+            s.lock().unwrap().pending_saves.retain(|p| *p != job.path);
             depth.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             let _ = job.saved.send(saved);
         }
@@ -1943,11 +1985,17 @@ fn persist_recording(
                 remove_discarded_recording(path)?;
                 return Ok(None);
             }
-            crate::live_analyzer::save_finalized_review(
+            if let Err(error) = crate::live_analyzer::save_finalized_review(
                 &mut snapshot.review,
                 snapshot.review_image.as_ref(),
                 &c.db_path,
-            )?;
+            ) {
+                s.lock()
+                    .unwrap()
+                    .retries
+                    .insert(path.to_owned(), (c.db_path.clone(), snapshot.review));
+                return Err(error);
+            }
             if !conflict
                 && confirmed
                 && !snapshot.review.game.account_name.is_empty()
@@ -1973,7 +2021,12 @@ fn persist_recording(
                     guard.lobby_save_in_progress = false;
                     guard.lobby_rp.invalidate();
                     guard.session_start_ms = Some(end);
-                    status.last_live_error = Some(format!("录像待核对: {}", review.game.status));
+                    status.last_live_error = Some(match review.game.status.as_str() {
+                        "pending_analysis" => "录像分析待补齐，原片已保留".into(),
+                        "interrupted" => "录像中断，原片待核对".into(),
+                        "finalize_failed" => "录像封装失败，请检查原片".into(),
+                        _ => "录像待核对，请检查原片".into(),
+                    });
                     status.analysis = "录像待核对".into();
                 }
                 return None;
@@ -2092,6 +2145,9 @@ fn persist_recording(
             None
         }
         Err(e) => {
+            status
+                .save_failures
+                .insert(path.to_owned(), format!("{e:#}"));
             if stale
                 || owner.is_some_and(|(pid, g)| {
                     pid != guard.session_account_pid
@@ -2185,6 +2241,7 @@ fn pump(live: &mut windows::LiveCapture, s: &Shared) -> Result<()> {
     if metrics.is_some() || s.lock().unwrap().status.live_ranked_watching != watching {
         let mut i = s.lock().unwrap();
         if let Some((fps, drops)) = metrics {
+            i.status.audio_status = live.audio_status();
             i.status.actual_fps = fps;
             i.status.dropped_frames += drops;
         }
@@ -5077,4 +5134,307 @@ fn first_rollover_publishes_history_without_touching_live_match() -> Result<()> 
     assert!(!g.status.live_summary_captured);
     assert_eq!(g.status.analysis, "实时识别中");
     Ok(())
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn covered_frames(pts: i64, next: i64) -> usize {
+    ((next - pts).max(0) * 48000 + 9_999_999) as usize / 10_000_000
+}
+#[cfg(any(windows, test))]
+pub(crate) fn fit(
+    data: &[u8],
+    pitch: usize,
+    (sw, sh): (u32, u32),
+    (w, h): (u32, u32),
+) -> Result<Vec<u8>> {
+    ensure!(
+        sw.min(sh).min(w).min(h) > 0
+            && pitch >= sw as usize * 4
+            && data.len() >= pitch * sh as usize,
+        "invalid BGRA layout"
+    );
+    let scale = (w as f64 / sw as f64).min(h as f64 / sh as f64);
+    let dw = ((sw as f64 * scale).round() as usize).clamp(1, w as usize);
+    let dh = ((sh as f64 * scale).round() as usize).clamp(1, h as usize);
+    let stride = w as usize * 4;
+    let mut out = vec![0; stride * h as usize];
+    let xmap: Vec<_> = (0..dw)
+        .map(|x| x * (sw as usize - 1) / (dw - 1).max(1) * 4)
+        .collect();
+    for y in 0..dh {
+        let src = y * (sh as usize - 1) / (dh - 1).max(1) * pitch;
+        let dst = (y + (h as usize - dh) / 2) * stride + (w as usize - dw) / 2 * 4;
+        if dw == sw as usize {
+            out[dst..dst + dw * 4].copy_from_slice(&data[src..src + dw * 4]);
+            continue;
+        }
+        for (pixel, &x) in out[dst..dst + dw * 4].chunks_exact_mut(4).zip(&xmap) {
+            pixel.copy_from_slice(&data[src + x..src + x + 4]);
+        }
+    }
+    Ok(out)
+}
+#[test]
+fn restored_audio_never_queues_history() {
+    for ms in (8000..19910).step_by(10) {
+        assert!(covered_frames(ms * 10000, 199100000) >= 480);
+    }
+    assert_eq!(covered_frames(199050000, 199100000), 240);
+    assert_eq!(covered_frames(200000000, 199100000), 0);
+}
+#[test]
+fn resized_corners_and_bars() {
+    let mut pixels = vec![0; 1920 * 1080 * 4];
+    for (i, k) in [0, 1919, 1920 * 1079, 1920 * 1080 - 1]
+        .into_iter()
+        .enumerate()
+    {
+        pixels[k * 4] = i as u8 + 1
+    }
+    let out = fit(&pixels, 7680, (1920, 1080), (1280, 720)).unwrap();
+    assert_eq!(
+        [0, 1279, 1280 * 719, 1280 * 720 - 1].map(|k| out[k * 4]),
+        [1, 2, 3, 4]
+    );
+    assert_eq!(
+        fit(&[1; 8], 8, (2, 1), (2, 3)).unwrap(),
+        [vec![0; 8], vec![1; 8], vec![0; 8]].concat()
+    );
+}
+
+#[cfg(windows)]
+pub(crate) fn recoverable(e: &anyhow::Error) -> bool {
+    e.is::<windows::CaptureChanged>()
+        || e.is::<replayed_capture::CaptureLost>()
+        || e.downcast_ref::<::windows::core::Error>()
+            .is_some_and(|err| replayed_capture::is_device_lost_code(err.code().0))
+}
+
+pub struct OutputGuard(Shared, PathBuf);
+impl Drop for OutputGuard {
+    fn drop(&mut self) {
+        let mut i = self.0.lock().unwrap();
+        if let Some(n) = i.exports.iter().position(|p| *p == self.1) {
+            i.exports.swap_remove(n);
+        }
+    }
+}
+impl RecorderController {
+    pub fn reserve_output(&self, path: PathBuf) -> Result<OutputGuard> {
+        let mut i = self.0.lock().unwrap();
+        ensure!(!i.status.draining, "正在安全退出或安装更新");
+        ensure!(!i.exports.contains(&path), "文件正在处理");
+        i.exports.push(path.clone());
+        Ok(OutputGuard(self.0.clone(), path))
+    }
+    pub fn begin_shutdown(&self) -> Result<()> {
+        let mut i = self.0.lock().unwrap();
+        ensure!(!i.status.draining, "已在安全收尾");
+        i.cancel_requested = false;
+        i.status.can_cancel_shutdown = true;
+        i.status.draining = true;
+        i.status.shutdown_error = None;
+        if i.status.state != "idle" {
+            i.stop.get_or_insert(true);
+            i.status.state = "stopping";
+        }
+        Ok(())
+    }
+    pub fn wait_shutdown(&self, timeout: Duration) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            {
+                let mut i = self.0.lock().unwrap();
+                ensure!(i.status.draining, "已取消");
+                if i.cancel_requested {
+                    i.status.draining = false;
+                    i.status.can_cancel_shutdown = false;
+                    anyhow::bail!("已取消退出")
+                }
+                if i.status.state == "idle" && i.exports.is_empty() {
+                    i.status.can_cancel_shutdown = false;
+                    if !i.retries.is_empty() {
+                        i.status.draining = false;
+                        let msg = format!(
+                            "已取消退出，请先重试保存：{}",
+                            i.retries
+                                .keys()
+                                .map(|p| p.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join("、")
+                        );
+                        i.status.shutdown_error = Some(msg.clone());
+                        anyhow::bail!(msg)
+                    }
+                    return Ok(());
+                }
+                if start.elapsed() >= timeout {
+                    let mut paths = i.exports.clone();
+                    paths.extend(i.pending_saves.clone());
+                    paths.extend(i.status.output.clone());
+                    let msg = format!(
+                        "已取消退出，仍在封装或保存：{}",
+                        paths
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    );
+                    i.status.can_cancel_shutdown = false;
+                    i.status.draining = false;
+                    i.status.shutdown_error = Some(msg.clone());
+                    anyhow::bail!(msg)
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    pub fn cancel_shutdown(&self) {
+        let mut i = self.0.lock().unwrap();
+        if i.status.can_cancel_shutdown {
+            i.cancel_requested = true;
+        }
+    }
+    pub fn release_shutdown(&self) {
+        self.0.lock().unwrap().status.draining = false;
+    }
+    pub fn retry_save(&self, path: PathBuf) -> Result<()> {
+        let _guard = self.reserve_output(path.clone())?;
+        let (db, review) = self
+            .0
+            .lock()
+            .unwrap()
+            .retries
+            .remove(&path)
+            .context("没有可重试的写库记录，请从原片重新分析")?;
+        let result = apex_store::Store::open(&db).and_then(|mut store| store.save(&review));
+        let mut i = self.0.lock().unwrap();
+        if let Err(e) = result {
+            i.status
+                .save_failures
+                .insert(path.clone(), format!("{e:#}"));
+            i.retries.insert(path, (db, review));
+            return Err(e.into());
+        }
+        i.status.save_failures.remove(&path);
+        if i.retries.is_empty() {
+            i.status.shutdown_error = None;
+        }
+        i.status.saved_matches_count += 1;
+        Ok(())
+    }
+}
+#[test]
+fn download_race_and_export_shutdown() {
+    let c = RecorderController::default();
+    let export = c.reserve_output("clip.mp4".into()).unwrap();
+    c.0.lock().unwrap().status.state = "recording";
+    c.begin_shutdown().unwrap();
+    assert_eq!(c.0.lock().unwrap().stop, Some(true));
+    assert!(c.reserve_output("new".into()).is_err());
+    c.0.lock().unwrap().status.state = "idle";
+    assert!(c.start_auto_watch(Default::default()).is_err());
+    assert!(
+        c.wait_shutdown(Duration::ZERO)
+            .unwrap_err()
+            .to_string()
+            .contains("clip.mp4")
+    );
+    drop(export);
+    c.begin_shutdown().unwrap();
+    c.cancel_shutdown();
+    assert!(c.wait_shutdown(Duration::ZERO).is_err());
+    c.begin_shutdown().unwrap();
+    c.wait_shutdown(Duration::ZERO).unwrap();
+}
+pub fn check_space(output: &std::path::Path, db: &std::path::Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                dir: *const u16,
+                available: *mut u64,
+                total: *mut u64,
+                free: *mut u64,
+            ) -> i32;
+        }
+        for (dir, min) in [(output, 512u64), (db.parent().unwrap_or(db), 64)] {
+            let root = dir
+                .ancestors()
+                .find(|p| p.is_dir())
+                .unwrap_or(std::path::Path::new("."));
+            let wide: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
+            let mut bytes = 0;
+            // SAFETY: terminated path, writable u64, both optional outputs omitted.
+            if unsafe {
+                GetDiskFreeSpaceExW(
+                    wide.as_ptr(),
+                    &mut bytes,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(std::io::Error::last_os_error())
+                    .context(format!("无法检查 {}", root.display()));
+            }
+            ensure!(
+                bytes >= min * 1024 * 1024,
+                "{} 剩余空间不足 {min} MiB，已停止写入",
+                dir.display()
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (output, db);
+    Ok(())
+}
+
+#[test]
+fn stale_save_can_retry_without_overwriting_current_match() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("apex-10000.mp4");
+    fs::write(&path, b"video")?;
+    let cfg = RecorderConfig {
+        db_path: dir.path().join("missing/db.sqlite"),
+        ..Default::default()
+    };
+    let s = Shared::default();
+    let current = dir.path().join("next.mp4");
+    s.lock().unwrap().status.output = Some(current.clone());
+    persist_evidence(
+        Some(crate::live_analyzer::LiveMatchAnalyzer::spawn_empty(10000)),
+        &cfg,
+        &s,
+        &path,
+        80000,
+        1,
+        true,
+    );
+    let c = RecorderController(s);
+    assert!(c.status_snapshot().save_failures.contains_key(&path));
+    assert_eq!(c.status_snapshot().output, Some(current));
+    fs::create_dir(dir.path().join("missing"))?;
+    c.retry_save(path)?;
+    assert!(c.status_snapshot().save_failures.is_empty());
+    assert!(
+        apex_store::Store::open(&cfg.db_path)?
+            .review("apex-10000")?
+            .is_some()
+    );
+    Ok(())
+}
+#[cfg(windows)]
+#[test]
+fn device_loss_survives_sample_and_mux_context() {
+    for stage in ["Map", "WriteSample", "Finalize"] {
+        let error =
+            ::windows::core::Error::from_hresult(::windows::core::HRESULT(0x887A0005u32 as i32));
+        assert!(recoverable(&anyhow::Error::new(error).context(stage)));
+    }
+    assert!(!recoverable(&anyhow::Error::new(
+        ::windows::core::Error::from_hresult(::windows::core::HRESULT(0x80070070u32 as i32))
+    )));
 }
