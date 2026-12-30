@@ -199,6 +199,19 @@ pub(crate) fn account_name_score(name: &str, source: AccountNameSource) -> Optio
     )
 }
 
+fn repeated_account_name(name: &str) -> bool {
+    let chars = name.trim().chars().collect::<Vec<_>>();
+    (2..=3).any(|parts| {
+        chars.len() >= parts * 2
+            && chars.len() % parts == 0
+            && chars
+                .chunks(chars.len() / parts)
+                .collect::<Vec<_>>()
+                .windows(2)
+                .all(|pair| pair[0] == pair[1])
+    })
+}
+
 pub(crate) fn select_account_name(
     current: Option<(&str, u8)>,
     detected: Option<(&str, AccountNameSource)>,
@@ -222,6 +235,19 @@ pub(crate) fn select_account_name(
 
 impl Snapshot {
     fn merge_squad(&mut self, members: Vec<summary_ocr::SummarySquadMember>) {
+        let quality = |member: &summary_ocr::SummarySquadMember| {
+            u8::from(member.is_local) * 100
+                + [
+                    member.kills,
+                    member.assists,
+                    member.knocks,
+                    member.damage,
+                    member.survival_time_s,
+                ]
+                .into_iter()
+                .flatten()
+                .count() as u8
+        };
         if members.iter().any(|m| m.is_local) {
             for old in &mut self.squad_members {
                 old.is_local = false;
@@ -229,14 +255,33 @@ impl Snapshot {
         }
         for member in members {
             let key = spectator::normalized_name(&member.player_name);
-            if let Some(old) = self
+            let existing = self
                 .squad_members
-                .iter_mut()
-                .find(|old| spectator::normalized_name(&old.player_name) == key)
-            {
-                if !member.player_name.trim().is_empty() {
+                .iter()
+                .position(|old| member.column.is_some() && old.column == member.column)
+                .or_else(|| {
+                    self.squad_members.iter().position(|old| {
+                        spectator::normalized_name(&old.player_name) == key
+                            || spectator::names_match(&old.player_name, &member.player_name)
+                    })
+                });
+            if let Some(index) = existing {
+                let old = &mut self.squad_members[index];
+                let more_complete_name =
+                    spectator::names_match(&old.player_name, &member.player_name)
+                        && spectator::normalized_name(&member.player_name)
+                            .chars()
+                            .count()
+                            > spectator::normalized_name(&old.player_name).chars().count();
+                if !member.player_name.trim().is_empty()
+                    && (member.is_local
+                        || old.player_name.trim().is_empty()
+                        || quality(&member) > quality(old)
+                        || more_complete_name)
+                {
                     old.player_name = member.player_name;
                 }
+                old.column = member.column.or(old.column);
                 old.legend = member.legend.or_else(|| old.legend.clone());
                 if member.is_local {
                     old.is_local = true;
@@ -747,7 +792,10 @@ fn enrich_ranked(
     geometry: FrameGeometry,
     ocr: &dyn summary_ocr::OcrBackend,
 ) {
-    stats.rank_tier = summary_ocr::current_rank_badge(img, geometry).or(stats.rank_tier.take());
+    stats.rank_tier = stats
+        .rank_tier
+        .take()
+        .or_else(|| summary_ocr::current_rank_badge(img, geometry));
     stats.rank_points = summary_ocr::absolute_rank_points(
         stats.rank_tier.as_deref(),
         stats
@@ -773,9 +821,22 @@ pub(crate) struct RankedObserver {
     best: Option<RankedFrame>,
     previous: [Option<RankedFrame>; 2],
     calibrator: summary_ocr::PageCalibrator,
+    top_delta: Option<i64>,
+    top_delta_votes: u8,
 }
 
 impl RankedObserver {
+    fn vote_top_delta(&mut self, candidate: Option<i64>) -> Option<i64> {
+        if self.top_delta != candidate {
+            self.top_delta = candidate;
+            self.top_delta_votes = 0;
+        }
+        if candidate.is_some() {
+            self.top_delta_votes = self.top_delta_votes.saturating_add(1);
+        }
+        candidate.filter(|_| self.top_delta_votes >= 2)
+    }
+
     #[cfg(test)]
     pub(crate) fn observe(
         &mut self,
@@ -829,8 +890,9 @@ impl RankedObserver {
         }
         // Stable sort keeps newest first within each confidence group.
         candidates.sort_by_key(|frame| !frame.as_ref().is_some_and(|f| f.repeated));
-        candidates.into_iter().flatten().find_map(|frame| {
-            self.read_frame(
+        let mut first = None;
+        for frame in candidates.into_iter().flatten() {
+            let Some(stats) = self.read_frame(
                 &frame.image,
                 frame.geometry,
                 ocr,
@@ -839,8 +901,15 @@ impl RankedObserver {
                 placement,
                 kills,
                 assists,
-            )
-        })
+            ) else {
+                continue;
+            };
+            if stats.rp_delta.is_some() {
+                return Some(stats);
+            }
+            first.get_or_insert(stats);
+        }
+        first
     }
 
     fn observe_inner(
@@ -933,10 +1002,27 @@ impl RankedObserver {
             return None;
         }
         let mut stats = summary_ocr::parse_spatial_summary(&boxes, None);
+        let mut source_conflict = false;
         if summary_ocr::ranked_progress(&boxes) {
             enrich_ranked(&mut stats, img, geometry, ocr);
-            stats.top_rp_delta = stats.top_rp_delta.or_else(|| rp_delta(img, geometry, ocr));
-            stats.rp_delta = stats.top_rp_delta.or(stats.breakdown_total_rp);
+            let spatial_delta = stats.top_rp_delta.or(stats.rp_delta);
+            let roi_delta = rp_delta(img, geometry, ocr);
+            source_conflict =
+                spatial_delta.is_some() && roi_delta.is_some() && spatial_delta != roi_delta;
+            if source_conflict {
+                stats.field_conflicts.push(summary_ocr::FieldConflict {
+                    field: "rp_delta",
+                    code: "rp_delta_source_mismatch",
+                    message: format!(
+                        "顶部空间 OCR 读数 {spatial_delta:?} 与专用 ROI 读数 {roi_delta:?} 冲突"
+                    ),
+                });
+            }
+            stats.top_rp_delta = spatial_delta.or(roi_delta);
+            stats.rp_delta = (!source_conflict)
+                .then_some(stats.top_rp_delta)
+                .flatten()
+                .or(stats.breakdown_total_rp);
         } else if stats.rp_delta.is_none() && stats.rank_points.is_none() {
             return None;
         }
@@ -947,11 +1033,35 @@ impl RankedObserver {
             assists.or(stats.assists),
         );
         summary_ocr::reconcile_ranked_page(&mut stats, stable);
+        if source_conflict {
+            stats.rp_verified = false;
+        }
         if stats.rp_verified {
             stats.rp_delta = stats.top_rp_delta;
-        } else if fallback && stats.breakdown_total_rp.is_some() {
-            stats.rp_delta = stats.breakdown_total_rp;
-        } else if !fallback
+        } else if stats.breakdown_total_rp.is_some() {
+            if fallback || source_conflict {
+                stats.rp_delta = stats.breakdown_total_rp;
+            }
+            self.vote_top_delta(None);
+        } else if !source_conflict
+            && (stats.next_tier.is_none()
+                && stats.rank_points.is_some_and(|points| points >= 1000)
+                && stats.rank_tier.is_some()
+                || stats.combat_rp.is_some()
+                || stats.bonus_rp.is_some()
+                || stats.placement_rp.is_some())
+        {
+            self.vote_top_delta(None);
+        } else {
+            let candidate = if source_conflict {
+                None
+            } else {
+                stats.rp_delta
+            };
+            stats.rp_delta = self.vote_top_delta(candidate);
+        }
+        if !fallback
+            && !stats.rp_verified
             && !stats
                 .field_conflicts
                 .iter()
@@ -1285,6 +1395,11 @@ impl Snapshot {
         let field_conflicts = s.field_conflicts.clone();
         let ambiguous =
             !self.squad_members.is_empty() && !self.squad_members.iter().any(|m| m.is_local);
+        let local_squad_name = self
+            .squad_members
+            .iter()
+            .find(|member| member.is_local)
+            .map(|member| member.player_name.clone());
         let squad_members = self
             .squad_members
             .into_iter()
@@ -1336,6 +1451,7 @@ impl Snapshot {
                     .summary_player_name
                     .as_deref()
                     .or(self.player_name.as_deref())
+                    .or(local_squad_name.as_deref())
                     .unwrap_or_default()
                     .trim()
                     .into(),
@@ -1361,6 +1477,16 @@ impl Snapshot {
                     "verified_ranked_page"
                 } else if self.rank_from_badge {
                     "legend_select_badge"
+                } else if s.breakdown_total_rp.is_none()
+                    && s.combat_rp.is_none()
+                    && s.bonus_rp.is_none()
+                    && s.placement_rp.is_none()
+                    && (s.next_tier.is_some()
+                        || s.rank_tier.is_none()
+                        || s.rank_points.is_none_or(|points| points < 1000))
+                    && (s.top_rp_delta.is_some() || s.rp_delta.is_some() || s.rank_tier.is_some())
+                {
+                    "ranked_top_unverified"
                 } else if s.rp_delta.is_some() || s.rank_tier.is_some() {
                     "ranked_breakdown"
                 } else {
@@ -1397,6 +1523,19 @@ impl Snapshot {
         if review.game.map_name.trim().is_empty() || review.game.map_name == "未知地图" {
             notes.push("未识别到地图".into());
         }
+        if review.game.account_name.trim().is_empty() {
+            notes.push("本地账号为空".into());
+        } else if repeated_account_name(&review.game.account_name) {
+            notes.push("本地账号疑似重复串字".into());
+        }
+        if review.game.mode == "unknown" && (self.pre_rank.is_some() || self.rank_from_badge) {
+            notes.push("存在排位线索但模式未识别".into());
+        }
+        if review.squad_members.len() == 3
+            && !review.squad_members.iter().any(|member| member.is_local)
+        {
+            notes.push("三人小队缺少本地玩家".into());
+        }
         if review
             .stats
             .as_ref()
@@ -1405,10 +1544,11 @@ impl Snapshot {
             notes.push("缺少结算排名或伤害".into());
         }
         if review.game.mode.eq_ignore_ascii_case("ranked")
-            && review
-                .stats
-                .as_ref()
-                .is_some_and(|stats| stats.rp_delta.is_none() && stats.rank_points.is_none())
+            && review.stats.as_ref().is_some_and(|stats| {
+                stats.rp_delta.is_none()
+                    && (stats.rank_points.is_none()
+                        || review.game.rp_source == "ranked_top_unverified")
+            })
         {
             notes.push("排位分待核对".into());
         }
@@ -2645,6 +2785,9 @@ impl LiveMatchAnalyzer {
                     summary_ocr::reference_boxes_with_geometry(&mut boxes, geometry);
                 }
                 page_calibrator.calibrate(&mut boxes, geometry);
+                if let Some(place) = boxes.iter().find_map(|b| banner_placement(&b.text)) {
+                    data.lock().unwrap().summary.placement = Some(place);
+                }
                 let kind = summary_ocr::classify_ocr_screen(&boxes);
                 if matches!(kind, summary_ocr::OcrScreenKind::Summary) {
                     let name = hint
@@ -2733,11 +2876,36 @@ impl LiveMatchAnalyzer {
                         stats.rank_tier = None;
                         stats.rp_delta = None;
                     }
-                    if post && summary_ocr::ranked_progress(&boxes) {
-                        enrich_ranked(&mut stats, &source, geometry, &ocr);
-                        stats.top_rp_delta = stats.top_rp_delta.or(stats.rp_delta);
-                        stats.rp_delta = stats.top_rp_delta.or(stats.breakdown_total_rp);
-                        summary_ocr::reconcile_ranked_page(&mut stats, false);
+                    if matches!(kind, summary_ocr::OcrScreenKind::Ranked) {
+                        let spatial_delta = stats.top_rp_delta.or(stats.rp_delta);
+                        let roi_delta = (post && summary_ocr::ranked_progress(&boxes))
+                            .then(|| rp_delta(&source, geometry, &ocr))
+                            .flatten();
+                        let source_conflict = spatial_delta.is_some()
+                            && roi_delta.is_some()
+                            && spatial_delta != roi_delta;
+                        let matching_direct = spatial_delta.is_some() && spatial_delta == roi_delta;
+                        let direct_evidence = matching_direct
+                            || stats.breakdown_total_rp.is_some()
+                            || stats.combat_rp.is_some()
+                            || stats.bonus_rp.is_some()
+                            || stats.placement_rp.is_some()
+                            || stats.next_tier.is_none()
+                                && stats.rank_points.is_some_and(|points| points >= 1000)
+                                && stats.rank_tier.is_some();
+                        if source_conflict {
+                            stats.field_conflicts.push(summary_ocr::FieldConflict {
+                                field: "rp_delta",
+                                code: "rp_delta_source_mismatch",
+                                message: format!(
+                                    "顶部空间 OCR 读数 {spatial_delta:?} 与专用 ROI 读数 {roi_delta:?} 冲突"
+                                ),
+                            });
+                            stats.rp_delta = stats.breakdown_total_rp;
+                        } else if !direct_evidence {
+                            stats.rp_delta = None;
+                            stats.top_rp_delta = None;
+                        }
                     }
                     let mut snap = data.lock().unwrap();
                     if snap.summary.placement.is_some()
@@ -2754,7 +2922,7 @@ impl LiveMatchAnalyzer {
                     }
                     if matches!(&kind, summary_ocr::OcrScreenKind::Summary) {
                         if let Some(mode) = boxes.iter().filter(|b| b.y < 0.22).find_map(|b| {
-                            let mode = apex_vision::game_mode::parse_game_mode(&b.text);
+                            let mode = apex_vision::game_mode::parse_summary_game_mode(&b.text);
                             (mode != GameMode::Unknown).then_some(mode)
                         }) && snap.mode == GameMode::Unknown
                         {
@@ -3812,6 +3980,34 @@ fn gold_placement(
         .filter(|n| (1..=20).contains(n))
 }
 
+fn banner_placement(text: &str) -> Option<i64> {
+    let compact = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
+            _ => c,
+        })
+        .collect::<String>();
+    let start = compact.find("排名第")? + "排名第".len();
+    let digits = compact[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>();
+    digits
+        .parse::<i64>()
+        .ok()
+        .filter(|place| (1..=60).contains(place))
+}
+
+#[test]
+fn full_frame_placement_banner_is_used_without_the_legacy_pixel_gate() {
+    assert_eq!(banner_placement("排名第10"), Some(10));
+    assert_eq!(banner_placement("排 名 第 １ ２"), Some(12));
+    assert_eq!(banner_placement("排名第0"), None);
+    assert_eq!(banner_placement("小队排名"), None);
+}
+
 fn elimination_place(
     img: &RgbImage,
     geometry: FrameGeometry,
@@ -3969,7 +4165,7 @@ fn embedded_e_district_locks_across_one_obscured_sample() {
 }
 
 #[test]
-fn ranked_panel_prefers_enlarged_digits_over_repeated_full_frame_errors() {
+fn ranked_panel_marks_spatial_and_enlarged_digit_conflicts_for_review() {
     struct Panel;
     impl summary_ocr::OcrBackend for Panel {
         fn read(&self, img: &GrayImage) -> std::io::Result<String> {
@@ -4005,8 +4201,97 @@ fn ranked_panel_prefers_enlarged_digits_over_repeated_full_frame_errors() {
             stats.rank_points,
             stats.rp_delta
         ),
-        (Some("白金 III"), None, Some(207))
+        (Some("白金 III"), None, None)
     );
+    assert!(stats.field_conflicts.iter().any(|conflict| {
+        conflict.field == "rp_delta" && conflict.code == "rp_delta_source_mismatch"
+    }));
+}
+
+#[test]
+fn ranked_top_delta_requires_repeated_values_and_preserves_gold_iv_text() {
+    struct Page;
+    impl summary_ocr::OcrBackend for Page {
+        fn read(&self, img: &GrayImage) -> std::io::Result<String> {
+            Ok(if img.height() == 34 { "+12" } else { "549 RP" }.into())
+        }
+        fn recognize_layout(
+            &self,
+            _: &RgbImage,
+            _: apex_vision::ppocr::OcrLayout,
+        ) -> std::io::Result<Vec<summary_ocr::OcrBox>> {
+            let bx = |x, y, text: &str| summary_ocr::OcrBox {
+                text: text.into(),
+                x,
+                y,
+                w: 0.12,
+                h: 0.02,
+            };
+            Ok(vec![
+                bx(0.35, 0.15, "排位点数"),
+                bx(0.44, 0.20, "+12"),
+                bx(0.44, 0.277, "549 RP"),
+                bx(0.55, 0.37, "201 RP > 黄金 III"),
+            ])
+        }
+    }
+    let mut observer = RankedObserver::default();
+    let frame = RgbImage::new(1920, 1080);
+    assert!(observer.observe(0, &frame, &Page).is_none());
+    let first = observer.observe(450, &frame, &Page).unwrap();
+    assert_eq!(first.rp_delta, None);
+    assert_eq!(first.rank_tier.as_deref(), Some("黄金 IV"));
+    assert_eq!(first.rank_points, Some(5799));
+    let second = observer.observe(900, &frame, &Page).unwrap();
+    assert_eq!(second.rp_delta, Some(12));
+    assert!(!second.rp_verified);
+}
+
+#[test]
+fn ranked_spatial_and_roi_delta_conflict_is_not_published() {
+    struct Page;
+    impl summary_ocr::OcrBackend for Page {
+        fn read(&self, img: &GrayImage) -> std::io::Result<String> {
+            Ok(if img.height() == 34 { "+22" } else { "549 RP" }.into())
+        }
+        fn recognize_layout(
+            &self,
+            _: &RgbImage,
+            _: apex_vision::ppocr::OcrLayout,
+        ) -> std::io::Result<Vec<summary_ocr::OcrBox>> {
+            Ok(vec![
+                summary_ocr::OcrBox {
+                    text: "排位点数".into(),
+                    x: 0.35,
+                    y: 0.15,
+                    w: 0.12,
+                    h: 0.02,
+                },
+                summary_ocr::OcrBox {
+                    text: "+12".into(),
+                    x: 0.44,
+                    y: 0.20,
+                    w: 0.12,
+                    h: 0.02,
+                },
+                summary_ocr::OcrBox {
+                    text: "549 RP".into(),
+                    x: 0.44,
+                    y: 0.277,
+                    w: 0.12,
+                    h: 0.02,
+                },
+            ])
+        }
+    }
+    let mut observer = RankedObserver::default();
+    let frame = RgbImage::new(1920, 1080);
+    assert!(observer.observe(0, &frame, &Page).is_none());
+    let stats = observer.observe(450, &frame, &Page).unwrap();
+    assert_eq!(stats.rp_delta, None);
+    assert!(stats.field_conflicts.iter().any(|conflict| {
+        conflict.field == "rp_delta" && conflict.code == "rp_delta_source_mismatch"
+    }));
 }
 
 #[cfg(test)]
@@ -4358,7 +4643,7 @@ fn four_cell_verified_observation_is_protected_from_lobby_overwrite() -> anyhow:
             .review(0, 1000, Path::new("unverified.mp4"))
             .game
             .rp_source,
-        "ranked_breakdown"
+        "ranked_top_unverified"
     );
     Ok(())
 }
@@ -4531,7 +4816,7 @@ fn confirmed_legend_and_rank_reach_desktop_query() -> Result<()> {
         assert_eq!(
             result.game.rp_source,
             if post.is_some() {
-                "ranked_breakdown"
+                "ranked_top_unverified"
             } else {
                 "legend_select_badge"
             }
@@ -4680,6 +4965,7 @@ fn only_short_empty_auto_recordings_are_discarded() {
 #[test]
 fn complete_settlement_does_not_need_review() {
     let mut state = Snapshot::default();
+    state.player_name = Some("MisakaMikoto6606".into());
     state.map = Some(("风暴点".into(), "s2026-ranked/storm_point".into(), 80));
     state.summary.placement = Some(1);
     state.summary.damage = Some(900);
@@ -4948,6 +5234,85 @@ fn corrected_local_card_revokes_previous_identity() {
             .map(|m| m.player_name.as_str())
             .collect::<Vec<_>>(),
         ["Bravo"]
+    );
+}
+
+#[test]
+fn summary_columns_replace_duplicate_teammates_with_local_evidence() {
+    let member = |name: &str, column, is_local| summary_ocr::SummarySquadMember {
+        player_name: name.into(),
+        column: Some(column),
+        is_local,
+        damage: Some(100),
+        ..Default::default()
+    };
+    let mut snap = Snapshot::default();
+    snap.merge_squad(vec![
+        member("MisakaMikoto008", 0, false),
+        member("星大派大星2", 1, false),
+        member("SpIkEN9Zzz", 2, false),
+    ]);
+    snap.merge_squad(vec![member("星大派大星ovo", 1, false)]);
+    snap.merge_squad(vec![member("MisakaMikoto008", 1, true)]);
+    assert_eq!(snap.squad_members.len(), 3);
+    assert_eq!(snap.squad_members.iter().filter(|m| m.is_local).count(), 1);
+    assert!(
+        !snap
+            .squad_members
+            .iter()
+            .any(|m| m.player_name == "星大派大星2")
+    );
+}
+
+#[test]
+fn review_flags_account_mode_and_local_squad_structure() {
+    assert!(repeated_account_name("FooFoo"));
+    assert!(repeated_account_name("xgboostxgboostxgboost"));
+    assert!(!repeated_account_name("MisakaMikoto6606"));
+    let member = || summary_ocr::SummarySquadMember {
+        player_name: "Teammate".into(),
+        damage: Some(100),
+        ..Default::default()
+    };
+    let snap = Snapshot {
+        pre_rank: Some("黄金 IV".into()),
+        summary: SummaryStats {
+            placement: Some(10),
+            damage: Some(100),
+            ..Default::default()
+        },
+        declared_map: map_name::parse_map_name("世界尽头"),
+        squad_members: vec![member(), member(), member()],
+        ..Default::default()
+    };
+    let review = snap.review(0, 1000, Path::new("structure.mp4"));
+    let note = review.game.review_note.unwrap();
+    assert!(note.contains("本地账号为空"));
+    assert!(note.contains("存在排位线索但模式未识别"));
+    assert!(note.contains("三人小队缺少本地玩家"));
+    let mut local = member();
+    local.is_local = true;
+    let snap = Snapshot {
+        player_name: Some("FooFoo".into()),
+        summary: SummaryStats {
+            placement: Some(10),
+            damage: Some(100),
+            rank_tier: Some("黄金 IV".into()),
+            next_tier: Some("黄金 III".into()),
+            rank_points: Some(5799),
+            ..Default::default()
+        },
+        declared_map: map_name::parse_map_name("世界尽头"),
+        squad_members: vec![local, member(), member()],
+        ..Default::default()
+    };
+    let review = snap.review(0, 1000, Path::new("structure.mp4"));
+    assert!(
+        review
+            .game
+            .review_note
+            .unwrap()
+            .contains("本地账号疑似重复串字")
     );
 }
 

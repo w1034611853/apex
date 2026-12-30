@@ -292,6 +292,39 @@ fn ranked_badge_reads_current_left_slot() {
 }
 
 #[test]
+fn ranked_badge_distinguishes_iv_from_ii() {
+    let mut img = RgbImage::new(1920, 1080);
+    for y in 220..290 {
+        for x in 710..825 {
+            img.put_pixel(x, y, image::Rgb([180, 130, 30]));
+        }
+    }
+    for y in 305..313 {
+        for x in 758..762 {
+            img.put_pixel(x, y, image::Rgb([220; 3]));
+        }
+        let spread = (y - 305) as i32;
+        for (x, direction) in [(768, 1), (782, -1)] {
+            for dx in 0..3 {
+                img.put_pixel(
+                    (x + direction * spread + dx) as u32,
+                    y,
+                    image::Rgb([220; 3]),
+                );
+            }
+        }
+    }
+    assert_eq!(
+        current_rank_badge(
+            &img,
+            FrameGeometry::new(img.width(), img.height(), AspectMode::Native)
+        )
+        .as_deref(),
+        Some("黄金 IV")
+    );
+}
+
+#[test]
 fn ranked_badge_tracks_centered_non_native_geometry() {
     for (width, height, mode) in [
         (2560, 1080, AspectMode::Native21x9),
@@ -420,6 +453,12 @@ pub fn absolute_rank_points(tier: Option<&str>, points: Option<i64>) -> Option<i
     let Some(tier) = tier else {
         return (points >= 1000).then_some(points);
     };
+    if apex_rank::major_floor(tier) == Some(5250)
+        && apex_rank::division(tier) == Some(4)
+        && points < 1000
+    {
+        return (points < 750).then_some(points);
+    }
     apex_rank::contains(tier, points).then_some(points)
 }
 
@@ -775,7 +814,28 @@ pub fn current_rank_badge(img: &RgbImage, geometry: FrameGeometry) -> Option<Str
         }
         active = ink;
     }
-    let numeral = ["I", "II", "III"].get(strokes.checked_sub(1)?)?;
+    let numeral = match strokes {
+        1 => "I",
+        2 | 3 => {
+            let span = |y| {
+                let mut ink = (765..790).filter(|&x| white(x, y));
+                let Some(first) = ink.next() else {
+                    return 0;
+                };
+                ink.last().map_or(0, |last| last - first)
+            };
+            let upper = (305..309).map(&span).sum::<u32>();
+            let lower = (309..313).map(span).sum::<u32>();
+            if upper > lower + 8 {
+                "IV"
+            } else if strokes == 2 {
+                "II"
+            } else {
+                "III"
+            }
+        }
+        _ => return None,
+    };
     Some(format!("{tier} {numeral}"))
 }
 
@@ -1086,6 +1146,13 @@ fn merge_preserves_verified_delta_and_allows_trusted_correction() {
     });
     assert_eq!(verified.rp_delta, Some(90));
     assert!(verified.rp_verified);
+}
+
+#[test]
+fn real_2026_gold_iv_division_local_balance_is_preserved() {
+    assert_eq!(absolute_rank_points(Some("黄金 IV"), Some(549)), Some(549));
+    assert_eq!(absolute_rank_points(Some("黃金 IV"), Some(749)), Some(749));
+    assert_eq!(absolute_rank_points(Some("Gold IV"), Some(750)), None);
 }
 
 #[test]
